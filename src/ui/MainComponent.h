@@ -72,6 +72,24 @@ private:
     float automixCrossfaderTarget { 0.0f };
     float automixCrossfaderStep { 0.0f };
 
+    // Session playback history (to prevent repeating recently played tracks in AI Match / AutoMix)
+    struct SessionTrackEntry
+    {
+        juce::String signature;
+        juce::String displayLabel;
+    };
+    std::vector<SessionTrackEntry> recentSessionTracks;
+    juce::String lastActiveSessionSignature;
+    juce::String buildSessionTrackSignature(const juce::String& title,
+                                            const juce::String& artist,
+                                            const juce::File& file,
+                                            const juce::String& videoId) const;
+    void recordSessionTrackIfChanged(const juce::String& title,
+                                     const juce::String& artist,
+                                     const juce::File& file,
+                                     const juce::String& videoId);
+    juce::StringArray getRecentSessionTrackLabels(const juce::String& excludeSignature = {}) const;
+
     void toggleSamplerPanel(); // P78: alterna el panel de samplers (top bar + MIDI)
     void updateAudioOutputForController(); // P82: salida de audio según controladora MIDI conectada
     void startAutomix(const std::vector<TrackItem>& tracks);

@@ -279,8 +279,12 @@ private:
     juce::ComboBox aiProviderCombo;
     juce::Label aiModelLabel;
     juce::ComboBox aiModelCombo;
+    juce::Label aiLocalUrlLabel;
+    juce::TextEditor aiLocalUrlEditor;
     juce::Label aiApiKeyLabel;
     juce::TextEditor aiApiKeyEditor;
+    DjButton aiTestBtn;
+    juce::Label aiTestStatusLabel;
     juce::Label aiStatusBadge;
     juce::Label aiInfoCard;
     DjButton clearAiApiKeyBtn;

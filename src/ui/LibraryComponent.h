@@ -105,6 +105,7 @@ public:
     void setSmartBusy(bool busy);
     bool isSmartBusy() const { return smartBusy; }
     std::vector<TrackItem> allLocalTrackItems() const;
+    std::vector<CandidateTrackInfo> allLocalCandidateTracks() const;
     void updateTrackBpm(const juce::File& file, double bpm);
     void updateTrackKey(const juce::File& file, const juce::String& key);
     // Fix duración (#22): el scanner de fondo también reporta la duración

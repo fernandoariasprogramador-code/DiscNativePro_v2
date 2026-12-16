@@ -1116,6 +1116,24 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         if (onLoadTrack)
             onLoadTrack(targetDeck, file);
     };
+    aiMatchView->onAddToAutomix = [this](const juce::File& file) {
+        for (const auto& t : allLocalTrackItems())
+        {
+            if (t.file == file)
+            {
+                addToAutomixQueue({ t });
+                return;
+            }
+        }
+        if (file.existsAsFile())
+        {
+            TrackItem fallbackItem;
+            fallbackItem.file = file;
+            fallbackItem.title = file.getFileNameWithoutExtension();
+            fallbackItem.artist = LanguageManager::trUtf8("Artista Local", "Local Artist");
+            addToAutomixQueue({ fallbackItem });
+        }
+    };
     aiMatchView->onSearchYouTube = [this](const juce::String& query, int /*targetDeck*/) {
         setLibraryMode(LibraryMode::YouTube);
         if (youtubeView)
@@ -1123,6 +1141,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     };
     aiMatchView->onOpenSettings = [this]() {
         if (onOpenSettings) onOpenSettings(6);
+    };
+    aiMatchView->onRequestLocalTracks = [this]() {
+        return allLocalCandidateTracks();
     };
     addChildComponent(*aiMatchView);
 
@@ -2226,12 +2247,7 @@ void LibraryComponent::setLibraryMode(LibraryMode mode)
     {
         aiMatchView->setVisible(isAi);
         if (isAi)
-        {
-            std::vector<juce::File> files;
-            for (const auto& t : allTracks)
-                files.push_back(t.file);
-            aiMatchView->setLocalLibraryFiles(files);
-        }
+            aiMatchView->setLocalLibraryTracks(allLocalCandidateTracks());
     }
 
     if (soundcloudView != nullptr)
@@ -2253,7 +2269,19 @@ void LibraryComponent::updateActiveTrackContext(const CurrentTrackContext& ctx)
 {
     if (aiMatchView != nullptr)
     {
-        aiMatchView->updateActiveTrack(ctx);
+        CurrentTrackContext enriched = ctx;
+        if (enriched.folder.isEmpty() && enriched.title.isNotEmpty())
+        {
+            for (const auto& t : allTracks)
+            {
+                if (AIService::matchesLocalTrack(t.title, t.artist, t.file, enriched.title, enriched.artist))
+                {
+                    enriched.folder = t.folder;
+                    break;
+                }
+            }
+        }
+        aiMatchView->updateActiveTrack(enriched);
     }
 }
 
@@ -3503,6 +3531,27 @@ std::vector<TrackItem> LibraryComponent::allLocalTrackItems() const
         items.insert(items.end(), usbTracks.begin(), usbTracks.end());
     }
     return items;
+}
+
+std::vector<CandidateTrackInfo> LibraryComponent::allLocalCandidateTracks() const
+{
+    auto items = allLocalTrackItems();
+    std::vector<CandidateTrackInfo> out;
+    out.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        CandidateTrackInfo c;
+        c.index = static_cast<int>(i + 1);
+        c.title = items[i].title;
+        c.artist = items[i].artist;
+        c.bpm = items[i].bpm;
+        c.key = items[i].key;
+        c.folder = items[i].folder;
+        c.duration = items[i].duration;
+        c.file = items[i].file;
+        out.push_back(std::move(c));
+    }
+    return out;
 }
 
 void LibraryComponent::setAutomixRunning(bool running)

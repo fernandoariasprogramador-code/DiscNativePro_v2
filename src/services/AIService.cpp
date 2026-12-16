@@ -2,8 +2,133 @@
 #include "YouTubeService.h"
 #include "SecretStore.h"
 #include "LanguageManager.h"
+#include "../audio/AudioEngine.h"
 #include <juce_events/juce_events.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <thread>
+
+namespace
+{
+std::atomic<int> gSessionEnergyIntent { static_cast<int>(AIEnergyIntent::Auto) };
+
+bool isGenericArtistPlaceholder(const juce::String& normalizedArtist)
+{
+    return normalizedArtist.isEmpty()
+        || normalizedArtist == "artista local"
+        || normalizedArtist == "local artist"
+        || normalizedArtist == "unknown"
+        || normalizedArtist == "unknown artist"
+        || normalizedArtist == "desconocido";
+}
+
+juce::StringArray tokenizeWords(const juce::String& normalized)
+{
+    juce::StringArray raw = juce::StringArray::fromTokens(normalized, " ", "");
+    juce::StringArray out;
+    for (const auto& t : raw)
+    {
+        auto trimmed = t.trim();
+        if (trimmed.isNotEmpty())
+            out.add(trimmed);
+    }
+    return out;
+}
+
+bool containsWordSequence(const juce::String& haystack, const juce::String& needle)
+{
+    if (needle.isEmpty() || haystack.isEmpty())
+        return false;
+    const juce::String paddedHay = " " + haystack + " ";
+    const juce::String paddedNeedle = " " + needle + " ";
+    return paddedHay.contains(paddedNeedle);
+}
+
+bool artistsCompatible(const juce::String& normTrackArtist,
+                       const juce::String& normFileName,
+                       const juce::String& normRecArtist)
+{
+    if (isGenericArtistPlaceholder(normRecArtist))
+        return true;
+
+    const bool trackArtistKnown = !isGenericArtistPlaceholder(normTrackArtist);
+    if (trackArtistKnown)
+    {
+        if (normTrackArtist == normRecArtist
+            || containsWordSequence(normTrackArtist, normRecArtist)
+            || containsWordSequence(normRecArtist, normTrackArtist))
+        {
+            return true;
+        }
+    }
+
+    if (normFileName.isNotEmpty() && containsWordSequence(normFileName, normRecArtist))
+        return true;
+
+    // Check shared significant artist tokens (length >= 3)
+    const auto recTokens = tokenizeWords(normRecArtist);
+    for (const auto& tok : recTokens)
+    {
+        if (tok.length() < 3 || tok == "the" || tok == "los" || tok == "las" || tok == "dj")
+            continue;
+        if ((trackArtistKnown && containsWordSequence(normTrackArtist, tok))
+            || containsWordSequence(normFileName, tok))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int camelotDistance(const juce::String& k1, const juce::String& k2)
+{
+    if (k1.isEmpty() || k2.isEmpty() || k1 == "--" || k2 == "--" || k1 == "YT" || k2 == "YT")
+        return 99;
+    auto s1 = k1.trim().toUpperCase();
+    auto s2 = k2.trim().toUpperCase();
+    if (s1 == s2)
+        return 0;
+
+    const int num1 = s1.retainCharacters("0123456789").getIntValue();
+    const int num2 = s2.retainCharacters("0123456789").getIntValue();
+    const juce::String let1 = s1.retainCharacters("AB");
+    const juce::String let2 = s2.retainCharacters("AB");
+    if (num1 < 1 || num1 > 12 || num2 < 1 || num2 > 12 || let1.isEmpty() || let2.isEmpty())
+        return 99;
+
+    if (num1 == num2 && let1 != let2)
+        return 1;
+
+    if (let1 == let2)
+    {
+        const int diff = std::abs(num1 - num2);
+        const int circular = std::min(diff, 12 - diff);
+        return circular;
+    }
+    return 99;
+}
+
+juce::String energyPromptInstruction(AIEnergyIntent intent)
+{
+    switch (intent)
+    {
+        case AIEnergyIntent::WarmUp:
+            return juce::String::fromUTF8("Intención energética: WARM-UP (inicio de sesión, groove contenido, energía 4-6/10, evita drops agresivos o picos prematuros).");
+        case AIEnergyIntent::Maintain:
+            return juce::String::fromUTF8("Intención energética: MANTENER (sostener exactamente el nivel actual de intensidad y flujo de pista sin saltos bruscos).");
+        case AIEnergyIntent::Build:
+            return juce::String::fromUTF8("Intención energética: SUBIR (progresión ascendente gradual +1 a +2 puntos de energía, construyendo tensión hacia el clímax).");
+        case AIEnergyIntent::Peak:
+            return juce::String::fromUTF8("Intención energética: PEAK TIME (máxima energía 8-10/10, himnos de pista, drops contundentes y alto impacto en el público).");
+        case AIEnergyIntent::CoolDown:
+            return juce::String::fromUTF8("Intención energética: BAJAR (transición descendente / cierre elegante, reduce intensidad progresivamente a 3-6/10 manteniendo coherencia musical).");
+        case AIEnergyIntent::Auto:
+        default:
+            return juce::String::fromUTF8("Intención energética: AUTO (mantener o elevar suavemente la energía según la vibra natural de la pista activa).");
+    }
+}
+} // namespace
 
 juce::File AIService::getSettingsFile()
 {
@@ -27,6 +152,7 @@ AIProvider AIService::getProvider()
             if (p == "claude") return AIProvider::Claude;
             if (p == "deepseek") return AIProvider::DeepSeek;
             if (p == "openrouter") return AIProvider::OpenRouter;
+            if (p == "local") return AIProvider::Local;
             return AIProvider::Gemini;
         }
     }
@@ -53,11 +179,12 @@ juce::String AIService::getProviderName(AIProvider provider)
 {
     switch (provider)
     {
-        case AIProvider::Gemini:   return "Google Gemini (Flash)";
-        case AIProvider::OpenAI:   return "OpenAI (ChatGPT)";
-        case AIProvider::Claude:   return "Anthropic Claude";
-        case AIProvider::DeepSeek: return "DeepSeek";
-        case AIProvider::OpenRouter: return "OpenRouter (200+ modelos)";
+        case AIProvider::Gemini:     return "Google Gemini";
+        case AIProvider::OpenAI:     return "OpenAI (ChatGPT)";
+        case AIProvider::Claude:     return "Anthropic Claude";
+        case AIProvider::DeepSeek:   return "DeepSeek";
+        case AIProvider::OpenRouter: return "OpenRouter";
+        case AIProvider::Local:      return LanguageManager::trUtf8("Local / Custom (Ollama, LM Studio)", "Local / Custom (Ollama, LM Studio)");
     }
     return "Google Gemini";
 }
@@ -66,11 +193,12 @@ juce::String AIService::getProviderKeyName(AIProvider provider)
 {
     switch (provider)
     {
-        case AIProvider::Gemini:   return "gemini";
-        case AIProvider::OpenAI:   return "openai";
-        case AIProvider::Claude:   return "claude";
-        case AIProvider::DeepSeek: return "deepseek";
+        case AIProvider::Gemini:     return "gemini";
+        case AIProvider::OpenAI:     return "openai";
+        case AIProvider::Claude:     return "claude";
+        case AIProvider::DeepSeek:   return "deepseek";
         case AIProvider::OpenRouter: return "openrouter";
+        case AIProvider::Local:      return "local";
     }
     return "gemini";
 }
@@ -94,13 +222,14 @@ juce::String AIService::getDefaultModel(AIProvider provider)
 {
     switch (provider)
     {
-        case AIProvider::Gemini:   return "gemini-3.8-flash";
-        case AIProvider::OpenAI:   return "gpt-4o-mini";
-        case AIProvider::Claude:   return "claude-3-5-haiku-20241022";
-        case AIProvider::DeepSeek: return "deepseek-chat";
+        case AIProvider::Gemini:     return "gemini-2.5-flash";
+        case AIProvider::OpenAI:     return "gpt-4.1-mini";
+        case AIProvider::Claude:     return "claude-haiku-4-5";
+        case AIProvider::DeepSeek:   return "deepseek-chat";
         case AIProvider::OpenRouter: return "google/gemini-2.5-flash";
+        case AIProvider::Local:      return "llama3.2";
     }
-    return "gemini-3.8-flash";
+    return "gemini-2.5-flash";
 }
 
 juce::StringArray AIService::getAvailableModels(AIProvider provider)
@@ -108,16 +237,18 @@ juce::StringArray AIService::getAvailableModels(AIProvider provider)
     switch (provider)
     {
         case AIProvider::Gemini:
-            return { "gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash" };
+            return { "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro" };
         case AIProvider::OpenAI:
-            return { "gpt-4o-mini", "gpt-4o" };
+            return { "gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o" };
         case AIProvider::Claude:
-            return { "claude-3-5-haiku-20241022", "claude-3-5-sonnet-20241022" };
+            return { "claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-5-haiku-20241022" };
         case AIProvider::DeepSeek:
             return { "deepseek-chat", "deepseek-reasoner" };
         case AIProvider::OpenRouter:
-            return { "google/gemini-2.5-flash", "anthropic/claude-3.5-haiku", "deepseek/deepseek-chat",
-                     "openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "x-ai/grok-3-mini" };
+            return { "google/gemini-2.5-flash", "anthropic/claude-haiku-4-5", "deepseek/deepseek-chat",
+                     "openai/gpt-4.1-mini", "meta-llama/llama-3.3-70b-instruct" };
+        case AIProvider::Local:
+            return { "llama3.2", "qwen2.5", "mistral", "gemma3", "deepseek-r1:8b" };
     }
     return { getDefaultModel(provider) };
 }
@@ -135,7 +266,15 @@ juce::String AIService::getModel(AIProvider provider)
             {
                 auto m = json[propId].toString().trim();
                 if (m.isNotEmpty())
+                {
+                    // Migrate obsolete non-existent Gemini presets transparently
+                    if (provider == AIProvider::Gemini
+                        && (m.equalsIgnoreCase("gemini-3.8-flash") || m.equalsIgnoreCase("gemini-3.6-flash")))
+                    {
+                        return getDefaultModel(provider);
+                    }
                     return m;
+                }
             }
         }
     }
@@ -255,7 +394,7 @@ void AIService::migrateLegacySecrets()
         return;
 
     const AIProvider allProviders[] { AIProvider::Gemini, AIProvider::OpenAI, AIProvider::Claude,
-                                      AIProvider::DeepSeek, AIProvider::OpenRouter };
+                                      AIProvider::DeepSeek, AIProvider::OpenRouter, AIProvider::Local };
 
     bool changed = false;
     for (auto provider : allProviders)
@@ -330,9 +469,80 @@ void AIService::setEnabled(bool enabled)
     file.replaceWithText(juce::JSON::toString(json));
 }
 
+juce::String AIService::getDefaultLocalEndpoint()
+{
+    return "http://localhost:11434/v1/chat/completions";
+}
+
+juce::String AIService::getLocalEndpoint()
+{
+    auto file = getSettingsFile();
+    if (file.existsAsFile())
+    {
+        auto json = juce::JSON::parse(file);
+        if (json.isObject() && json.hasProperty("aiLocalEndpoint"))
+        {
+            auto url = json["aiLocalEndpoint"].toString().trim();
+            if (url.isNotEmpty())
+                return url;
+        }
+    }
+    return getDefaultLocalEndpoint();
+}
+
+void AIService::setLocalEndpoint(const juce::String& endpoint)
+{
+    auto file = getSettingsFile();
+    juce::var json;
+    if (file.existsAsFile())
+        json = juce::JSON::parse(file);
+    if (!json.isObject())
+        json = juce::var(new juce::DynamicObject());
+
+    if (auto* obj = json.getDynamicObject())
+    {
+        const auto trimmed = endpoint.trim();
+        if (trimmed.isNotEmpty())
+            obj->setProperty("aiLocalEndpoint", trimmed);
+        else
+            obj->removeProperty("aiLocalEndpoint");
+    }
+    file.replaceWithText(juce::JSON::toString(json));
+}
+
 bool AIService::isConfigured()
 {
-    return getApiKey(getProvider()).isNotEmpty();
+    const auto provider = getProvider();
+    if (provider == AIProvider::Local)
+        return getLocalEndpoint().trim().isNotEmpty() && getModel(AIProvider::Local).trim().isNotEmpty();
+    return getApiKey(provider).isNotEmpty();
+}
+
+AIEnergyIntent AIService::getSessionEnergyIntent()
+{
+    const int val = gSessionEnergyIntent.load(std::memory_order_relaxed);
+    if (val >= (int)AIEnergyIntent::Auto && val <= (int)AIEnergyIntent::CoolDown)
+        return static_cast<AIEnergyIntent>(val);
+    return AIEnergyIntent::Auto;
+}
+
+void AIService::setSessionEnergyIntent(AIEnergyIntent intent)
+{
+    gSessionEnergyIntent.store(static_cast<int>(intent), std::memory_order_relaxed);
+}
+
+juce::String AIService::getEnergyIntentLabel(AIEnergyIntent intent)
+{
+    switch (intent)
+    {
+        case AIEnergyIntent::WarmUp:   return LanguageManager::trUtf8("Warm-up", "Warm-up");
+        case AIEnergyIntent::Maintain: return LanguageManager::trUtf8("Mantener", "Maintain");
+        case AIEnergyIntent::Build:    return LanguageManager::trUtf8("Subir", "Build");
+        case AIEnergyIntent::Peak:     return LanguageManager::trUtf8("Peak", "Peak");
+        case AIEnergyIntent::CoolDown: return LanguageManager::trUtf8("Bajar", "Cool-down");
+        case AIEnergyIntent::Auto:
+        default:                       return LanguageManager::trUtf8("Auto", "Auto");
+    }
 }
 
 juce::String AIService::buildPrompt(const CurrentTrackContext& context)
@@ -347,6 +557,20 @@ juce::String AIService::buildPrompt(const CurrentTrackContext& context)
         prompt << "- BPM Detectado: " << juce::String(context.bpm, 1) << "\n";
     if (context.key.isNotEmpty() && context.key != "--" && context.key != "YT")
         prompt << "- Tonalidad (Camelot): " << context.key << "\n";
+    prompt << "- " << energyPromptInstruction(context.energyIntent) << "\n";
+
+    if (context.recentTracks.size() > 0)
+    {
+        prompt << juce::String::fromUTF8("- Pistas recién reproducidas en esta sesión (PROHIBIDO repetirlas o recomendarlas): ");
+        const int maxRecent = std::min(context.recentTracks.size(), 15);
+        for (int i = 0; i < maxRecent; ++i)
+        {
+            if (i > 0) prompt << " | ";
+            prompt << "\"" << context.recentTracks[i] << "\"";
+        }
+        prompt << "\n";
+    }
+
     if (!context.libraryCandidates.empty())
     {
         prompt << "\n" << juce::String::fromUTF8("El DJ tiene las siguientes canciones en su biblioteca local disponible:\n");
@@ -363,14 +587,14 @@ juce::String AIService::buildPrompt(const CurrentTrackContext& context)
         }
         prompt << "\n";
         prompt << juce::String::fromUTF8("INSTRUCCIÓN CRÍTICA Y OBLIGATORIA:\n");
-        prompt << juce::String::fromUTF8("Debes armar la mejor sesión de AutoMix seleccionando ÚNICAMENTE canciones de la lista de canciones disponibles en la biblioteca local del DJ de arriba.\n");
+        prompt << juce::String::fromUTF8("Debes armar la mejor selección seleccionando ÚNICAMENTE canciones de la lista de canciones disponibles en la biblioteca local del DJ de arriba.\n");
         prompt << juce::String::fromUTF8("Elige hasta 10 canciones de esa lista (o todas las que consideres coherentes si hay menos de 10) ")
                << juce::String::fromUTF8("y ordénalas en la secuencia perfecta para mezclar de manera fluida.\n");
         prompt << juce::String::fromUTF8("Criterios de selección y orden:\n");
         prompt << juce::String::fromUTF8("1. Mismo artista o mismo estilo/género/carpeta.\n");
         prompt << juce::String::fromUTF8("2. Tempo (BPM) compatible y transición armónica (Camelot: mismo tono, relativo o +/-1).\n");
         prompt << juce::String::fromUTF8("   REGLA DE HALF-TIME / DOUBLE-TIME: Considera plenamente compatibles los tempos a mitad o doble (ej. 70-75 BPM de Trap/Dubstep/Reggaeton equivale y mezcla perfecto con 140-150 BPM). En un set con energía ascendente, ubica los temas de half-time en su tempo efectivo doble (~140-150 BPM) según su impacto y drop, NUNCA los envíes al inicio de la sesión como si fueran canciones lentas.\n");
-        prompt << juce::String::fromUTF8("3. Mantén o sube la energía de la sesión para el público.\n");
+        prompt << juce::String::fromUTF8("3. Respeta estrictamente la intención energética indicada arriba.\n");
         prompt << juce::String::fromUTF8("En el JSON de respuesta, pon en 'title' y 'artist' EXACTAMENTE los mismos nombres que aparecen en la lista numerada de arriba.\n");
         prompt << juce::String::fromUTF8("PROHIBIDO recomendar canciones que no estén en la lista de disponibles.\n");
     }
@@ -404,7 +628,7 @@ juce::String AIService::buildPrompt(const CurrentTrackContext& context)
         prompt << juce::String::fromUTF8("Paso 2: recomienda exactamente 10 canciones que el público y los DJs ponen JUNTO a esta canción ")
                << "(co-ocurrencia real en sets y sesiones, no canciones vagamente parecidas). "
                << juce::String::fromUTF8("Prioriza las de la lista de audiencia de arriba cuando encajen en género y energía.\n");
-        prompt << juce::String::fromUTF8("Paso 3: filtra por compatibilidad de mezcla: tempo cercano (+/- 4 BPM del detectado o relación armónica Half/Double-Time) y energía continua (escala 1-10).\n");
+        prompt << juce::String::fromUTF8("Paso 3: filtra por compatibilidad de mezcla: tempo cercano (+/- 4 BPM del detectado o relación armónica Half/Double-Time) y ajusta el nivel de energía (escala 1-10) a la intención energética indicada.\n");
         prompt << juce::String::fromUTF8("Si NO reconoces la pista (título genérico, artista desconocido o es muy nueva), pon \"known\": false en TODAS ")
                << juce::String::fromUTF8("y recomienda por género y energía en vez de inventar afinidades.\n");
     }
@@ -507,11 +731,16 @@ std::vector<AIRecommendation> AIService::parseResponse(AIProvider provider, cons
     {
         if (parsed.hasProperty("error"))
         {
-            outError = parsed["error"]["message"].toString();
+            const auto& errProp = parsed["error"];
+            if (errProp.isString())
+                outError = errProp.toString();
+            else if (errProp.isObject())
+                outError = errProp["message"].toString();
         }
-        else
+        if (outError.isEmpty())
         {
-            outError = "No se pudo interpretar el contenido generado por la IA.";
+            outError = LanguageManager::trUtf8("No se pudo interpretar el contenido generado por la IA.",
+                                               "Could not interpret the AI-generated content.");
         }
         return list;
     }
@@ -609,32 +838,263 @@ std::vector<AIRecommendation> AIService::parseResponse(AIProvider provider, cons
     return list;
 }
 
+bool AIService::executeChatRequest(AIProvider provider,
+                                     const juce::String& apiKey,
+                                     const juce::String& modelName,
+                                     const juce::String& localEndpoint,
+                                     const juce::String& promptText,
+                                     int maxTokens,
+                                     juce::String& outRawResponse,
+                                     juce::String& outError,
+                                     int& outStatusCode)
+{
+    outRawResponse = {};
+    outError = {};
+    outStatusCode = 0;
+
+    juce::String endpoint;
+    juce::String extraHeaders;
+    juce::var payload(new juce::DynamicObject());
+
+    auto populateOpenAIChatPayload = [&](bool useJsonFormat, double temperature) {
+        payload.getDynamicObject()->setProperty("model", modelName);
+
+        juce::var messagesArray;
+        juce::var msgObj(new juce::DynamicObject());
+        msgObj.getDynamicObject()->setProperty("role", "user");
+        msgObj.getDynamicObject()->setProperty("content", promptText);
+        messagesArray.append(msgObj);
+        payload.getDynamicObject()->setProperty("messages", messagesArray);
+
+        if (useJsonFormat)
+        {
+            juce::var respFmt(new juce::DynamicObject());
+            respFmt.getDynamicObject()->setProperty("type", "json_object");
+            payload.getDynamicObject()->setProperty("response_format", respFmt);
+        }
+        payload.getDynamicObject()->setProperty("max_tokens", maxTokens);
+        payload.getDynamicObject()->setProperty("temperature", temperature);
+    };
+
+    if (provider == AIProvider::Gemini)
+    {
+        endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent";
+        extraHeaders = "x-goog-api-key: " + apiKey;
+
+        juce::var partsArray;
+        juce::var partObj(new juce::DynamicObject());
+        partObj.getDynamicObject()->setProperty("text", promptText);
+        partsArray.append(partObj);
+
+        juce::var contentObj(new juce::DynamicObject());
+        contentObj.getDynamicObject()->setProperty("parts", partsArray);
+        juce::var contentsArray;
+        contentsArray.append(contentObj);
+        payload.getDynamicObject()->setProperty("contents", contentsArray);
+
+        juce::var genConfig(new juce::DynamicObject());
+        genConfig.getDynamicObject()->setProperty("responseMimeType", "application/json");
+        genConfig.getDynamicObject()->setProperty("maxOutputTokens", maxTokens);
+        payload.getDynamicObject()->setProperty("generationConfig", genConfig);
+    }
+    else if (provider == AIProvider::OpenAI)
+    {
+        endpoint = "https://api.openai.com/v1/chat/completions";
+        extraHeaders = "Authorization: Bearer " + apiKey;
+        populateOpenAIChatPayload(true, 0.0);
+    }
+    else if (provider == AIProvider::DeepSeek)
+    {
+        endpoint = "https://api.deepseek.com/chat/completions";
+        extraHeaders = "Authorization: Bearer " + apiKey;
+        populateOpenAIChatPayload(true, 0.0);
+    }
+    else if (provider == AIProvider::Claude)
+    {
+        endpoint = "https://api.anthropic.com/v1/messages";
+        extraHeaders = "x-api-key: " + apiKey + "\r\nanthropic-version: 2023-06-01";
+
+        payload.getDynamicObject()->setProperty("model", modelName);
+        payload.getDynamicObject()->setProperty("max_tokens", maxTokens);
+
+        juce::var messagesArray;
+        juce::var msgObj(new juce::DynamicObject());
+        msgObj.getDynamicObject()->setProperty("role", "user");
+        msgObj.getDynamicObject()->setProperty("content", promptText);
+        messagesArray.append(msgObj);
+        payload.getDynamicObject()->setProperty("messages", messagesArray);
+    }
+    else if (provider == AIProvider::OpenRouter)
+    {
+        // API compatible con OpenAI; sin response_format (algunos modelos free devuelven 400).
+        endpoint = "https://openrouter.ai/api/v1/chat/completions";
+        extraHeaders = "Authorization: Bearer " + apiKey
+                     + "\r\nHTTP-Referer: https://discnativepro.app"
+                     + "\r\nX-Title: DiscNativePro";
+        populateOpenAIChatPayload(false, 0.0);
+    }
+    else if (provider == AIProvider::Local)
+    {
+        endpoint = localEndpoint.trim().isNotEmpty() ? localEndpoint.trim() : getDefaultLocalEndpoint();
+        if (apiKey.trim().isNotEmpty())
+            extraHeaders = "Authorization: Bearer " + apiKey.trim();
+        populateOpenAIChatPayload(false, 0.0);
+    }
+
+    const juce::String postData = juce::JSON::toString(payload);
+    juce::String headers = "Content-Type: application/json";
+    if (extraHeaders.isNotEmpty())
+        headers += "\r\n" + extraHeaders;
+
+    const int timeoutMs = (provider == AIProvider::Local) ? 30000 : 15000;
+    auto request = juce::URL::createWithoutParsing(endpoint).withPOSTData(postData);
+    auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                       .withHttpRequestCmd("POST")
+                       .withExtraHeaders(headers)
+                       .withConnectionTimeoutMs(timeoutMs)
+                       .withNumRedirectsToFollow(3)
+                       .withStatusCode(&outStatusCode);
+
+    auto responseStream = request.createInputStream(options);
+    if (responseStream != nullptr)
+        outRawResponse = responseStream->readEntireStreamAsString();
+
+    if (outRawResponse.isEmpty())
+    {
+        if (provider == AIProvider::Local)
+        {
+            outError = LanguageManager::trUtf8("No se pudo conectar al servidor local (", "Could not connect to local server (")
+                     + endpoint
+                     + LanguageManager::trUtf8("). Verifica que Ollama o LM Studio esté iniciado.",
+                                               "). Make sure Ollama or LM Studio is running.");
+        }
+        else if (outStatusCode == 401 || outStatusCode == 403)
+        {
+            outError = LanguageManager::trUtf8("Autenticación rechazada (HTTP ", "Authentication rejected (HTTP ")
+                     + juce::String(outStatusCode) + ").";
+        }
+        else if (outStatusCode == 429)
+        {
+            outError = LanguageManager::trUtf8("Límite de peticiones alcanzado (HTTP 429). Intenta nuevamente en unos segundos.",
+                                               "Rate limit reached (HTTP 429). Please retry in a few seconds.");
+        }
+        else
+        {
+            outError = LanguageManager::trUtf8("No hubo respuesta del servidor o tiempo de espera agotado.",
+                                               "No response from server or request timed out.");
+        }
+        return false;
+    }
+
+    return true;
+}
+
+void AIService::testConnectionAsync(
+    AIProvider provider,
+    const juce::String& apiKey,
+    const juce::String& model,
+    const juce::String& localEndpoint,
+    std::function<void(bool, const juce::String&)> onComplete)
+{
+    auto cleanKey = apiKey.trim();
+    auto cleanEndpoint = localEndpoint.trim().isNotEmpty() ? localEndpoint.trim() : getDefaultLocalEndpoint();
+    auto cleanModel = model.trim();
+    if (!isValidModelName(cleanModel))
+        cleanModel = getDefaultModel(provider);
+
+    if (provider != AIProvider::Local && cleanKey.isEmpty())
+    {
+        juce::MessageManager::callAsync([onComplete]() {
+            if (onComplete)
+                onComplete(false, LanguageManager::trUtf8("Ingresa una clave API primero.", "Enter an API key first."));
+        });
+        return;
+    }
+
+    std::thread([provider, cleanKey, cleanModel, cleanEndpoint, onComplete]() {
+        const auto t0 = juce::Time::getMillisecondCounter();
+        juce::String rawResponse;
+        juce::String errorMsg;
+        int statusCode = 0;
+
+        const juce::String testPrompt = "Respond ONLY with JSON: {\"ok\": true}";
+        const bool gotResponse = executeChatRequest(provider, cleanKey, cleanModel, cleanEndpoint,
+                                                    testPrompt, 32, rawResponse, errorMsg, statusCode);
+
+        bool ok = false;
+        if (gotResponse)
+        {
+            auto parsed = juce::JSON::parse(rawResponse);
+            const bool hasApiErr = parsed.isObject()
+                && (parsed.hasProperty("error") || parsed["type"].toString() == "error");
+
+            if (hasApiErr || statusCode >= 400)
+            {
+                juce::String apiErr;
+                parseResponse(provider, rawResponse, apiErr);
+                if (apiErr.isEmpty())
+                    apiErr = "HTTP " + juce::String(statusCode);
+                errorMsg = (statusCode >= 400 ? ("HTTP " + juce::String(statusCode) + ": ") : juce::String()) + apiErr;
+            }
+            else if (parsed.isObject())
+            {
+                ok = true;
+            }
+            else
+            {
+                errorMsg = LanguageManager::trUtf8("Respuesta inesperada del servidor.", "Unexpected server response.");
+            }
+        }
+
+        const auto elapsedMs = juce::Time::getMillisecondCounter() - t0;
+        juce::String finalMsg;
+        if (ok)
+        {
+            finalMsg = LanguageManager::trUtf8("Conexión exitosa (", "Connection successful (")
+                     + cleanModel + " · " + juce::String(elapsedMs) + " ms)";
+        }
+        else
+        {
+            finalMsg = errorMsg;
+        }
+
+        juce::MessageManager::callAsync([onComplete, ok, finalMsg]() {
+            if (onComplete)
+                onComplete(ok, finalMsg);
+        });
+    }).detach();
+}
+
 void AIService::requestRecommendationsAsync(
     const CurrentTrackContext& context,
     std::function<void(const std::vector<AIRecommendation>&, const juce::String&)> onComplete)
 {
     auto provider = getProvider();
     auto apiKey = getApiKey(provider);
+    auto localEndpoint = getLocalEndpoint();
     auto modelName = getModel(provider).trim();
     if (!isValidModelName(modelName))
         modelName = getDefaultModel(provider);
 
-    if (apiKey.isEmpty())
+    if (provider != AIProvider::Local && apiKey.isEmpty())
     {
         juce::MessageManager::callAsync([onComplete]() {
-            onComplete({}, "Clave API no configurada para el proveedor seleccionado.");
+            if (onComplete)
+                onComplete({}, LanguageManager::trUtf8("Clave API no configurada para el proveedor seleccionado.",
+                                                       "API key is not configured for the selected provider."));
         });
         return;
     }
 
-    std::thread([context, provider, apiKey, modelName, onComplete]() {
+    std::thread([context, provider, apiKey, modelName, localEndpoint, onComplete]() {
 #if JUCE_DEBUG
         const auto t0 = juce::Time::getMillisecondCounter();
 #endif
 
         // Señal de audiencia en paralelo + caché (ver YouTubeService::getAudienceSignals)
         CurrentTrackContext enriched = context;
-        if (enriched.isVideo && enriched.videoId.isNotEmpty())
+        if (enriched.isVideo && enriched.videoId.isNotEmpty()
+            && enriched.scope == AISearchScope::Discover && enriched.libraryCandidates.empty())
         {
             auto signals = YouTubeService::getAudienceSignals(enriched.videoId);
             enriched.audienceAlsoPlays = signals.related;
@@ -646,170 +1106,175 @@ void AIService::requestRecommendationsAsync(
         juce::String parseError;
         bool apiError = false;
 
-        // A toda costa: reintento con auto-reparación si el modelo devuelve
-        // formato inválido (cualquier modelo de OpenRouter puede fallar).
+        // Reintento con auto-reparación si el modelo devuelve formato inválido
         for (int attempt = 0; attempt < 2 && recs.empty() && !apiError; ++attempt)
         {
             juce::String promptText = (attempt == 0)
                 ? buildPrompt(enriched)
                 : buildPrompt(enriched) + juce::String::fromUTF8("\n\nTu respuesta anterior no fue JSON válido. Responde SOLO el objeto JSON, sin nada más.");
-        juce::String endpoint;
-        juce::String postData;
-        juce::String extraHeaders;
 
-        juce::var payload(new juce::DynamicObject());
-
-        if (provider == AIProvider::Gemini)
-        {
-            endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent";
-            extraHeaders = "x-goog-api-key: " + apiKey;
-
-            // Gemini payload
-            juce::var partsArray;
-            juce::var partObj(new juce::DynamicObject());
-            partObj.getDynamicObject()->setProperty("text", promptText);
-            partsArray.append(partObj);
-
-            juce::var contentObj(new juce::DynamicObject());
-            contentObj.getDynamicObject()->setProperty("parts", partsArray);
-            juce::var contentsArray;
-            contentsArray.append(contentObj);
-
-            payload.getDynamicObject()->setProperty("contents", contentsArray);
-
-            juce::var genConfig(new juce::DynamicObject());
-            genConfig.getDynamicObject()->setProperty("responseMimeType", "application/json");
-            genConfig.getDynamicObject()->setProperty("maxOutputTokens", 1600); // 10 recs + margen anti-truncado
-            payload.getDynamicObject()->setProperty("generationConfig", genConfig);
-        }
-        else if (provider == AIProvider::OpenAI)
-        {
-            endpoint = "https://api.openai.com/v1/chat/completions";
-            extraHeaders = "Authorization: Bearer " + apiKey;
-
-            payload.getDynamicObject()->setProperty("model", modelName);
-
-            juce::var messagesArray;
-            juce::var msgObj(new juce::DynamicObject());
-            msgObj.getDynamicObject()->setProperty("role", "user");
-            msgObj.getDynamicObject()->setProperty("content", promptText);
-            messagesArray.append(msgObj);
-
-            payload.getDynamicObject()->setProperty("messages", messagesArray);
-
-            juce::var respFmt(new juce::DynamicObject());
-            respFmt.getDynamicObject()->setProperty("type", "json_object");
-            payload.getDynamicObject()->setProperty("response_format", respFmt);
-            payload.getDynamicObject()->setProperty("max_tokens", 1400);
-            payload.getDynamicObject()->setProperty("temperature", 0);
-        }
-        else if (provider == AIProvider::DeepSeek)
-        {
-            endpoint = "https://api.deepseek.com/chat/completions";
-            extraHeaders = "Authorization: Bearer " + apiKey;
-
-            payload.getDynamicObject()->setProperty("model", modelName);
-
-            juce::var messagesArray;
-            juce::var msgObj(new juce::DynamicObject());
-            msgObj.getDynamicObject()->setProperty("role", "user");
-            msgObj.getDynamicObject()->setProperty("content", promptText);
-            messagesArray.append(msgObj);
-
-            payload.getDynamicObject()->setProperty("messages", messagesArray);
-
-            juce::var respFmt(new juce::DynamicObject());
-            respFmt.getDynamicObject()->setProperty("type", "json_object");
-            payload.getDynamicObject()->setProperty("response_format", respFmt);
-            payload.getDynamicObject()->setProperty("max_tokens", 1400);
-            payload.getDynamicObject()->setProperty("temperature", 0);
-        }
-        else if (provider == AIProvider::Claude)
-        {
-            endpoint = "https://api.anthropic.com/v1/messages";
-            extraHeaders = "x-api-key: " + apiKey + "\r\nanthropic-version: 2023-06-01";
-
-            payload.getDynamicObject()->setProperty("model", modelName);
-            payload.getDynamicObject()->setProperty("max_tokens", 1600);
-
-            juce::var messagesArray;
-            juce::var msgObj(new juce::DynamicObject());
-            msgObj.getDynamicObject()->setProperty("role", "user");
-            msgObj.getDynamicObject()->setProperty("content", promptText);
-            messagesArray.append(msgObj);
-
-            payload.getDynamicObject()->setProperty("messages", messagesArray);
-        }
-        else if (provider == AIProvider::OpenRouter)
-        {
-            // API compatible con OpenAI; sin response_format (algunos modelos free devuelven 400).
-            // El salvamento por llaves de parseResponse cubre el formato.
-            endpoint = "https://openrouter.ai/api/v1/chat/completions";
-            extraHeaders = "Authorization: Bearer " + apiKey
-                         + "\r\nHTTP-Referer: https://discnativepro.app"
-                         + "\r\nX-Title: DiscNativePro";
-
-            payload.getDynamicObject()->setProperty("model", modelName);
-
-            juce::var orMessages;
-            juce::var orMsg(new juce::DynamicObject());
-            orMsg.getDynamicObject()->setProperty("role", "user");
-            orMsg.getDynamicObject()->setProperty("content", promptText);
-            orMessages.append(orMsg);
-
-            payload.getDynamicObject()->setProperty("messages", orMessages);
-            payload.getDynamicObject()->setProperty("max_tokens", 1600);
-            payload.getDynamicObject()->setProperty("temperature", 0);
-        }
-
-        postData = juce::JSON::toString(payload);
-
-        int statusCode = 0;
-        auto request = juce::URL::createWithoutParsing(endpoint).withPOSTData(postData);
-        auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
-                           .withHttpRequestCmd("POST")
-                           .withExtraHeaders("Content-Type: application/json\r\n" + extraHeaders)
-                           .withConnectionTimeoutMs(15000)
-                           .withNumRedirectsToFollow(3)
-                           .withStatusCode(&statusCode);
-        auto responseStream = request.createInputStream(options);
-
-        juce::String rawResponse;
-        if (responseStream != nullptr)
-            rawResponse = responseStream->readEntireStreamAsString();
-
-        if (rawResponse.isEmpty())
-        {
-            parseError = juce::String::fromUTF8("No hubo respuesta del servidor o tiempo de espera agotado.");
-            break;
-        }
-
-        {
-            // Distinguir error de API (key/créditos/rate-limit: no tiene sentido reintentar)
-            // de formato inválido (reintentable con auto-reparación).
-            auto envelope = juce::JSON::parse(rawResponse);
-            apiError = envelope.isObject()
-                && (envelope.hasProperty("error") || envelope["type"].toString() == "error");
-            if (apiError)
+            juce::String rawResponse;
+            int statusCode = 0;
+            if (!executeChatRequest(provider, apiKey, modelName, localEndpoint,
+                                    promptText, 1600, rawResponse, parseError, statusCode))
             {
-                parseResponse(provider, rawResponse, parseError); // extrae el mensaje de la API
                 break;
             }
-        }
-        recs = parseResponse(provider, rawResponse, parseError);
+
+            {
+                // Distinguir error de API (key/créditos/rate-limit: no tiene sentido reintentar)
+                // de formato inválido (reintentable con auto-reparación).
+                auto envelope = juce::JSON::parse(rawResponse);
+                apiError = envelope.isObject()
+                    && (envelope.hasProperty("error") || envelope["type"].toString() == "error" || statusCode >= 400);
+                if (apiError)
+                {
+                    parseResponse(provider, rawResponse, parseError); // extrae el mensaje de la API
+                    if (statusCode == 429 && parseError.isNotEmpty())
+                        parseError = "HTTP 429: " + parseError;
+                    break;
+                }
+            }
+            recs = parseResponse(provider, rawResponse, parseError);
         } // for attempt
 
-        if (recs.empty() && enriched.audienceAlsoPlays.size() > 0)
+        if (recs.empty() && enriched.audienceAlsoPlays.size() > 0 && enriched.libraryCandidates.empty())
         {
             // Fallback determinístico cero-IA desde Up Next: nunca pantalla roja
             // si hay señal de audiencia (funciona incluso sin key/créditos).
             recs = buildCrowdFallback(enriched);
             parseError = {};
         }
+
+        // Filtrar pistas recientes por seguridad si el modelo ignoró la instrucción
+        if (!recs.empty() && enriched.recentTracks.size() > 0)
+        {
+            std::vector<AIRecommendation> filtered;
+            filtered.reserve(recs.size());
+            for (const auto& r : recs)
+            {
+                if (!isTrackInRecentHistory(r.title, r.artist, r.localFile, enriched.recentTracks))
+                    filtered.push_back(r);
+            }
+            if (!filtered.empty())
+                recs = std::move(filtered);
+        }
+
         DBG("AI-Match: total " << (juce::Time::getMillisecondCounter() - t0) << " ms (" << recs.size() << " recs)");
 
         juce::MessageManager::callAsync([onComplete, recs, parseError]() {
-            onComplete(recs, parseError);
+            if (onComplete)
+                onComplete(recs, parseError);
+        });
+    }).detach();
+}
+
+void AIService::buildLocalAndCrowdRecommendationsAsync(
+    const CurrentTrackContext& context,
+    const std::vector<CandidateTrackInfo>& localCandidates,
+    std::function<void(const std::vector<AIRecommendation>&, const juce::String&)> onComplete)
+{
+    std::thread([context, localCandidates, onComplete]() {
+        CurrentTrackContext enriched = context;
+        if (enriched.scope == AISearchScope::Discover && enriched.isVideo && enriched.videoId.isNotEmpty())
+        {
+            auto signals = YouTubeService::getAudienceSignals(enriched.videoId);
+            enriched.audienceAlsoPlays = signals.related;
+            enriched.videoTags = signals.tags;
+        }
+
+        std::vector<AIRecommendation> recs;
+
+        // 1. En modo Descubrir, priorizar Crowd de YouTube si existe
+        if (enriched.scope == AISearchScope::Discover && enriched.audienceAlsoPlays.size() > 0)
+        {
+            recs = buildCrowdFallback(enriched);
+            // Filtrar pistas recién tocadas
+            if (enriched.recentTracks.size() > 0)
+            {
+                std::vector<AIRecommendation> filtered;
+                for (const auto& r : recs)
+                {
+                    if (!isTrackInRecentHistory(r.title, r.artist, r.localFile, enriched.recentTracks))
+                        filtered.push_back(r);
+                }
+                recs = std::move(filtered);
+            }
+            resolveLocalMatches(recs, localCandidates);
+        }
+
+        // 2. Completar hasta 10 (o generar todo en LocalLibrary / pistas locales) con el scorer compartido
+        if ((int)recs.size() < 10 && !localCandidates.empty())
+        {
+            auto scored = scoreLocalCandidates(enriched, localCandidates, true);
+            if (scored.empty())
+                scored = scoreLocalCandidates(enriched, localCandidates, false);
+
+            for (const auto& s : scored)
+            {
+                if ((int)recs.size() >= 10)
+                    break;
+
+                bool duplicate = false;
+                for (const auto& existing : recs)
+                {
+                    if ((existing.isLocal && existing.localFile == s.item.file)
+                        || matchesLocalTrack(s.item, existing.title, existing.artist))
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate)
+                    continue;
+
+                AIRecommendation rec;
+                rec.title = s.item.title.isNotEmpty() ? s.item.title : s.item.file.getFileNameWithoutExtension();
+                rec.artist = s.item.artist;
+                rec.bpm = s.item.bpm;
+                rec.key = s.item.key;
+                rec.genre = (s.item.folder.isNotEmpty() && s.item.folder != "Todas las Pistas")
+                                ? s.item.folder
+                                : LanguageManager::trUtf8("Biblioteca", "Library");
+                rec.isLocal = true;
+                rec.localFile = s.item.file;
+                rec.known = true;
+
+                const bool keyCompat = areCamelotKeysCompatible(enriched.key, s.item.key);
+                rec.matchType = keyCompat ? "harmonic" : "genre";
+
+                juce::StringArray reasons;
+                if (!isGenericArtistPlaceholder(normalizeTrackMetadata(enriched.artist))
+                    && artistsCompatible(normalizeTrackMetadata(s.item.artist),
+                                         normalizeTrackMetadata(s.item.file.getFileNameWithoutExtension()),
+                                         normalizeTrackMetadata(enriched.artist)))
+                {
+                    reasons.add(LanguageManager::trUtf8("mismo artista", "same artist"));
+                }
+                if (keyCompat)
+                    reasons.add(LanguageManager::trUtf8("armonía Camelot ", "Camelot harmony ") + s.item.key);
+                if (enriched.bpm > 20.0 && s.item.bpm > 20.0)
+                {
+                    const double normBpm = AudioEngine::normalizeBpmTo(s.item.bpm, enriched.bpm);
+                    const double diffPct = std::abs(normBpm - enriched.bpm) / enriched.bpm;
+                    if (diffPct <= 0.08)
+                        reasons.add(LanguageManager::trUtf8("tempo compatible", "compatible tempo"));
+                }
+                if (reasons.isEmpty())
+                    reasons.add(LanguageManager::trUtf8("afinidad local en tu biblioteca", "local library affinity"));
+
+                rec.reason = LanguageManager::trUtf8("Modo Local: ", "Local Mode: ") + reasons.joinIntoString(", ");
+                recs.push_back(std::move(rec));
+            }
+        }
+
+        const juce::String modeMsg = LanguageManager::trUtf8(
+            "Modo Local / Crowd (sin API key requerida)",
+            "Local / Crowd Mode (no API key required)");
+
+        juce::MessageManager::callAsync([onComplete, recs, modeMsg]() {
+            if (onComplete)
+                onComplete(recs, modeMsg);
         });
     }).detach();
 }
@@ -850,26 +1315,380 @@ std::vector<AIRecommendation> AIService::buildCrowdFallback(const CurrentTrackCo
     return list;
 }
 
+bool AIService::areCamelotKeysCompatible(const juce::String& k1, const juce::String& k2)
+{
+    return camelotDistance(k1, k2) <= 1;
+}
+
+juce::String AIService::normalizeTrackMetadata(const juce::String& text)
+{
+    if (text.isEmpty())
+        return {};
+
+    static const struct { const char* from; const char* to; } diacriticMap[] = {
+        { "á", "a" }, { "à", "a" }, { "â", "a" }, { "ä", "a" }, { "ã", "a" }, { "å", "a" },
+        { "é", "e" }, { "è", "e" }, { "ê", "e" }, { "ë", "e" },
+        { "í", "i" }, { "ì", "i" }, { "î", "i" }, { "ï", "i" },
+        { "ó", "o" }, { "ò", "o" }, { "ô", "o" }, { "ö", "o" }, { "õ", "o" }, { "ø", "o" },
+        { "ú", "u" }, { "ù", "u" }, { "û", "u" }, { "ü", "u" },
+        { "ñ", "n" }, { "ç", "c" }, { "ý", "y" }, { "ÿ", "y" },
+        { "ž", "z" }, { "š", "s" }, { "č", "c" }, { "ř", "r" }, { "ł", "l" }, { "đ", "d" }, { "ß", "ss" }
+    };
+
+    juce::String out = text.toLowerCase();
+    for (const auto& pair : diacriticMap)
+        out = out.replace(juce::String::fromUTF8(pair.from), pair.to);
+
+    // Strip [...] blocks completely (e.g. [Official Video], [HD], [Free Download])
+    for (;;)
+    {
+        const int open = out.indexOfChar('[');
+        if (open < 0)
+            break;
+        const int close = out.indexOfChar(open + 1, ']');
+        if (close < 0)
+            break;
+        out = out.substring(0, open) + " " + out.substring(close + 1);
+    }
+
+    // Strip common mix/edit parentheticals while keeping meaningful remix artist names
+    static const char* stripParens[] = {
+        "original mix", "extended mix", "radio edit", "club mix", "extended",
+        "original", "clean", "dirty", "explicit", "intro", "outro", "vip",
+        "official video", "official audio", "official music video", "lyric video",
+        "lyrics", "audio", "video", "hd", "hq", "remastered", "remaster"
+    };
+    int searchFrom = 0;
+    for (;;)
+    {
+        const int open = out.indexOfChar(searchFrom, '(');
+        if (open < 0)
+            break;
+        const int close = out.indexOfChar(open + 1, ')');
+        if (close < 0)
+            break;
+        const auto inner = out.substring(open + 1, close).trim();
+        bool shouldStrip = inner.startsWith("feat.") || inner.startsWith("feat ")
+                        || inner.startsWith("ft.") || inner.startsWith("ft ")
+                        || inner.startsWith("featuring ");
+        if (!shouldStrip)
+        {
+            for (const auto* s : stripParens)
+            {
+                if (inner == s)
+                {
+                    shouldStrip = true;
+                    break;
+                }
+            }
+        }
+        if (shouldStrip)
+            out = out.substring(0, open) + " " + out.substring(close + 1);
+        else
+            searchFrom = close + 1;
+    }
+
+    // Strip trailing unparenthesized mix suffixes and feat./ft. clauses
+    static const char* trailingSuffixes[] = {
+        " - original mix", " - extended mix", " - radio edit", " - club mix",
+        " original mix", " extended mix", " radio edit", " club mix"
+    };
+    for (const auto* s : trailingSuffixes)
+        out = out.replace(s, " ");
+
+    // Remove "feat." / "ft." / "featuring" marker and anything trailing after it up to " - " or end
+    for (const char* marker : { " feat. ", " feat ", " ft. ", " ft ", " featuring " })
+    {
+        const int idx = out.indexOf(marker);
+        if (idx >= 0)
+        {
+            const int dash = out.indexOf(idx + 1, " - ");
+            out = (dash >= 0) ? (out.substring(0, idx) + " " + out.substring(dash)) : out.substring(0, idx);
+        }
+    }
+
+    // Replace punctuation with spaces and collapse whitespace
+    juce::String cleaned;
+    bool prevSpace = true;
+    for (auto ch : out)
+    {
+        const auto c = (juce::juce_wchar) ch;
+        if (juce::CharacterFunctions::isLetterOrDigit(c))
+        {
+            cleaned << juce::String::charToString(c);
+            prevSpace = false;
+        }
+        else if (!prevSpace)
+        {
+            cleaned << ' ';
+            prevSpace = true;
+        }
+    }
+
+    return cleaned.trim();
+}
+
+bool AIService::matchesLocalTrack(const juce::String& trackTitle,
+                                  const juce::String& trackArtist,
+                                  const juce::File& trackFile,
+                                  const juce::String& recTitle,
+                                  const juce::String& recArtist)
+{
+    const auto rTitle = normalizeTrackMetadata(recTitle);
+    if (rTitle.isEmpty())
+        return false;
+
+    const auto rArtist = normalizeTrackMetadata(recArtist);
+    const auto tTitle = normalizeTrackMetadata(trackTitle);
+    const auto tArtist = normalizeTrackMetadata(trackArtist);
+    const auto fName = normalizeTrackMetadata(trackFile.getFileNameWithoutExtension());
+
+    const bool artistOk = artistsCompatible(tArtist, fName, rArtist);
+
+    // 1. Exact normalized title match
+    if (tTitle.isNotEmpty() && tTitle == rTitle)
+    {
+        // If both artists are explicitly known and completely disjoint, avoid colliding different songs with same short title
+        if (!isGenericArtistPlaceholder(tArtist) && !isGenericArtistPlaceholder(rArtist) && !artistOk && rTitle.length() < 12)
+            return false;
+        return true;
+    }
+
+    // 2. Artist confirmed + title word-level / containment match
+    if (!isGenericArtistPlaceholder(rArtist) && artistOk)
+    {
+        if (tTitle.isNotEmpty() && (containsWordSequence(tTitle, rTitle) || containsWordSequence(rTitle, tTitle)))
+            return true;
+        if (fName.isNotEmpty() && containsWordSequence(fName, rTitle))
+            return true;
+
+        // Significant title token overlap (>= 3 chars)
+        const auto rTokens = tokenizeWords(rTitle);
+        int matchedTokens = 0;
+        int sigTokens = 0;
+        for (const auto& tok : rTokens)
+        {
+            if (tok.length() < 3)
+                continue;
+            ++sigTokens;
+            if ((tTitle.isNotEmpty() && containsWordSequence(tTitle, tok))
+                || (fName.isNotEmpty() && containsWordSequence(fName, tok)))
+            {
+                ++matchedTokens;
+            }
+        }
+        if (sigTokens > 0 && matchedTokens == sigTokens)
+            return true;
+    }
+
+    // 3. No reliable artist match (e.g. YouTube channel name != artist or missing tag):
+    // require a sufficiently specific multi-word or long title match at word boundaries
+    const auto rWords = tokenizeWords(rTitle);
+    const bool specificTitle = (rWords.size() >= 2 && rTitle.length() >= 8) || rTitle.length() >= 11;
+    if (specificTitle)
+    {
+        if (tTitle.isNotEmpty() && (containsWordSequence(tTitle, rTitle) || (tTitle.length() >= 8 && containsWordSequence(rTitle, tTitle))))
+            return true;
+        if (fName.isNotEmpty() && containsWordSequence(fName, rTitle))
+            return true;
+    }
+
+    return false;
+}
+
+bool AIService::matchesLocalTrack(const CandidateTrackInfo& candidate,
+                                  const juce::String& recTitle,
+                                  const juce::String& recArtist)
+{
+    return matchesLocalTrack(candidate.title, candidate.artist, candidate.file, recTitle, recArtist);
+}
+
+bool AIService::isTrackInRecentHistory(const juce::String& trackTitle,
+                                       const juce::String& trackArtist,
+                                       const juce::File& trackFile,
+                                       const juce::StringArray& recentTracks)
+{
+    for (const auto& entry : recentTracks)
+    {
+        const auto trimmed = entry.trim();
+        if (trimmed.isEmpty())
+            continue;
+
+        if (trackFile != juce::File() && trimmed == trackFile.getFullPathName())
+            return true;
+
+        juce::String histTitle = trimmed;
+        juce::String histArtist;
+        const int sep = trimmed.indexOf(" - ");
+        const int emSep = trimmed.indexOf(juce::String::fromUTF8(" — "));
+        if (emSep > 0)
+        {
+            histTitle = trimmed.substring(0, emSep).trim();
+            histArtist = trimmed.substring(emSep + 3).trim();
+        }
+        else if (sep > 0)
+        {
+            histTitle = trimmed.substring(0, sep).trim();
+            histArtist = trimmed.substring(sep + 3).trim();
+        }
+
+        if (matchesLocalTrack(trackTitle, trackArtist, trackFile, histTitle, histArtist))
+            return true;
+    }
+    return false;
+}
+
+std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
+    const CurrentTrackContext& context,
+    const std::vector<CandidateTrackInfo>& candidates,
+    bool excludeRecent)
+{
+    std::vector<ScoredTrackCandidate> scored;
+    scored.reserve(candidates.size());
+
+    const auto curArtistNorm = normalizeTrackMetadata(context.artist);
+    const bool curArtistKnown = !isGenericArtistPlaceholder(curArtistNorm);
+    const auto curFolder = context.folder.trim();
+
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        const auto& c = candidates[i];
+
+        // Exclude active track itself
+        if (context.title.isNotEmpty() && matchesLocalTrack(c, context.title, context.artist))
+            continue;
+
+        // Exclude very short clips (< 60s) if duration is known
+        if (c.duration > 0.0 && c.duration < 60.0)
+            continue;
+
+        // Exclude recently played tracks in session
+        if (excludeRecent && context.recentTracks.size() > 0
+            && isTrackInRecentHistory(c.title, c.artist, c.file, context.recentTracks))
+        {
+            continue;
+        }
+
+        int score = 0;
+        const auto candArtistNorm = normalizeTrackMetadata(c.artist);
+        const auto candFileNorm = normalizeTrackMetadata(c.file.getFileNameWithoutExtension());
+
+        // 1. Artist affinity
+        if (curArtistKnown && !isGenericArtistPlaceholder(candArtistNorm))
+        {
+            if (candArtistNorm == curArtistNorm)
+                score += 60;
+            else if (artistsCompatible(candArtistNorm, candFileNorm, curArtistNorm))
+                score += 45;
+        }
+
+        // 2. Folder / Genre affinity
+        if (curFolder.isNotEmpty() && c.folder.isNotEmpty()
+            && curFolder != "Todas las Pistas" && c.folder != "Todas las Pistas")
+        {
+            if (c.folder.equalsIgnoreCase(curFolder))
+                score += 35;
+        }
+
+        // 3. BPM proximity with Half-Time / Double-Time + energy curve intention
+        if (context.bpm > 20.0 && c.bpm > 20.0)
+        {
+            const double candNorm = AudioEngine::normalizeBpmTo(c.bpm, context.bpm);
+            const double signedDelta = (candNorm - context.bpm) / context.bpm;
+            const double absDiff = std::abs(signedDelta);
+
+            if (absDiff <= 0.04)
+                score += 25;
+            else if (absDiff <= 0.08)
+                score += 18;
+            else if (absDiff <= 0.15)
+                score += 8;
+
+            switch (context.energyIntent)
+            {
+                case AIEnergyIntent::WarmUp:
+                case AIEnergyIntent::CoolDown:
+                    if (signedDelta >= -0.08 && signedDelta <= 0.01)
+                        score += 10;
+                    else if (signedDelta > 0.05)
+                        score -= 8;
+                    break;
+                case AIEnergyIntent::Build:
+                    if (signedDelta >= 0.005 && signedDelta <= 0.07)
+                        score += 12;
+                    else if (signedDelta < -0.04)
+                        score -= 6;
+                    break;
+                case AIEnergyIntent::Peak:
+                    if (candNorm >= 124.0 || signedDelta >= 0.0)
+                        score += 10;
+                    break;
+                case AIEnergyIntent::Maintain:
+                    if (absDiff <= 0.025)
+                        score += 10;
+                    break;
+                case AIEnergyIntent::Auto:
+                default:
+                    break;
+            }
+        }
+
+        // 4. Harmonic Key (Camelot Wheel)
+        const int keyDist = camelotDistance(context.key, c.key);
+        if (keyDist == 0)
+            score += 22;
+        else if (keyDist == 1)
+            score += 16;
+        else if (keyDist == 2)
+            score += 5;
+
+        ScoredTrackCandidate entry;
+        entry.score = score;
+        entry.originalIndex = static_cast<int>(i);
+        entry.item = c;
+        scored.push_back(std::move(entry));
+    }
+
+    std::stable_sort(scored.begin(), scored.end(), [](const ScoredTrackCandidate& a, const ScoredTrackCandidate& b) {
+        return a.score > b.score;
+    });
+
+    return scored;
+}
+
 void AIService::resolveLocalMatches(std::vector<AIRecommendation>& recs,
                                     const std::vector<juce::File>& localLibraryFiles)
+{
+    std::vector<CandidateTrackInfo> wrapped;
+    wrapped.reserve(localLibraryFiles.size());
+    for (const auto& f : localLibraryFiles)
+    {
+        CandidateTrackInfo c;
+        c.title = f.getFileNameWithoutExtension();
+        c.file = f;
+        wrapped.push_back(std::move(c));
+    }
+    resolveLocalMatches(recs, wrapped);
+}
+
+void AIService::resolveLocalMatches(std::vector<AIRecommendation>& recs,
+                                    const std::vector<CandidateTrackInfo>& localCandidates)
 {
     for (auto& r : recs)
     {
         r.isLocal = false;
         r.localFile = juce::File();
 
-        auto cleanTitle = r.title.toLowerCase().trim();
-        auto cleanArtist = r.artist.toLowerCase().trim();
-
-        for (const auto& f : localLibraryFiles)
+        for (const auto& c : localCandidates)
         {
-            auto fname = f.getFileNameWithoutExtension().toLowerCase();
-            // Check if both artist and title are inside the filename
-            if (fname.contains(cleanTitle) || 
-               (cleanArtist.isNotEmpty() && fname.contains(cleanArtist) && fname.contains(cleanTitle.substring(0, 5))))
+            if (matchesLocalTrack(c, r.title, r.artist))
             {
                 r.isLocal = true;
-                r.localFile = f;
+                r.localFile = c.file;
+                if (r.bpm <= 0.0 && c.bpm > 0.0)
+                    r.bpm = c.bpm;
+                if (r.key.isEmpty() && c.key.isNotEmpty() && c.key != "--")
+                    r.key = c.key;
                 break;
             }
         }

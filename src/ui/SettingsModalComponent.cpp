@@ -21,6 +21,34 @@
 
 namespace
 {
+    AIProvider providerFromComboId(int id)
+    {
+        switch (id)
+        {
+            case 1: return AIProvider::Gemini;
+            case 2: return AIProvider::OpenAI;
+            case 3: return AIProvider::Claude;
+            case 4: return AIProvider::DeepSeek;
+            case 5: return AIProvider::OpenRouter;
+            case 6: return AIProvider::Local;
+            default: return AIProvider::Gemini;
+        }
+    }
+
+    int comboIdFromProvider(AIProvider p)
+    {
+        switch (p)
+        {
+            case AIProvider::Gemini: return 1;
+            case AIProvider::OpenAI: return 2;
+            case AIProvider::Claude: return 3;
+            case AIProvider::DeepSeek: return 4;
+            case AIProvider::OpenRouter: return 5;
+            case AIProvider::Local: return 6;
+        }
+        return 1;
+    }
+
     juce::String stemsStatusDescription()
     {
         const bool four = StemSeparationService::isModelAvailable();
@@ -1117,16 +1145,32 @@ void SettingsModalComponent::refreshLanguage()
 
     // Tab 6: IA
     aiSectionTitle.setText(LanguageManager::trUtf8("Inteligencia Artificial (AI Smart Match)", "Artificial Intelligence (AI Smart Match)"), juce::dontSendNotification);
-    aiDescLabel.setText(LanguageManager::trUtf8("Analiza la pista en reproducción (local o YouTube) y sugiere mezclas armónicas por género, tempo y Camelot Key.\nElige tu proveedor preferido e ingresa tu clave API personal.", "Analyzes the currently playing track (local or YouTube) and suggests harmonic transitions by genre, tempo and Camelot Key.\nChoose your provider and enter your personal API key."), juce::dontSendNotification);
+    aiSectionTitle.setFont(juce::FontOptions(UiType::heading, juce::Font::bold));
+    aiDescLabel.setText(LanguageManager::trUtf8("Analiza la pista en reproducción (local o YouTube) y sugiere mezclas armónicas por género, tempo y Camelot Key.\nElige un proveedor cloud o conecta un LLM local (Ollama / LM Studio). Sin clave API se activa el Modo Local / Crowd.",
+                                                  "Analyzes the currently playing track (local or YouTube) and suggests harmonic transitions by genre, tempo and Camelot Key.\nChoose a cloud provider or connect a local LLM (Ollama / LM Studio). Without an API key, Local / Crowd Mode stays active."), juce::dontSendNotification);
     aiEnabledToggle.setButtonText(LanguageManager::trUtf8("Habilitar Recomendaciones Inteligentes de IA", "Enable AI Smart Recommendations"));
     aiEnabledToggle.setTooltip(LanguageManager::trUtf8("Activa las sugerencias de canciones con IA", "Enables AI track suggestions"));
     aiProviderLabel.setText(LanguageManager::trUtf8("Proveedor de Inteligencia Artificial:", "AI Provider:"), juce::dontSendNotification);
+    {
+        const int curProvId = aiProviderCombo.getSelectedId();
+        aiProviderCombo.clear(juce::dontSendNotification);
+        aiProviderCombo.addItem("Google Gemini (AI Studio)", 1);
+        aiProviderCombo.addItem("OpenAI (ChatGPT / GPT-4.1)", 2);
+        aiProviderCombo.addItem("Anthropic Claude", 3);
+        aiProviderCombo.addItem("DeepSeek (V3 / R1)", 4);
+        aiProviderCombo.addItem("OpenRouter (200+ models)", 5);
+        aiProviderCombo.addItem(LanguageManager::trUtf8("Local / Custom (Ollama, LM Studio)", "Local / Custom (Ollama, LM Studio)"), 6);
+        aiProviderCombo.setSelectedId(curProvId > 0 ? curProvId : comboIdFromProvider(AIService::getProvider()), juce::dontSendNotification);
+    }
     aiModelLabel.setText(LanguageManager::trUtf8("Modelo (editable: elige o pega uno nuevo):", "Model (editable: pick or paste a new one):"), juce::dontSendNotification);
-    aiApiKeyLabel.setText(LanguageManager::trUtf8("Clave API (API Key) del Proveedor Seleccionado:", "API Key for Selected Provider:"), juce::dontSendNotification);
-    aiApiKeyEditor.setTextToShowWhenEmpty(LanguageManager::trUtf8("Pega tu API Key...", "Paste your API Key..."), juce::Colour::fromRGB(100, 108, 125));
+    aiLocalUrlLabel.setText(LanguageManager::trUtf8("Endpoint Base URL (OpenAI-compatible):", "Base URL Endpoint (OpenAI-compatible):"), juce::dontSendNotification);
+    aiLocalUrlEditor.setTextToShowWhenEmpty(AIService::getDefaultLocalEndpoint(), juce::Colour::fromRGB(100, 108, 125));
     clearAiApiKeyBtn.setText(LanguageManager::trUtf8("Borrar Key", "Clear Key"));
     clearAiApiKeyBtn.setTooltip(LanguageManager::trUtf8("Borra la clave API del proveedor de IA", "Clear the AI provider API key"));
-    aiInfoCard.setText(LanguageManager::trUtf8("Obtén tu API Key gratuita:\n• Google Gemini: aistudio.google.com (15 req/min sin costo)\n• OpenAI: platform.openai.com\n• Anthropic: console.anthropic.com\n• DeepSeek: platform.deepseek.com\n• OpenRouter: openrouter.ai (una key, 200+ modelos)", "Get your free API Key:\n• Google Gemini: aistudio.google.com (15 req/min free)\n• OpenAI: platform.openai.com\n• Anthropic: console.anthropic.com\n• DeepSeek: platform.deepseek.com\n• OpenRouter: openrouter.ai (one key, 200+ models)"), juce::dontSendNotification);
+    aiTestBtn.setText(LanguageManager::trUtf8("Probar conexión", "Test connection"));
+    aiTestBtn.setTooltip(LanguageManager::trUtf8("Valida el endpoint, modelo y clave API actuales", "Validate the current endpoint, model and API key"));
+    aiInfoCard.setText(LanguageManager::trUtf8("Opciones disponibles:\n• Google Gemini: aistudio.google.com (capa gratuita)\n• OpenAI / Anthropic / DeepSeek / OpenRouter\n• IA Local (sin API Key): Ollama (http://localhost:11434/v1/chat/completions) o LM Studio (http://localhost:1234/v1/chat/completions)",
+                                               "Available options:\n• Google Gemini: aistudio.google.com (free tier)\n• OpenAI / Anthropic / DeepSeek / OpenRouter\n• Local AI (no API Key): Ollama (http://localhost:11434/v1/chat/completions) or LM Studio (http://localhost:1234/v1/chat/completions)"), juce::dontSendNotification);
 
     // Tab 7: Donar
     donateTitleLabel.setText(LanguageManager::trUtf8("Apoya DiscNativePro", "Support DiscNativePro"), juce::dontSendNotification);    donateDescLabel.setText(LanguageManager::trUtf8("¿Estás disfrutando de DiscNativePro? Puedes apoyar el desarrollo y las futuras funcionalidades regalándome un café.", "Enjoying DiscNativePro? You can support development and upcoming features by buying me a coffee."), juce::dontSendNotification);
@@ -2378,7 +2422,9 @@ void SettingsModalComponent::setupSearchIndex()
     add(6, "Recomendaciones con IA", "AI recommendations", &aiEnabledToggle);
     add(6, "Proveedor de IA", "AI provider", &aiProviderCombo);
     add(6, "Modelo de IA", "AI model", &aiModelCombo);
+    add(6, "URL del servidor local IA (Ollama / LM Studio)", "Local AI server URL (Ollama / LM Studio)", &aiLocalUrlEditor);
     add(6, "API key de IA", "AI API key", &aiApiKeyEditor);
+    add(6, "Probar conexión de IA", "Test AI connection", &aiTestBtn);
     add(6, "Borrar API key de IA", "Clear AI API key", &clearAiApiKeyBtn);
 
     // Tab 7: Donar
@@ -2474,35 +2520,6 @@ void SettingsModalComponent::jumpToSearchResult(int matchedPos)
     resultsList.setVisible(false);
 }
 
-namespace
-{
-AIProvider providerFromComboId(int id)
-{
-    switch (id)
-    {
-        case 1: return AIProvider::Gemini;
-        case 2: return AIProvider::OpenAI;
-        case 3: return AIProvider::Claude;
-        case 4: return AIProvider::DeepSeek;
-        case 5: return AIProvider::OpenRouter;
-        default: return AIProvider::Gemini;
-    }
-}
-
-int comboIdFromProvider(AIProvider p)
-{
-    switch (p)
-    {
-        case AIProvider::Gemini: return 1;
-        case AIProvider::OpenAI: return 2;
-        case AIProvider::Claude: return 3;
-        case AIProvider::DeepSeek: return 4;
-        case AIProvider::OpenRouter: return 5;
-    }
-    return 1;
-}
-} // namespace
-
 void SettingsModalComponent::setupAITab()
 {
     aiSectionTitle.setText(juce::String::fromUTF8("Inteligencia Artificial (AI Smart Match)"), juce::dontSendNotification);
@@ -2510,28 +2527,26 @@ void SettingsModalComponent::setupAITab()
     aiSectionTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(192, 132, 252));
     bodyContent.addChildComponent(aiSectionTitle);
 
-    aiDescLabel.setText(juce::String::fromUTF8("Analiza la pista en reproducción (local o YouTube) y sugiere mezclas armónicas por género, tempo y Camelot Key.\nElige tu proveedor preferido e ingresa tu clave API personal."), juce::dontSendNotification);
     aiDescLabel.setFont(juce::FontOptions(UiType::caption));
     aiDescLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
     bodyContent.addChildComponent(aiDescLabel);
 
-    aiEnabledToggle.setButtonText(juce::String::fromUTF8("Habilitar Recomendaciones Inteligentes de IA"));
     aiEnabledToggle.setColour(juce::ToggleButton::textColourId, juce::Colours::white);
     aiEnabledToggle.setColour(juce::ToggleButton::tickColourId, juce::Colour::fromRGB(168, 85, 247));
     aiEnabledToggle.setToggleState(AIService::isEnabled(), juce::dontSendNotification);
     aiEnabledToggle.onClick = [this]() { updateTabVisibility(); };
     bodyContent.addChildComponent(aiEnabledToggle);
 
-    aiProviderLabel.setText("Proveedor de Inteligencia Artificial:", juce::dontSendNotification);
     aiProviderLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
     aiProviderLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(180, 185, 200));
     bodyContent.addChildComponent(aiProviderLabel);
 
-    aiProviderCombo.addItem("Google Gemini (Flash - Gratuito en AI Studio)", 1);
-    aiProviderCombo.addItem("OpenAI (ChatGPT / GPT-4o mini)", 2);
-    aiProviderCombo.addItem("Anthropic Claude (Claude 3.5 Haiku)", 3);
-    aiProviderCombo.addItem("DeepSeek (DeepSeek V3 / R1)", 4);
-    aiProviderCombo.addItem("OpenRouter (Key sk-or-v1...)", 5);
+    aiProviderCombo.addItem("Google Gemini (AI Studio)", 1);
+    aiProviderCombo.addItem("OpenAI (ChatGPT / GPT-4.1)", 2);
+    aiProviderCombo.addItem("Anthropic Claude", 3);
+    aiProviderCombo.addItem("DeepSeek (V3 / R1)", 4);
+    aiProviderCombo.addItem("OpenRouter (200+ models)", 5);
+    aiProviderCombo.addItem("Local / Custom (Ollama, LM Studio)", 6);
 
     auto curProv = AIService::getProvider();
     int provId = comboIdFromProvider(curProv);
@@ -2539,28 +2554,39 @@ void SettingsModalComponent::setupAITab()
     aiProviderCombo.onChange = [this]() {
         AIProvider p = providerFromComboId(aiProviderCombo.getSelectedId());
         aiApiKeyEditor.setText(AIService::getApiKey(p), juce::dontSendNotification);
+        aiTestStatusLabel.setText({}, juce::dontSendNotification);
         refreshAiModelOptions();
         updateTabVisibility();
+        resized();
     };
     bodyContent.addChildComponent(aiProviderCombo);
 
     // Modelo configurable por proveedor: ComboBox editable = presets + texto libre.
-    // ponytail: un solo control cubre selector y campo custom; evita un TextEditor extra.
     aiModelLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
     aiModelLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(180, 185, 200));
     bodyContent.addChildComponent(aiModelLabel);
 
     aiModelCombo.setEditableText(true);
     aiModelCombo.setJustificationType(juce::Justification::centredLeft);
+    aiModelCombo.onChange = [this]() { updateTabVisibility(); };
     refreshAiModelOptions();
     bodyContent.addChildComponent(aiModelCombo);
 
-    aiApiKeyLabel.setText("Clave API (API Key) del Proveedor Seleccionado:", juce::dontSendNotification);
+    aiLocalUrlLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
+    aiLocalUrlLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(180, 185, 200));
+    bodyContent.addChildComponent(aiLocalUrlLabel);
+
+    aiLocalUrlEditor.setColour(juce::TextEditor::backgroundColourId, juce::Colour::fromRGB(17, 19, 26));
+    aiLocalUrlEditor.setColour(juce::TextEditor::textColourId, juce::Colours::white);
+    aiLocalUrlEditor.setColour(juce::TextEditor::outlineColourId, juce::Colour::fromRGB(38, 43, 58));
+    aiLocalUrlEditor.setText(AIService::getLocalEndpoint(), juce::dontSendNotification);
+    aiLocalUrlEditor.onTextChange = [this]() { updateTabVisibility(); };
+    bodyContent.addChildComponent(aiLocalUrlEditor);
+
     aiApiKeyLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
     aiApiKeyLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(180, 185, 200));
     bodyContent.addChildComponent(aiApiKeyLabel);
 
-    aiApiKeyEditor.setTextToShowWhenEmpty("Pega tu API Key...", juce::Colour::fromRGB(100, 108, 125));
     aiApiKeyEditor.setColour(juce::TextEditor::backgroundColourId, juce::Colour::fromRGB(17, 19, 26));
     aiApiKeyEditor.setColour(juce::TextEditor::textColourId, juce::Colours::white);
     aiApiKeyEditor.setColour(juce::TextEditor::outlineColourId, juce::Colour::fromRGB(38, 43, 58));
@@ -2569,7 +2595,6 @@ void SettingsModalComponent::setupAITab()
     aiApiKeyEditor.onTextChange = [this]() { updateTabVisibility(); };
     bodyContent.addChildComponent(aiApiKeyEditor);
 
-    clearAiApiKeyBtn.setText("Borrar Key");
     clearAiApiKeyBtn.setFontSize(UiType::caption);
     clearAiApiKeyBtn.setCornerRadius(3.0f);
     clearAiApiKeyBtn.setCustomColours(juce::Colour::fromRGB(32, 35, 48),
@@ -2584,10 +2609,41 @@ void SettingsModalComponent::setupAITab()
     };
     bodyContent.addChildComponent(clearAiApiKeyBtn);
 
+    aiTestBtn.setFontSize(UiType::caption);
+    aiTestBtn.setCornerRadius(3.0f);
+    aiTestBtn.setCustomColours(juce::Colour::fromRGB(32, 35, 48),
+                               UiPalette::accentBright,
+                               UiPalette::accentBright,
+                               UiPalette::accent.withAlpha(0.55f));
+    aiTestBtn.onClick = [this]() {
+        AIProvider p = providerFromComboId(aiProviderCombo.getSelectedId());
+        aiTestStatusLabel.setText(LanguageManager::trUtf8("Probando conexión…", "Testing connection…"),
+                                  juce::dontSendNotification);
+        aiTestStatusLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
+        juce::Component::SafePointer<SettingsModalComponent> safeThis(this);
+        AIService::testConnectionAsync(
+            p,
+            aiApiKeyEditor.getText().trim(),
+            aiModelCombo.getText().trim(),
+            aiLocalUrlEditor.getText().trim(),
+            [safeThis](bool ok, const juce::String& message) {
+                if (safeThis == nullptr)
+                    return;
+                safeThis->aiTestStatusLabel.setText(message, juce::dontSendNotification);
+                safeThis->aiTestStatusLabel.setColour(
+                    juce::Label::textColourId,
+                    ok ? juce::Colour::fromRGB(74, 222, 128) : juce::Colour::fromRGB(248, 113, 113));
+            });
+    };
+    bodyContent.addChildComponent(aiTestBtn);
+
+    aiTestStatusLabel.setFont(juce::FontOptions(UiType::caption, juce::Font::plain));
+    aiTestStatusLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
+    bodyContent.addChildComponent(aiTestStatusLabel);
+
     aiStatusBadge.setFont(juce::FontOptions(UiType::body, juce::Font::bold));
     bodyContent.addChildComponent(aiStatusBadge);
 
-    aiInfoCard.setText(juce::String::fromUTF8("Obtén tu API Key gratuita:\n• Google Gemini: aistudio.google.com (15 req/min sin costo)\n• OpenAI: platform.openai.com\n• Anthropic: console.anthropic.com\n• DeepSeek: platform.deepseek.com\n• OpenRouter: openrouter.ai (una key, 200+ modelos)"), juce::dontSendNotification);
     aiInfoCard.setFont(juce::FontOptions(UiType::caption));
     aiInfoCard.setColour(juce::Label::textColourId, juce::Colour::fromRGB(140, 145, 160));
     aiInfoCard.setJustificationType(juce::Justification::topLeft);
@@ -3372,6 +3428,8 @@ void SettingsModalComponent::updateTabVisibility()
 
     // AI Components (Tab 6)
     bool isAi = (activeTab == 6);
+    AIProvider selectedAiProv = providerFromComboId(aiProviderCombo.getSelectedId());
+    bool isLocalAi = (selectedAiProv == AIProvider::Local);
     aiSectionTitle.setVisible(isAi);
     aiDescLabel.setVisible(isAi);
     aiEnabledToggle.setVisible(isAi);
@@ -3379,33 +3437,62 @@ void SettingsModalComponent::updateTabVisibility()
     aiProviderCombo.setVisible(isAi);
     aiModelLabel.setVisible(isAi);
     aiModelCombo.setVisible(isAi);
+    aiLocalUrlLabel.setVisible(isAi && isLocalAi);
+    aiLocalUrlEditor.setVisible(isAi && isLocalAi);
     aiApiKeyLabel.setVisible(isAi);
     aiApiKeyEditor.setVisible(isAi);
+    aiTestBtn.setVisible(isAi);
+    aiTestStatusLabel.setVisible(isAi);
     aiStatusBadge.setVisible(isAi);
     aiInfoCard.setVisible(isAi);
     clearAiApiKeyBtn.setVisible(isAi);
 
     if (isAi)
     {
-        bool hasKey = aiApiKeyEditor.getText().trim().isNotEmpty();
-        bool enabled = aiEnabledToggle.getToggleState();
-        if (hasKey && enabled)
+        if (isLocalAi)
         {
-            auto badge = LanguageManager::trUtf8("● Recomendaciones IA Activas (", "● AI Recommendations Active (") + aiProviderCombo.getText() + " / " + aiModelCombo.getText().trim() + ")";
-            if (!SecretStore::isAvailable())
+            aiApiKeyLabel.setText(LanguageManager::trUtf8("Clave API / Bearer Token (Opcional para local):",
+                                                          "API Key / Bearer Token (Optional for local):"),
+                                  juce::dontSendNotification);
+            aiApiKeyEditor.setTextToShowWhenEmpty(LanguageManager::trUtf8("Opcional (ej. si usas proxy o LM Studio con token)...",
+                                                                          "Optional (e.g. proxy or token-protected LM Studio)..."),
+                                                  juce::Colour::fromRGB(100, 108, 125));
+        }
+        else
+        {
+            aiApiKeyLabel.setText(LanguageManager::trUtf8("Clave API (API Key) del Proveedor Seleccionado:",
+                                                          "API Key for Selected Provider:"),
+                                  juce::dontSendNotification);
+            aiApiKeyEditor.setTextToShowWhenEmpty(LanguageManager::trUtf8("Pega tu API Key...", "Paste your API Key..."),
+                                                  juce::Colour::fromRGB(100, 108, 125));
+        }
+
+        bool hasKey = aiApiKeyEditor.getText().trim().isNotEmpty();
+        bool hasLocalEndpoint = aiLocalUrlEditor.getText().trim().isNotEmpty() && aiModelCombo.getText().trim().isNotEmpty();
+        bool isReady = isLocalAi ? hasLocalEndpoint : hasKey;
+        bool enabled = aiEnabledToggle.getToggleState();
+        if (isReady && enabled)
+        {
+            auto badge = LanguageManager::trUtf8("● Recomendaciones IA Activas (", "● AI Recommendations Active (")
+                       + aiProviderCombo.getText() + " / " + aiModelCombo.getText().trim() + ")";
+            if (!isLocalAi && !SecretStore::isAvailable())
                 badge += LanguageManager::trUtf8(" · guardado local (sin almacén seguro)", " · local storage (no secure store)");
             aiStatusBadge.setText(badge, juce::dontSendNotification);
             aiStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
         }
-        else if (hasKey && !enabled)
+        else if (isReady && !enabled)
         {
-            aiStatusBadge.setText(LanguageManager::trUtf8("● Clave Guardada pero IA Desactivada", "● Key Saved but AI Disabled"), juce::dontSendNotification);
+            aiStatusBadge.setText(LanguageManager::trUtf8("● Configurado pero IA Desactivada (Modo Local / Crowd activo)",
+                                                          "● Configured but AI Disabled (Local / Crowd Mode active)"),
+                                  juce::dontSendNotification);
             aiStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(251, 191, 36));
         }
         else
         {
-            aiStatusBadge.setText(LanguageManager::trUtf8("● Sin Clave API (Recomendaciones Desactivadas)", "● No API Key (Recommendations Disabled)"), juce::dontSendNotification);
-            aiStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(148, 163, 184));
+            aiStatusBadge.setText(LanguageManager::trUtf8("● Sin Clave API (Modo Local / Crowd activo sin costo)",
+                                                          "● No API Key (Local / Crowd Mode active at zero cost)"),
+                                  juce::dontSendNotification);
+            aiStatusBadge.setColour(juce::Label::textColourId, UiPalette::accentBright);
         }
     }
 
@@ -3502,6 +3589,7 @@ void SettingsModalComponent::applySettings()
     AIService::setProvider(prov);
     AIService::setApiKey(prov, aiApiKeyEditor.getText().trim());
     AIService::setModel(prov, aiModelCombo.getText().trim());
+    AIService::setLocalEndpoint(aiLocalUrlEditor.getText().trim());
 
     // Apply selected buffer size to audio engine device manager
     int id = bufferSizeCombo.getSelectedId();
@@ -4160,9 +4248,17 @@ void SettingsModalComponent::resized()
         aiArea.removeFromTop(8);
 
         auto modelRow = aiArea.removeFromTop(26);
-        aiModelLabel.setBounds(modelRow.removeFromLeft(210));
+        aiModelLabel.setBounds(modelRow.removeFromLeft(230));
         aiModelCombo.setBounds(modelRow);
         aiArea.removeFromTop(8);
+
+        if (providerFromComboId(aiProviderCombo.getSelectedId()) == AIProvider::Local)
+        {
+            aiLocalUrlLabel.setBounds(aiArea.removeFromTop(20));
+            aiArea.removeFromTop(4);
+            aiLocalUrlEditor.setBounds(aiArea.removeFromTop(28));
+            aiArea.removeFromTop(8);
+        }
 
         aiApiKeyLabel.setBounds(aiArea.removeFromTop(20));
         aiArea.removeFromTop(4);
@@ -4171,13 +4267,19 @@ void SettingsModalComponent::resized()
         clearAiApiKeyBtn.setBounds(keyRow.removeFromRight(90));
         keyRow.removeFromRight(8);
         aiApiKeyEditor.setBounds(keyRow);
+        aiArea.removeFromTop(8);
+
+        auto testRow = aiArea.removeFromTop(28);
+        aiTestBtn.setBounds(testRow.removeFromLeft(150));
+        testRow.removeFromLeft(10);
+        aiTestStatusLabel.setBounds(testRow);
 
         aiArea.removeFromTop(8);
         aiStatusBadge.setBounds(aiArea.removeFromTop(20));
-        aiArea.removeFromTop(12);
+        aiArea.removeFromTop(10);
 
-        // 6 líneas de texto a 11.5 px necesitan ~90 px; con 64 px la última se recortaba.
-        aiInfoCardBox = aiArea.removeFromTop(116);
+        // 5-6 líneas de texto a 11.5 px necesitan ~104-116 px.
+        aiInfoCardBox = aiArea.removeFromTop(108);
         aiInfoCard.setBounds(aiInfoCardBox.reduced(12, 10));
     }
 

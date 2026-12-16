@@ -10,7 +10,24 @@ enum class AIProvider
     OpenAI,
     Claude,
     DeepSeek,
-    OpenRouter
+    OpenRouter,
+    Local
+};
+
+enum class AISearchScope
+{
+    LocalLibrary,
+    Discover
+};
+
+enum class AIEnergyIntent
+{
+    Auto,
+    WarmUp,
+    Maintain,
+    Build,
+    Peak,
+    CoolDown
 };
 
 struct AIRecommendation
@@ -40,6 +57,8 @@ struct CandidateTrackInfo
     double bpm { 0.0 };
     juce::String key;
     juce::String folder;
+    double duration { 0.0 };
+    juce::File file;
 };
 
 struct CurrentTrackContext
@@ -48,12 +67,23 @@ struct CurrentTrackContext
     juce::String artist;
     double bpm { 0.0 };
     juce::String key;
+    juce::String folder;
     bool isVideo { false };
     int activeDeck { 1 };
     juce::String videoId; // YouTube ID cuando isVideo (para señal de audiencia)
+    AISearchScope scope { AISearchScope::Discover };
+    AIEnergyIntent energyIntent { AIEnergyIntent::Auto };
     juce::StringArray audienceAlsoPlays; // "la audiencia también ve/mezcla" (scrape Up Next)
     juce::StringArray videoTags; // tags de videos.list (solo con API key oficial)
+    juce::StringArray recentTracks; // historial reciente de la sesión para evitar repeticiones
     std::vector<CandidateTrackInfo> libraryCandidates; // Pistas locales disponibles en la biblioteca
+};
+
+struct ScoredTrackCandidate
+{
+    int score { 0 };
+    int originalIndex { 0 };
+    CandidateTrackInfo item;
 };
 
 class AIService
@@ -69,6 +99,10 @@ public:
     static juce::String getApiKey(AIProvider provider);
     static void setApiKey(AIProvider provider, const juce::String& key);
 
+    static juce::String getDefaultLocalEndpoint();
+    static juce::String getLocalEndpoint();
+    static void setLocalEndpoint(const juce::String& endpoint);
+
     // Migración única: mueve todas las keys legacy de settings.json al almacén seguro.
     static void migrateLegacySecrets();
 
@@ -83,15 +117,56 @@ public:
 
     static bool isConfigured();
 
+    // Shared session energy intention (synchronized between AIMatchView & AutoMix IA)
+    static AIEnergyIntent getSessionEnergyIntent();
+    static void setSessionEnergyIntent(AIEnergyIntent intent);
+    static juce::String getEnergyIntentLabel(AIEnergyIntent intent);
+
+    // Asynchronous connection validation for Settings -> AI
+    static void testConnectionAsync(
+        AIProvider provider,
+        const juce::String& apiKey,
+        const juce::String& model,
+        const juce::String& localEndpoint,
+        std::function<void(bool ok, const juce::String& message)> onComplete);
+
     // Asynchronous Recommendation Generation
     // Returns results on the JUCE Message Thread
     static void requestRecommendationsAsync(
         const CurrentTrackContext& context,
         std::function<void(const std::vector<AIRecommendation>& recommendations, const juce::String& errorMsg)> onComplete);
 
+    // Asynchronous Local + Crowd fallback (no API key required)
+    static void buildLocalAndCrowdRecommendationsAsync(
+        const CurrentTrackContext& context,
+        const std::vector<CandidateTrackInfo>& localCandidates,
+        std::function<void(const std::vector<AIRecommendation>& recommendations, const juce::String& statusMsg)> onComplete);
+
+    // Shared DJ harmony, metadata normalization, matching and local scoring helpers
+    static bool areCamelotKeysCompatible(const juce::String& k1, const juce::String& k2);
+    static juce::String normalizeTrackMetadata(const juce::String& text);
+    static bool matchesLocalTrack(const juce::String& trackTitle,
+                                  const juce::String& trackArtist,
+                                  const juce::File& trackFile,
+                                  const juce::String& recTitle,
+                                  const juce::String& recArtist);
+    static bool matchesLocalTrack(const CandidateTrackInfo& candidate,
+                                  const juce::String& recTitle,
+                                  const juce::String& recArtist);
+    static bool isTrackInRecentHistory(const juce::String& trackTitle,
+                                       const juce::String& trackArtist,
+                                       const juce::File& trackFile,
+                                       const juce::StringArray& recentTracks);
+    static std::vector<ScoredTrackCandidate> scoreLocalCandidates(
+        const CurrentTrackContext& context,
+        const std::vector<CandidateTrackInfo>& candidates,
+        bool excludeRecent = true);
+
     // Helper to resolve whether a recommendation matches any track in local library
     static void resolveLocalMatches(std::vector<AIRecommendation>& recs,
                                     const std::vector<juce::File>& localLibraryFiles);
+    static void resolveLocalMatches(std::vector<AIRecommendation>& recs,
+                                    const std::vector<CandidateTrackInfo>& localCandidates);
 
 private:
     static juce::String getProviderKeyName(AIProvider provider);
@@ -100,4 +175,13 @@ private:
     static std::vector<AIRecommendation> parseResponse(AIProvider provider, const juce::String& rawJson, juce::String& outError);
     // Fallback determinístico desde Up Next (cero IA): garantiza cards aunque la IA falle
     static std::vector<AIRecommendation> buildCrowdFallback(const CurrentTrackContext& context);
+    static bool executeChatRequest(AIProvider provider,
+                                   const juce::String& apiKey,
+                                   const juce::String& modelName,
+                                   const juce::String& localEndpoint,
+                                   const juce::String& promptText,
+                                   int maxTokens,
+                                   juce::String& outRawResponse,
+                                   juce::String& outError,
+                                   int& outStatusCode);
 };

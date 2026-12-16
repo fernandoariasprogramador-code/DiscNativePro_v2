@@ -778,6 +778,7 @@ void MainComponent::timerCallback()
         auto& activeDeckComp = (activeDeckIdx == 0) ? deck1 : deck2;
         if (activeDeckComp.isLoaded())
         {
+            const juce::File playingFile = audioEngine.getDeck(activeDeckIdx).getCurrentFile();
             ctx.activeDeck = activeDeckIdx;
             ctx.title = activeDeckComp.getTrackTitle();
             ctx.artist = activeDeckComp.getTrackArtist();
@@ -785,6 +786,13 @@ void MainComponent::timerCallback()
             ctx.key = activeDeckComp.getTrackKey();
             ctx.isVideo = activeDeckComp.isVideoModeActive();
             ctx.videoId = activeDeckComp.getVideoId();
+            ctx.energyIntent = AIService::getSessionEnergyIntent();
+
+            if (d1Playing || d2Playing)
+                recordSessionTrackIfChanged(ctx.title, ctx.artist, playingFile, ctx.videoId);
+
+            const auto curSig = buildSessionTrackSignature(ctx.title, ctx.artist, playingFile, ctx.videoId);
+            ctx.recentTracks = getRecentSessionTrackLabels(curSig);
             library.updateActiveTrackContext(ctx);
         }
     }
@@ -1067,129 +1075,63 @@ void MainComponent::stopAutomix()
     library.clearAutomixQueue();
 }
 
-namespace
+juce::String MainComponent::buildSessionTrackSignature(const juce::String& title,
+                                                       const juce::String& artist,
+                                                       const juce::File& file,
+                                                       const juce::String& videoId) const
 {
-// Camelot Wheel harmonic compatibility:
-// Same key, relative major/minor (e.g. 8A <-> 8B), or +/- 1 modulo 12 (e.g. 8A <-> 9A, 12A <-> 1A)
-bool areCamelotKeysCompatible(const juce::String& k1, const juce::String& k2)
-{
-    if (k1.isEmpty() || k2.isEmpty() || k1 == "--" || k2 == "--" || k1 == "YT" || k2 == "YT")
-        return false;
-
-    auto s1 = k1.trim().toUpperCase();
-    auto s2 = k2.trim().toUpperCase();
-    if (s1 == s2)
-        return true;
-
-    int num1 = s1.retainCharacters("0123456789").getIntValue();
-    int num2 = s2.retainCharacters("0123456789").getIntValue();
-    juce::String let1 = s1.retainCharacters("AB");
-    juce::String let2 = s2.retainCharacters("AB");
-
-    if (num1 < 1 || num1 > 12 || num2 < 1 || num2 > 12 || let1.isEmpty() || let2.isEmpty())
-        return false;
-
-    // Same number, relative major/minor (e.g. 8A <-> 8B)
-    if (num1 == num2 && let1 != let2)
-        return true;
-
-    // Same letter, +/- 1 modulo 12 (e.g. 12 <-> 1, 8 <-> 9)
-    if (let1 == let2)
-    {
-        int diff = std::abs(num1 - num2);
-        if (diff == 1 || diff == 11)
-            return true;
-    }
-
-    return false;
+    if (file.existsAsFile())
+        return "file:" + file.getFullPathName();
+    if (videoId.isNotEmpty())
+        return "yt:" + videoId;
+    const auto norm = AIService::normalizeTrackMetadata(title + " " + artist);
+    return norm.isNotEmpty() ? ("meta:" + norm) : juce::String();
 }
 
-// Scorer for local candidate tracks: prioritizes artist affinity, same folder/genre, BPM proximity, and harmonic key
-int scoreTrackCandidate(const TrackItem& candidate,
-                       const juce::String& currentTitle,
-                       const juce::String& currentArtist,
-                       double currentBpm,
-                       const juce::String& currentKey,
-                       const juce::String& currentFolder)
+void MainComponent::recordSessionTrackIfChanged(const juce::String& title,
+                                                const juce::String& artist,
+                                                const juce::File& file,
+                                                const juce::String& videoId)
 {
-    juce::ignoreUnused(currentTitle);
-    int score = 0;
-    auto candArtist = candidate.artist.trim().toLowerCase();
-    auto curArtist = currentArtist.trim().toLowerCase();
+    const auto sig = buildSessionTrackSignature(title, artist, file, videoId);
+    if (sig.isEmpty() || sig == lastActiveSessionSignature)
+        return;
 
-    // 1. Artist affinity
-    if (curArtist.isNotEmpty() && candArtist.isNotEmpty())
-    {
-        if (candArtist == curArtist)
-            score += 60;
-        else if (candArtist.contains(curArtist) || curArtist.contains(candArtist))
-            score += 45;
-    }
+    lastActiveSessionSignature = sig;
 
-    // 2. Folder / Genre affinity
-    if (currentFolder.isNotEmpty() && candidate.folder.isNotEmpty() && candidate.folder != "Todas las Pistas")
-    {
-        if (candidate.folder.equalsIgnoreCase(currentFolder))
-            score += 35;
-    }
+    juce::String label = title.trim();
+    if (label.isEmpty() && file.existsAsFile())
+        label = file.getFileNameWithoutExtension();
+    if (artist.isNotEmpty() && artist != "Artista Local" && artist != "Local Artist")
+        label += " - " + artist.trim();
+    if (label.isEmpty())
+        return;
 
-    // 3. BPM proximity with Half-Time / Double-Time modular compatibility
-    if (currentBpm > 20.0 && candidate.bpm > 20.0)
-    {
-        double candNorm = AudioEngine::normalizeBpmTo(candidate.bpm, currentBpm);
-        double diffDirect = std::abs(candNorm - currentBpm) / currentBpm;
+    recentSessionTracks.erase(
+        std::remove_if(recentSessionTracks.begin(), recentSessionTracks.end(),
+            [&](const SessionTrackEntry& e) { return e.signature == sig; }),
+        recentSessionTracks.end());
 
-        if (diffDirect <= 0.04)
-            score += 25;
-        else if (diffDirect <= 0.08)
-            score += 18;
-        else if (diffDirect <= 0.15)
-            score += 8;
-    }
-
-    // 4. Harmonic Key (Camelot)
-    if (areCamelotKeysCompatible(currentKey, candidate.key))
-    {
-        if (candidate.key.equalsIgnoreCase(currentKey))
-            score += 20;
-        else
-            score += 15;
-    }
-
-    return score;
+    recentSessionTracks.push_back({ sig, label });
+    constexpr size_t maxSessionHistory = 21;
+    if (recentSessionTracks.size() > maxSessionHistory)
+        recentSessionTracks.erase(recentSessionTracks.begin(),
+                                    recentSessionTracks.begin() + (ptrdiff_t)(recentSessionTracks.size() - maxSessionHistory));
 }
 
-// Flexible matching between AI recommendation and candidate track item
-bool trackMatchesRecommendation(const TrackItem& track,
-                                const juce::String& recTitle,
-                                const juce::String& recArtist)
+juce::StringArray MainComponent::getRecentSessionTrackLabels(const juce::String& excludeSignature) const
 {
-    auto rTitle = recTitle.toLowerCase().trim();
-    auto rArtist = recArtist.toLowerCase().trim();
-    if (rTitle.isEmpty())
-        return false;
-
-    auto tTitle = track.title.toLowerCase().trim();
-    auto tArtist = track.artist.toLowerCase().trim();
-    auto fileName = track.file.getFileNameWithoutExtension().toLowerCase();
-
-    // 1. Direct title contains or filename contains
-    if (tTitle.isNotEmpty() && (tTitle.contains(rTitle) || rTitle.contains(tTitle)))
-        return true;
-    if (fileName.contains(rTitle))
-        return true;
-
-    // 2. Artist match + partial title
-    if (rArtist.isNotEmpty() && (tArtist.contains(rArtist) || rArtist.contains(tArtist) || fileName.contains(rArtist)))
+    juce::StringArray out;
+    for (auto it = recentSessionTracks.rbegin(); it != recentSessionTracks.rend(); ++it)
     {
-        auto prefix = rTitle.substring(0, std::min(5, rTitle.length()));
-        if (prefix.isNotEmpty() && (tTitle.contains(prefix) || fileName.contains(prefix)))
-            return true;
+        if (excludeSignature.isNotEmpty() && it->signature == excludeSignature)
+            continue;
+        out.add(it->displayLabel);
+        if (out.size() >= 20)
+            break;
     }
-
-    return false;
+    return out;
 }
-} // namespace
 
 void MainComponent::startSmartAutomix()
 {
@@ -1229,6 +1171,7 @@ void MainComponent::startSmartAutomix()
     auto currentArtist = activeDeckComp.getTrackArtist();
     double currentBpm = activeDeckComp.getBpm();
     auto currentKey = activeDeckComp.getTrackKey();
+    const auto activeVideoId = activeDeckComp.getVideoId();
 
     // Detect folder of playing track
     juce::String currentFolder;
@@ -1245,12 +1188,18 @@ void MainComponent::startSmartAutomix()
         }
     }
     if (currentFolder.isEmpty() && playingFile.exists())
-    {
         currentFolder = playingFile.getParentDirectory().getFileName();
-    }
 
-    std::vector<TrackItem> validCandidates;
+    if (d1Playing || d2Playing)
+        recordSessionTrackIfChanged(currentTitle, currentArtist, playingFile, activeVideoId);
+
+    const auto curSig = buildSessionTrackSignature(currentTitle, currentArtist, playingFile, activeVideoId);
+
+    std::vector<TrackItem> validItems;
+    std::vector<CandidateTrackInfo> validCandidates;
+    validItems.reserve(items.size());
     validCandidates.reserve(items.size());
+
     for (const auto& item : items)
     {
         if (!playingFile.getFullPathName().isEmpty() && item.file == playingFile)
@@ -1266,38 +1215,48 @@ void MainComponent::startSmartAutomix()
         if (dur > 0.0 && dur < 60.0)
             continue;
 
-        validCandidates.push_back(item);
+        CandidateTrackInfo c;
+        c.index = static_cast<int>(validCandidates.size() + 1);
+        c.title = item.title;
+        c.artist = item.artist;
+        c.bpm = item.bpm;
+        c.key = item.key;
+        c.folder = item.folder;
+        c.duration = dur;
+        c.file = item.file;
+        validCandidates.push_back(std::move(c));
+        validItems.push_back(item);
     }
 
-    if (validCandidates.empty())
+    if (validItems.empty())
     {
         library.setQueueMessage(LanguageManager::trUtf8("No hay más pistas en tu biblioteca para continuar el AutoMix",
                                                         "No more tracks in your library to continue AutoMix"));
         return;
     }
 
-    // Score and rank all candidate tracks
-    struct ScoredTrack {
-        int score;
-        int originalIndex;
-        TrackItem item;
-    };
-    std::vector<ScoredTrack> scored;
-    scored.reserve(validCandidates.size());
-    for (size_t i = 0; i < validCandidates.size(); ++i)
-    {
-        int s = scoreTrackCandidate(validCandidates[i], currentTitle, currentArtist, currentBpm, currentKey, currentFolder);
-        scored.push_back({ s, (int)i, validCandidates[i] });
-    }
+    CurrentTrackContext ctx;
+    ctx.activeDeck = activeDeckIdx;
+    ctx.title = currentTitle;
+    ctx.artist = currentArtist;
+    ctx.bpm = currentBpm;
+    ctx.key = currentKey;
+    ctx.folder = currentFolder;
+    ctx.isVideo = activeDeckComp.isVideoModeActive();
+    ctx.videoId = activeVideoId;
+    ctx.scope = AISearchScope::LocalLibrary;
+    ctx.energyIntent = AIService::getSessionEnergyIntent();
+    ctx.recentTracks = getRecentSessionTrackLabels(curSig);
 
-    std::stable_sort(scored.begin(), scored.end(), [](const ScoredTrack& a, const ScoredTrack& b) {
-        return a.score > b.score;
-    });
+    // Score & rank using shared AIService harmonic/BPM/energy/history engine
+    auto scored = AIService::scoreLocalCandidates(ctx, validCandidates, true);
+    if (scored.empty())
+        scored = AIService::scoreLocalCandidates(ctx, validCandidates, false);
 
     std::vector<TrackItem> fallbackCandidates;
     fallbackCandidates.reserve(10);
     for (size_t i = 0; i < std::min((size_t)10, scored.size()); ++i)
-        fallbackCandidates.push_back(scored[i].item);
+        fallbackCandidates.push_back(validItems[static_cast<size_t>(scored[i].originalIndex)]);
 
     // If AI is not configured or disabled, start local harmonic automix immediately
     if (!AIService::isEnabled() || !AIService::isConfigured())
@@ -1310,27 +1269,13 @@ void MainComponent::startSmartAutomix()
         return;
     }
 
-    CurrentTrackContext ctx;
-    ctx.activeDeck = activeDeckIdx;
-    ctx.title = currentTitle;
-    ctx.artist = currentArtist;
-    ctx.bpm = currentBpm;
-    ctx.key = currentKey;
-    ctx.isVideo = activeDeckComp.isVideoModeActive();
-    ctx.videoId = activeDeckComp.getVideoId();
-
     // Populate top ~30 library candidates for AI
-    size_t numToPass = std::min((size_t)30, scored.size());
+    const size_t numToPass = std::min((size_t)30, scored.size());
     ctx.libraryCandidates.reserve(numToPass);
     for (size_t i = 0; i < numToPass; ++i)
     {
-        CandidateTrackInfo info;
-        info.index = (int)(i + 1);
-        info.title = scored[i].item.title;
-        info.artist = scored[i].item.artist;
-        info.bpm = scored[i].item.bpm;
-        info.key = scored[i].item.key;
-        info.folder = scored[i].item.folder;
+        auto info = scored[i].item;
+        info.index = static_cast<int>(i + 1);
         ctx.libraryCandidates.push_back(std::move(info));
     }
 
@@ -1338,7 +1283,7 @@ void MainComponent::startSmartAutomix()
     library.setSmartBusy(true);
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
-    AIService::requestRecommendationsAsync(ctx, [safeThis, fallback = std::move(fallbackCandidates), allCandidates = std::move(validCandidates)](
+    AIService::requestRecommendationsAsync(ctx, [safeThis, fallback = std::move(fallbackCandidates), allItems = std::move(validItems)](
             const std::vector<AIRecommendation>& recs, const juce::String& errorMsg) {
         if (safeThis == nullptr)
             return;
@@ -1347,7 +1292,7 @@ void MainComponent::startSmartAutomix()
 
         std::vector<TrackItem> matched;
 
-        // If AI succeeded with recommendations, match them against candidates
+        // If AI succeeded with recommendations, match them against candidates via unified matcher
         if (errorMsg.isEmpty() && !recs.empty())
         {
             for (const auto& r : recs)
@@ -1355,7 +1300,7 @@ void MainComponent::startSmartAutomix()
                 if ((int)matched.size() >= 10)
                     break;
 
-                for (const auto& cand : allCandidates)
+                for (const auto& cand : allItems)
                 {
                     bool alreadyIn = false;
                     for (const auto& m : matched)
@@ -1369,7 +1314,7 @@ void MainComponent::startSmartAutomix()
                     if (alreadyIn)
                         continue;
 
-                    if (trackMatchesRecommendation(cand, r.title, r.artist))
+                    if (AIService::matchesLocalTrack(cand.title, cand.artist, cand.file, r.title, r.artist))
                     {
                         matched.push_back(cand);
                         break;
