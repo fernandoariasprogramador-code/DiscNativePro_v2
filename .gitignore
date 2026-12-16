@@ -34,3 +34,6 @@ ref_original.npy
 
 # Engram: memoria local compartida entre agentes (no versionar)
 .engram/
+
+# Caché, reglas, hooks y scripts locales de Antigravity
+.agents/
