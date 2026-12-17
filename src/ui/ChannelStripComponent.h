@@ -20,6 +20,7 @@ public:
 
     // P53/P59: en modo ONDA fader+vumetro van al centro y los knobs crecen.
     void setOndaMode(bool active);
+    void setAiMixMode(bool active);
 
 private:
     int index;
@@ -39,6 +40,7 @@ private:
     DjLookAndFeel djLookAndFeel;
     float faderSeparatorY { 0.0f };
     bool ondaMode { false };
+    bool aiMixMode { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChannelStripComponent)
 };

@@ -10,6 +10,7 @@ struct AutomixTransitionRecipe
 {
     juce::String type; // "", "eq_swap_16", "eq_swap_32", "slam_cut", "intro_layer"
     bool useStems { false };
+    int preferredBeats { -1 }; // -1 = auto, 0 = SlamCut ("Corte"), 8/16/32 = beats
 };
 
 struct AutomixTrackInfo
@@ -76,6 +77,12 @@ public:
 
     // Inicia monitoreo de A para transicionar hacia B (precargado en inDeckIdx)
     void startMonitoring(int outDeckIdx, int inDeckIdx, const AutomixTransitionRecipe& aiRecipe = {});
+
+    // Recalcula el plan en caliente (cuando cambia slider [min%, max%] o override manual AI MIX)
+    void notifyMixWindowOrOverrideChanged();
+
+    // Dispara la transición en el siguiente downbeat disponible sin esperar a mixOutSeconds
+    bool triggerMixNow();
 
     // Cancela cualquier transición activa y restaura controles a neutro
     void stop();

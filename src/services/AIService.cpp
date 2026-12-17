@@ -852,6 +852,9 @@ juce::String AIService::buildPrompt(const CurrentTrackContext& context)
             if (c.introType.isNotEmpty())
                 prompt << " [Intro: " << c.introType << ", mixIn=" << juce::String(c.mixInSeconds, 1)
                        << "s, mixOut=" << juce::String(c.mixOutSeconds, 1) << "s]";
+            if (c.rating > 0)
+                prompt << " [Rating: " << juce::String(c.rating) << "/5]";
+            prompt << " [Energy: " << juce::String(c.meanEnergy, 2) << "]";
             prompt << "\n";
         }
         prompt << "\n";
@@ -1858,7 +1861,8 @@ bool AIService::isTrackInRecentHistory(const juce::String& trackTitle,
 std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
     const CurrentTrackContext& context,
     const std::vector<CandidateTrackInfo>& candidates,
-    bool excludeRecent)
+    bool excludeRecent,
+    bool enforceMinDuration60s)
 {
     std::vector<ScoredTrackCandidate> scored;
     scored.reserve(candidates.size());
@@ -1875,8 +1879,9 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
         if (context.title.isNotEmpty() && matchesLocalTrack(c, context.title, context.artist))
             continue;
 
-        // Exclude very short clips (< 60s) if duration is known
-        if (c.duration > 0.0 && c.duration < 60.0)
+        // Exclude very short clips when filtering broad library, or < 3s SFX always
+        const double minDur = enforceMinDuration60s ? 60.0 : 3.0;
+        if (c.duration > 0.0 && c.duration < minDur)
             continue;
 
         // Exclude recently played tracks in session
@@ -1959,6 +1964,33 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
         else if (keyDist == 2)
             score += 5;
 
+        // 5. Energy curve fit + personal rating (1-5 stars)
+        if (c.rating > 0)
+            score += juce::jlimit(0, 5, c.rating) * 4;
+
+        switch (context.energyIntent)
+        {
+            case AIEnergyIntent::WarmUp:
+            case AIEnergyIntent::CoolDown:
+                if (c.meanEnergy <= 0.55f)
+                    score += 8;
+                else if (c.meanEnergy > 0.78f)
+                    score -= 5;
+                break;
+            case AIEnergyIntent::Build:
+            case AIEnergyIntent::Peak:
+                if (c.meanEnergy >= 0.60f)
+                    score += 8;
+                break;
+            case AIEnergyIntent::Maintain:
+                if (std::abs(c.meanEnergy - 0.55f) <= 0.20f)
+                    score += 6;
+                break;
+            case AIEnergyIntent::Auto:
+            default:
+                break;
+        }
+
         ScoredTrackCandidate entry;
         entry.score = score;
         entry.originalIndex = static_cast<int>(i);
@@ -1971,6 +2003,108 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
     });
 
     return scored;
+}
+
+std::vector<ScoredTrackCandidate> AIService::orderCandidatesChain(
+    const CurrentTrackContext& initialContext,
+    const std::vector<CandidateTrackInfo>& candidates,
+    bool excludeRecent)
+{
+    std::vector<ScoredTrackCandidate> ordered;
+    if (candidates.empty())
+        return ordered;
+
+    std::vector<bool> used(candidates.size(), false);
+    CurrentTrackContext curCtx = initialContext;
+
+    // Excluir la pista que ya está sonando si viene en initialContext
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        const auto& c = candidates[i];
+        if ((c.duration > 0.0 && c.duration < 3.0)
+            || (initialContext.title.isNotEmpty()
+                && matchesLocalTrack(c, initialContext.title, initialContext.artist)))
+        {
+            used[i] = true;
+        }
+    }
+
+    // Si no hay deck activo con BPM/Key de referencia, elegir el mejor tema de apertura
+    const bool hasSeed = (curCtx.bpm >= 20.0) || (curCtx.key.isNotEmpty() && curCtx.key != "--");
+    if (!hasSeed)
+    {
+        int bestSeed = -1;
+        int bestSeedScore = -10000;
+        for (size_t i = 0; i < candidates.size(); ++i)
+        {
+            if (used[i])
+                continue;
+            const auto& c = candidates[i];
+            int s = c.rating * 10;
+            if (c.bpm >= 40.0) s += 15;
+            if (c.key.isNotEmpty() && c.key != "--") s += 10;
+            if (c.introType.isNotEmpty()) s += 5;
+            if (curCtx.energyIntent == AIEnergyIntent::WarmUp || curCtx.energyIntent == AIEnergyIntent::Build)
+                s += (c.meanEnergy <= 0.60f) ? 8 : 0;
+            else if (curCtx.energyIntent == AIEnergyIntent::Peak)
+                s += (c.meanEnergy >= 0.62f) ? 8 : 0;
+            if (s > bestSeedScore)
+            {
+                bestSeedScore = s;
+                bestSeed = static_cast<int>(i);
+            }
+        }
+        if (bestSeed >= 0)
+        {
+            const size_t idx = static_cast<size_t>(bestSeed);
+            used[idx] = true;
+            ordered.push_back({ bestSeedScore, bestSeed, candidates[idx] });
+            curCtx.title = candidates[idx].title;
+            curCtx.artist = candidates[idx].artist;
+            curCtx.bpm = candidates[idx].bpm;
+            curCtx.key = candidates[idx].key;
+            curCtx.folder = candidates[idx].folder;
+        }
+    }
+
+    while (ordered.size() < candidates.size())
+    {
+        std::vector<CandidateTrackInfo> remaining;
+        std::vector<int> remainingOrigIdx;
+        remaining.reserve(candidates.size() - ordered.size());
+        remainingOrigIdx.reserve(candidates.size() - ordered.size());
+        for (size_t i = 0; i < candidates.size(); ++i)
+        {
+            if (!used[i])
+            {
+                remaining.push_back(candidates[i]);
+                remainingOrigIdx.push_back(static_cast<int>(i));
+            }
+        }
+        if (remaining.empty())
+            break;
+
+        auto ranked = scoreLocalCandidates(curCtx, remaining, excludeRecent, false);
+        if (ranked.empty() && excludeRecent)
+            ranked = scoreLocalCandidates(curCtx, remaining, false, false);
+        if (ranked.empty())
+            break;
+
+        const auto& pick = ranked.front();
+        const int origIdx = remainingOrigIdx[static_cast<size_t>(pick.originalIndex)];
+        used[static_cast<size_t>(origIdx)] = true;
+        ordered.push_back({ pick.score, origIdx, pick.item });
+
+        curCtx.title = pick.item.title;
+        curCtx.artist = pick.item.artist;
+        if (pick.item.bpm >= 20.0)
+            curCtx.bpm = pick.item.bpm;
+        if (pick.item.key.isNotEmpty() && pick.item.key != "--")
+            curCtx.key = pick.item.key;
+        curCtx.folder = pick.item.folder;
+    }
+
+    return ordered;
 }
 
 void AIService::resolveLocalMatches(std::vector<AIRecommendation>& recs,

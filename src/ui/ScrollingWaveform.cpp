@@ -1,4 +1,5 @@
 #include "ScrollingWaveform.h"
+#include "../audio/AudioEngine.h"
 #include "../services/WaveformTheme.h"
 #include "../services/LanguageManager.h"
 #include "UiPalette.h"
@@ -10,7 +11,7 @@ ScrollingWaveform::ScrollingWaveform(DeckPlayer& d1, DeckPlayer& d2)
 {
     setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
     // P72: arrancar siempre (mismo criterio que VerticalWaveform).
-    startTimerHz(60);
+    startTimerHz(AudioEngine::getWaveformFpsSetting());
 }
 
 ScrollingWaveform::~ScrollingWaveform()
@@ -20,19 +21,25 @@ ScrollingWaveform::~ScrollingWaveform()
 
 void ScrollingWaveform::visibilityChanged()
 {
-    // El timer de 60 Hz solo corre con la vista visible: en la vista clasica
+    // El timer solo corre con la vista visible: en la vista clásica
     // este componente no gasta CPU.
     if (isVisible())
     {
         lastPos1 = -1.0;
         lastPos2 = -1.0;
-        startTimerHz(60);
+        startTimerHz(AudioEngine::getWaveformFpsSetting());
         repaint();
     }
     else
     {
         stopTimer();
     }
+}
+
+void ScrollingWaveform::applyRefreshRate(int fps)
+{
+    if (isVisible())
+        startTimerHz(fps >= 45 ? 60 : 30);
 }
 
 void ScrollingWaveform::resized()

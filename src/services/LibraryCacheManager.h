@@ -28,6 +28,8 @@ public:
                         int version, bool magicOn);
     // Auto-DJ: persistencia de análisis estructural (TrackStructureAnalyzer).
     void updateTrackStructureAnalysis(const juce::File& file, const TrackStructureResult& result, double duration = 0.0);
+    // Persistencia inmediata (atómica) del override manual o restablecimiento automático del punto AI MIX.
+    void updateManualMixOut(const juce::File& file, bool isManualOverride, double manualMixOutSeconds, double duration = 0.0);
     void updateHotCues(const juce::File& file, const std::array<double, 8>& hotCues);
     // Valoración por canción: 0–5, persistida de inmediato (no se invalida por modTime/size).
     int getRating(const juce::File& file);

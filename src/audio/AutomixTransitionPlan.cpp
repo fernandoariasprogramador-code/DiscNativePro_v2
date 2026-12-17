@@ -48,14 +48,20 @@ AutomixTransitionPlan AutomixTransitionEngine::planTransition(const AutomixTrack
     const double bpmA = (std::isfinite(trackA.bpm) && trackA.bpm >= 40.0 && trackA.bpm <= 250.0) ? trackA.bpm : 120.0;
     const double beatIntervalA = 60.0 / bpmA;
 
-    // --- Reglas 3 y 5: mixOutMidSeconds (~40% por defecto) o mixOutFullSeconds (~65-85%), fuera de noMixZones ---
+    // --- Reglas 3 y 5: override manual > slider / mixOutMidSeconds / mixOutFullSeconds ---
     double rawMixOut = 0.0;
-    if (mixPointMode == AutomixMixPointMode::MidTrack)
+    const bool hasManualOverride = trackA.structure.valid && trackA.structure.mixOutManualOverride
+                                && trackA.structure.manualMixOutSeconds > 0.0;
+    if (hasManualOverride)
     {
-        if (trackA.structure.valid && trackA.structure.mixOutMidSeconds > 0.0)
-            rawMixOut = trackA.structure.mixOutMidSeconds;
-        else if (trackA.structure.valid && trackA.structure.mixOutSeconds > 0.0)
+        rawMixOut = trackA.structure.manualMixOutSeconds;
+    }
+    else if (mixPointMode == AutomixMixPointMode::MidTrack)
+    {
+        if (trackA.structure.valid && trackA.structure.mixOutSeconds > 0.0)
             rawMixOut = trackA.structure.mixOutSeconds;
+        else if (trackA.structure.valid && trackA.structure.mixOutMidSeconds > 0.0)
+            rawMixOut = trackA.structure.mixOutMidSeconds;
         else if (durA > 20.0)
             rawMixOut = durA * 0.45;
         else if (durA > 0.0)
@@ -75,9 +81,16 @@ AutomixTransitionPlan AutomixTransitionEngine::planTransition(const AutomixTrack
 
     if (durA > 0.0)
     {
-        rawMixOut = TrackStructureAnalyzer::adjustMixOutForNoMixZones(
-            rawMixOut, durA, beatIntervalA, trackA.firstBeatOffset, trackA.structure.noMixZones);
-        plan.mixOutSeconds = clampMixOutForTrack(rawMixOut, durA);
+        if (hasManualOverride)
+        {
+            plan.mixOutSeconds = juce::jlimit(0.5, std::max(0.5, durA - 0.5), rawMixOut);
+        }
+        else
+        {
+            rawMixOut = TrackStructureAnalyzer::adjustMixOutForNoMixZones(
+                rawMixOut, durA, beatIntervalA, trackA.firstBeatOffset, trackA.structure.noMixZones);
+            plan.mixOutSeconds = clampMixOutForTrack(rawMixOut, durA);
+        }
     }
 
     // --- Regla 4: ajuste de BPM en B dentro del límite seguro (±10% o rango del deck) ---
@@ -106,7 +119,14 @@ AutomixTransitionPlan AutomixTransitionEngine::planTransition(const AutomixTrack
                               ? trackB.structure.mixInSeconds
                               : 0.0;
 
-    if (plan.forceCut || bIsVocalIntro)
+    if (aiRecipe.preferredBeats == 0)
+    {
+        plan.type = AutomixTransitionType::SlamCut;
+        plan.mixInSeconds = bMixIn;
+        plan.useEchoTail = true;
+        plan.transitionBeats = 2.0;
+    }
+    else if (plan.forceCut || bIsVocalIntro)
     {
         // Regla 2 (entrada vocal) o Regla 4 (salto de BPM > ±10%): Corte seco en downbeat
         plan.type = AutomixTransitionType::SlamCut;
@@ -164,6 +184,9 @@ AutomixTransitionPlan AutomixTransitionEngine::planTransition(const AutomixTrack
             plan.transitionBeats = 16.0;
         }
     }
+
+    if (aiRecipe.preferredBeats > 0 && plan.type != AutomixTransitionType::SlamCut)
+        plan.transitionBeats = static_cast<double>(juce::jlimit(4, 32, aiRecipe.preferredBeats));
 
     const bool aHasVocal = trackA.structure.vocalInMixWindow || trackA.hasVocalActivity;
     const bool bHasVocal = (trackB.structure.valid && trackB.structure.introType == "vocal")

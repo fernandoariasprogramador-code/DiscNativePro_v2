@@ -255,6 +255,7 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         analysis->sectionGeneration.fetch_add(1);
         structureReady.store(false);
         trackStructure = TrackStructureResult{};
+        structureRevision.fetch_add(1);
 
         // F2: los tramos de tonalidad tampoco se heredan de la pista anterior.
         keySectionsReady.store(false);
@@ -342,13 +343,31 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
                 restored.mixOutSeconds = meta.mixOutSeconds;
                 restored.mixOutMidSeconds = meta.mixOutMidSeconds > 0.0 ? meta.mixOutMidSeconds : meta.mixOutSeconds;
                 restored.mixOutFullSeconds = meta.mixOutFullSeconds > 0.0 ? meta.mixOutFullSeconds : meta.mixOutSeconds;
+                restored.bestBassLoopSeconds = meta.bestBassLoopSeconds;
+                restored.mixOutManualOverride = meta.mixOutManualOverride;
+                restored.manualMixOutSeconds = meta.manualMixOutSeconds;
+                if (restored.mixOutManualOverride && restored.manualMixOutSeconds > 0.0)
+                    restored.mixOutSeconds = restored.manualMixOutSeconds;
+                restored.vocalInMixWindow = meta.vocalInMixWindow;
                 restored.noMixZones = meta.noMixZones;
                 restored.energyProfile = meta.energyProfile;
                 restored.valid = true;
                 if (isValidTrackStructure(restored, duration))
                 {
+                    if (!restored.mixOutManualOverride)
+                    {
+                        int minPct = 45, maxPct = 65;
+                        AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+                        const double bpmVal = originalBpm.load() >= 40.0 ? originalBpm.load() : meta.bpm;
+                        const double offVal = firstBeatOffsetSeconds.load();
+                        const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
+                            restored, duration, bpmVal, offVal, minPct, maxPct);
+                        if (winOut > 0.0)
+                            restored.mixOutSeconds = winOut;
+                    }
                     trackStructure = std::move(restored);
                     structureReady.store(true);
+                    structureRevision.fetch_add(1);
                 }
             }
         }
@@ -538,6 +557,90 @@ void DeckPlayer::startAnalysis(std::shared_ptr<juce::AudioFormatReader> analysis
     });
 }
 
+double DeckPlayer::getActiveMixOutSeconds() const
+{
+    if (!structureReady.load())
+        return 0.0;
+    if (trackStructure.mixOutManualOverride && trackStructure.manualMixOutSeconds > 0.0)
+        return trackStructure.manualMixOutSeconds;
+    return trackStructure.mixOutSeconds;
+}
+
+void DeckPlayer::setManualMixOutSeconds(double rawSeconds, bool quantizeToGrid)
+{
+    if (!loaded.load())
+        return;
+    const double dur = getLengthInSeconds();
+    if (dur <= 0.5)
+        return;
+
+    const double q = quantizeToGrid
+        ? TrackStructureAnalyzer::quantizeTimeToBeatgrid(rawSeconds, dur, getOriginalBpm(), getFirstBeatOffset())
+        : juce::jlimit(std::min(0.5, dur * 0.25), std::max(0.5, dur - 0.5), rawSeconds);
+
+    if (!structureReady.load())
+    {
+        trackStructure.analysisVersion = TrackStructureAnalyzer::version;
+        trackStructure.valid = true;
+        structureReady.store(true);
+    }
+    trackStructure.mixOutManualOverride = true;
+    trackStructure.manualMixOutSeconds = q;
+    trackStructure.mixOutSeconds = q;
+    structureRevision.fetch_add(1);
+
+    if (currentFile.existsAsFile())
+    {
+        LibraryCacheManager::getInstance().updateManualMixOut(currentFile, true, q, dur);
+        PortableCacheManager::getInstance().updateManualMixOut(currentFile, true, q, dur);
+    }
+}
+
+void DeckPlayer::resetManualMixOutToAuto(int minPct, int maxPct)
+{
+    if (!loaded.load())
+        return;
+    const double dur = getLengthInSeconds();
+    if (dur <= 0.5)
+        return;
+
+    trackStructure.mixOutManualOverride = false;
+    trackStructure.manualMixOutSeconds = 0.0;
+
+    const double autoOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
+        trackStructure, dur, getOriginalBpm(), getFirstBeatOffset(), minPct, maxPct);
+    if (autoOut > 0.0)
+        trackStructure.mixOutSeconds = autoOut;
+    else if (trackStructure.mixOutMidSeconds > 0.0)
+        trackStructure.mixOutSeconds = trackStructure.mixOutMidSeconds;
+
+    structureRevision.fetch_add(1);
+
+    if (currentFile.existsAsFile())
+    {
+        LibraryCacheManager::getInstance().updateManualMixOut(currentFile, false, 0.0, dur);
+        PortableCacheManager::getInstance().updateManualMixOut(currentFile, false, 0.0, dur);
+    }
+}
+
+void DeckPlayer::updateMixOutWindowHot(int minPct, int maxPct)
+{
+    if (!loaded.load() || !structureReady.load() || trackStructure.mixOutManualOverride)
+        return;
+    const double dur = getLengthInSeconds();
+    if (dur <= 0.5)
+        return;
+
+    const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
+        trackStructure, dur, getOriginalBpm(), getFirstBeatOffset(), minPct, maxPct);
+    if (winOut > 0.0)
+    {
+        trackStructure.mixOutSeconds = winOut;
+        trackStructure.mixOutMidSeconds = winOut;
+        structureRevision.fetch_add(1);
+    }
+}
+
 const TrackSection* DeckPlayer::getCurrentSection() const
 {
     const int index = sectionIndexAt(getPosition());
@@ -598,13 +701,29 @@ void DeckPlayer::startSectionAnalysis(std::shared_ptr<juce::AudioFormatReader> r
         restored.mixOutSeconds = meta.mixOutSeconds;
         restored.mixOutMidSeconds = meta.mixOutMidSeconds > 0.0 ? meta.mixOutMidSeconds : meta.mixOutSeconds;
         restored.mixOutFullSeconds = meta.mixOutFullSeconds > 0.0 ? meta.mixOutFullSeconds : meta.mixOutSeconds;
+        restored.bestBassLoopSeconds = meta.bestBassLoopSeconds;
+        restored.mixOutManualOverride = meta.mixOutManualOverride;
+        restored.manualMixOutSeconds = meta.manualMixOutSeconds;
+        if (restored.mixOutManualOverride && restored.manualMixOutSeconds > 0.0)
+            restored.mixOutSeconds = restored.manualMixOutSeconds;
+        restored.vocalInMixWindow = meta.vocalInMixWindow;
         restored.noMixZones = meta.noMixZones;
         restored.energyProfile = meta.energyProfile;
         restored.valid = true;
         if (isValidTrackStructure(restored, getLengthInSeconds()))
         {
+            if (!restored.mixOutManualOverride)
+            {
+                int minPct = 45, maxPct = 65;
+                AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+                const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
+                    restored, getLengthInSeconds(), bpm, offset, minPct, maxPct);
+                if (winOut > 0.0)
+                    restored.mixOutSeconds = winOut;
+            }
             trackStructure = std::move(restored);
             structureReady.store(true);
+            structureRevision.fetch_add(1);
             needStructure = false;
         }
     }
@@ -656,8 +775,18 @@ void DeckPlayer::startSectionAnalysis(std::shared_ptr<juce::AudioFormatReader> r
             }
             if (needStructure && analysedStructure.valid)
             {
+                if (!analysedStructure.mixOutManualOverride)
+                {
+                    int minPct = 45, maxPct = 65;
+                    AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+                    const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
+                        analysedStructure, getLengthInSeconds(), bpm, offset, minPct, maxPct);
+                    if (winOut > 0.0)
+                        analysedStructure.mixOutSeconds = winOut;
+                }
                 trackStructure = std::move(analysedStructure);
                 structureReady.store(true);
+                structureRevision.fetch_add(1);
                 LibraryCacheManager::getInstance().updateTrackStructureAnalysis(file, trackStructure, getLengthInSeconds());
                 PortableCacheManager::getInstance().updateTrackStructure(file, trackStructure, getLengthInSeconds());
             }

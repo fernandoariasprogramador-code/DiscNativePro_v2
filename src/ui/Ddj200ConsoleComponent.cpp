@@ -1020,7 +1020,8 @@ private:
 Ddj200ConsoleComponent::Ddj200ConsoleComponent(AudioEngine& engine, MidiManager& midiMgr)
     : audioEngine(engine),
       midiManager(midiMgr),
-      dualWaveform(engine.getDeck(0), engine.getDeck(1))
+      dualWaveform(engine.getDeck(0), engine.getDeck(1)),
+      aiMixPanel(engine)
 {
     dualWaveform.setCenteredMirrorMode(true);
     addAndMakeVisible(dualWaveform);
@@ -1089,6 +1090,9 @@ void Ddj200ConsoleComponent::refreshLanguage()
                                                  "AI Auto-Hook: locks a 4-beat loop on an incoming track groove until turned off"));
     splitMonoBtn.setTooltip(LanguageManager::trUtf8("Salida Splitter Mono (L = Master, R = Auriculares Cue) para cable Pioneer DDJ-200",
                                                     "Mono Splitter Output (L = Master, R = Headphones Cue) for Pioneer DDJ-200 cable"));
+    aiMixModeBtn.setTooltip(LanguageManager::trUtf8(
+        "Alterna entre los controles EQ/CFX/FX del mezclador y el panel en vivo AI MIX (conserva MASTER, PHONES, Crossfader y Faders 1/2)",
+        "Toggle between mixer EQ/CFX/FX controls and live AI MIX panel (preserves MASTER, PHONES, Crossfader & Faders 1/2)"));
 }
 
 void Ddj200ConsoleComponent::setupDeck(int d)
@@ -1236,6 +1240,10 @@ void Ddj200ConsoleComponent::setupDeck(int d)
 
     ui.sideOverview = std::make_unique<OverviewWaveform>(player, accent, d);
     ui.sideOverview->setVerticalMode(true);
+    ui.sideOverview->onMixOutEdited = [this]() {
+        if (onMixOutEdited)
+            onMixOutEdited();
+    };
     addChildComponent(*ui.sideOverview);
 
     for (int m = 0; m < 4; ++m)
@@ -1365,11 +1373,19 @@ void Ddj200ConsoleComponent::setupMixer()
     };
     addAndMakeVisible(splitMonoBtn);
 
+    aiMixModeBtn.setFontSize(8.0f);
+    aiMixModeBtn.setCornerRadius(3.5f);
+    aiMixModeBtn.onClick = [this]() { setAiMixMode(!aiMixMode); };
+    addAndMakeVisible(aiMixModeBtn);
+
+    addChildComponent(aiMixPanel);
+
     crossfader = std::make_unique<CrossfaderWidget>();
     crossfader->onValueChange = [this](float val) {
         audioEngine.setCrossfader(val);
     };
     addAndMakeVisible(*crossfader);
+    setAiMixMode(false);
 }
 
 void Ddj200ConsoleComponent::showTransitionPresetMenu()
@@ -1725,7 +1741,8 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
             cueOn ? juce::Colour::fromRGB(245, 158, 11) : juce::Colour::fromRGB(48, 54, 70));
     }
 
-    crossfader->setValueFromEngine(mx.getCrossfader());
+    if (crossfader != nullptr)
+        crossfader->setValueFromEngine(mx.getCrossfader());
     if (masterVolKnob)
         masterVolKnob->setValueFromEngine(mx.getMasterVolume());
     if (phonesVolKnob)
@@ -1760,6 +1777,37 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
         splitOn ? juce::Colour::fromRGB(110, 231, 183) : juce::Colour::fromRGB(150, 158, 174),
         juce::Colour::fromRGB(110, 231, 183),
         splitOn ? juce::Colour::fromRGB(16, 185, 129) : juce::Colour::fromRGB(45, 50, 64));
+
+    aiMixModeBtn.setCustomColours(
+        aiMixMode ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f) : juce::Colour::fromRGB(22, 25, 32),
+        aiMixMode ? juce::Colour::fromRGB(110, 231, 183) : juce::Colour::fromRGB(185, 192, 206),
+        juce::Colours::white,
+        aiMixMode ? juce::Colour::fromRGB(16, 185, 129) : juce::Colour::fromRGB(52, 58, 72));
+    if (aiMixMode)
+        aiMixPanel.syncFromEngine();
+}
+
+void Ddj200ConsoleComponent::setAiMixMode(bool active)
+{
+    aiMixMode = active;
+    const bool showEqFx = !active;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        for (int b = 0; b < 3; ++b)
+            if (eqKnobs[ch][static_cast<size_t>(b)])
+                eqKnobs[ch][static_cast<size_t>(b)]->setVisible(showEqFx);
+        if (cfxKnobs[ch])
+            cfxKnobs[ch]->setVisible(showEqFx);
+    }
+    cueMasterBtn.setVisible(showEqFx);
+    if (transitionFxBtn)
+        transitionFxBtn->setVisible(showEqFx);
+    transitionFxPresetBtn.setVisible(showEqFx);
+    aiHookBtn.setVisible(showEqFx);
+    aiMixPanel.setVisible(active);
+    syncFromEngineToUi();
+    resized();
+    repaint();
 }
 
 void Ddj200ConsoleComponent::timerCallback()
@@ -1768,6 +1816,8 @@ void Ddj200ConsoleComponent::timerCallback()
     repaint(midiLedBounds.expanded(4));
     for (int d = 0; d < 2; ++d)
     {
+        if (decks[static_cast<size_t>(d)].sideOverview != nullptr)
+            decks[static_cast<size_t>(d)].sideOverview->updateWaveform();
         if (!decks[static_cast<size_t>(d)].sideOverviewArea.isEmpty())
             repaint(decks[static_cast<size_t>(d)].sideOverviewArea);
     }
@@ -1984,21 +2034,24 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
     }
 
     // Etiquetas serigrafiadas de sección EQ sobre cada canal y HEADPHONES CUE
-    g.setFont(juce::FontOptions(7.8f, juce::Font::bold));
-    g.setColour(juce::Colour::fromRGB(148, 156, 172));
-    const float eqLabelY = static_cast<float>(eqKnobs[0][0]->getY()) - 10.0f;
-    for (int ch = 0; ch < 2; ++ch)
+    if (!aiMixMode)
     {
-        const auto& k = *eqKnobs[ch][0];
-        g.drawText("EQ", juce::Rectangle<float>(static_cast<float>(k.getX()), eqLabelY,
-                                                static_cast<float>(k.getWidth()), 10.0f),
+        g.setFont(juce::FontOptions(7.8f, juce::Font::bold));
+        g.setColour(juce::Colour::fromRGB(148, 156, 172));
+        const float eqLabelY = static_cast<float>(eqKnobs[0][0]->getY()) - 10.0f;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto& k = *eqKnobs[ch][0];
+            g.drawText("EQ", juce::Rectangle<float>(static_cast<float>(k.getX()), eqLabelY,
+                                                    static_cast<float>(k.getWidth()), 10.0f),
+                       juce::Justification::centred);
+        }
+
+        const float cueHdrY = static_cast<float>(cueMasterBtn.getY()) - 10.0f;
+        g.drawText("CUE", juce::Rectangle<float>(static_cast<float>(cueMasterBtn.getX()), cueHdrY,
+                                                 static_cast<float>(cueMasterBtn.getWidth()), 10.0f),
                    juce::Justification::centred);
     }
-
-    const float cueHdrY = static_cast<float>(cueMasterBtn.getY()) - 10.0f;
-    g.drawText("CUE", juce::Rectangle<float>(static_cast<float>(cueMasterBtn.getX()), cueHdrY,
-                                             static_cast<float>(cueMasterBtn.getWidth()), 10.0f),
-               juce::Justification::centred);
 
     for (int d = 0; d < 2; ++d)
     {
@@ -2190,14 +2243,16 @@ void Ddj200ConsoleComponent::resized()
     {
         auto m = mixerBounds.reduced(6, 4);
 
-        // Fila superior logos + Bluetooth + MIDI LED + SPLIT MONO
+        // Fila superior logos + AI MIX + Bluetooth + MIDI LED + SPLIT MONO
         auto topStatus = m.removeFromTop(18);
         topStatus.removeFromLeft(72); // espacio para "Pioneer DJ"
         topStatus.removeFromRight(54); // espacio para "DDJ-200"
-        splitMonoBtn.setBounds(topStatus.removeFromRight(44).reduced(0, 1));
+        splitMonoBtn.setBounds(topStatus.removeFromRight(42).reduced(0, 1));
+        topStatus.removeFromRight(3);
+        midiLedBounds = topStatus.removeFromRight(40);
+        btBadgeBounds = topStatus.removeFromRight(16);
         topStatus.removeFromRight(4);
-        midiLedBounds = topStatus.removeFromRight(42);
-        btBadgeBounds = topStatus.removeFromRight(18);
+        aiMixModeBtn.setBounds(topStatus.removeFromRight(46).reduced(0, 1));
 
         m.removeFromTop(8);
 
@@ -2257,22 +2312,33 @@ void Ddj200ConsoleComponent::resized()
 
         centerMixer.removeFromTop(11); // espacio limpio para etiqueta "CUE"
 
-        // Debajo en columna central: CUE MASTER + TRANSITION FX ON + pills AI LOOP / Preset
-        auto masterRow = centerMixer.removeFromTop(cueH);
-        const int masterW = juce::jmin(68, juce::jmax(38, masterRow.getWidth() - 4));
-        cueMasterBtn.setBounds(masterRow.withSizeKeepingCentre(masterW, cueH));
-        centerMixer.removeFromTop(4);
+        // Debajo en columna central: modo AI MIX vs CUE MASTER + TRANSITION FX ON + pills
+        if (aiMixMode)
+        {
+            const int aiTop = mpRow.getBottom() + 4;
+            const juce::Rectangle<int> aiBounds(eq1.getX(), aiTop,
+                                                std::max(60, eq2.getRight() - eq1.getX()),
+                                                std::max(60, eq1.getBottom() - aiTop));
+            aiMixPanel.setBounds(aiBounds.reduced(2, 2));
+        }
+        else
+        {
+            auto masterRow = centerMixer.removeFromTop(cueH);
+            const int masterW = juce::jmin(68, juce::jmax(38, masterRow.getWidth() - 4));
+            cueMasterBtn.setBounds(masterRow.withSizeKeepingCentre(masterW, cueH));
+            centerMixer.removeFromTop(4);
 
-        auto bottomPills = centerMixer.removeFromBottom(18);
-        const int halfPill = (bottomPills.getWidth() - 4) / 2;
-        aiHookBtn.setBounds(bottomPills.removeFromLeft(halfPill));
-        bottomPills.removeFromLeft(4);
-        transitionFxPresetBtn.setBounds(bottomPills);
-        centerMixer.removeFromBottom(2);
+            auto bottomPills = centerMixer.removeFromBottom(18);
+            const int halfPill = (bottomPills.getWidth() - 4) / 2;
+            aiHookBtn.setBounds(bottomPills.removeFromLeft(halfPill));
+            bottomPills.removeFromLeft(4);
+            transitionFxPresetBtn.setBounds(bottomPills);
+            centerMixer.removeFromBottom(2);
 
-        const int fxW = juce::jmin(66, centerMixer.getWidth());
-        const int fxH = juce::jmin(52, centerMixer.getHeight());
-        transitionFxBtn->setBounds(centerMixer.withSizeKeepingCentre(fxW, fxH));
+            const int fxW = juce::jmin(66, centerMixer.getWidth());
+            const int fxH = juce::jmin(52, centerMixer.getHeight());
+            transitionFxBtn->setBounds(centerMixer.withSizeKeepingCentre(fxW, fxH));
+        }
     }
 }
 

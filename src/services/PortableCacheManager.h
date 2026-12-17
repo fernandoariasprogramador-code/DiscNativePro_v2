@@ -58,6 +58,9 @@ public:
                     bool immediateFlush = false, const juce::File& rootOverride = {});
     bool updateTrackStructure(const juce::File& audioFile, const TrackStructureResult& structure,
                               double duration = 0.0, const juce::File& rootOverride = {});
+    bool updateManualMixOut(const juce::File& audioFile, bool isManualOverride,
+                            double manualMixOutSeconds, double duration = 0.0,
+                            const juce::File& rootOverride = {});
 
     // Persiste de inmediato los volúmenes sucios (all o uno específico).
     void flushVolume(const juce::File& volumeRoot);

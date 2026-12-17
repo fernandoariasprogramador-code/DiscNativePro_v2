@@ -247,6 +247,9 @@ int main()
         meta.mixOutSeconds = 14.0;
         meta.mixOutMidSeconds = 14.0;
         meta.mixOutFullSeconds = 24.0;
+        meta.bestBassLoopSeconds = 6.0;
+        meta.mixOutManualOverride = true;
+        meta.manualMixOutSeconds = 19.5;
         meta.vocalInMixWindow = true;
         meta.noMixZones = { { 14.5, 18.0 } };
         meta.energyProfile = { 0.2f, 0.5f, 0.9f, 0.4f };
@@ -296,6 +299,9 @@ int main()
               && std::abs(loadedMeta.mixInSeconds - 12.0) < 1e-6
               && std::abs(loadedMeta.mixOutMidSeconds - 14.0) < 1e-6
               && std::abs(loadedMeta.mixOutFullSeconds - 24.0) < 1e-6
+              && std::abs(loadedMeta.bestBassLoopSeconds - 6.0) < 1e-6
+              && loadedMeta.mixOutManualOverride
+              && std::abs(loadedMeta.manualMixOutSeconds - 19.5) < 1e-6
               && loadedMeta.vocalInMixWindow
               && loadedMeta.noMixZones.size() == 1
               && loadedMeta.rating == 5,
@@ -398,6 +404,34 @@ int main()
         const auto p6 = AutomixTransitionEngine::planTransition(aVocalMix, bBeat, 10.0f);
         check(p6.useVocalStemDuck && p6.type != AutomixTransitionType::SlamCut,
               "AutomixPlan: vocalInMixWindow activates JIT vocal stem duck for crossfade");
+
+        // Hot mix window recomputation (<1 ms) + beatgrid quantize + manual override + preferredBeats
+        TrackStructureResult hotSt;
+        hotSt.valid = true;
+        hotSt.analysisVersion = 2;
+        hotSt.energyProfile.assign(50, 0.35f); // 50 bars @ 120 BPM = 100 s
+        for (size_t b = 22; b <= 26; ++b)
+            hotSt.energyProfile[b] = 0.95f;    // Chorus pico alrededor de ~48 s
+        const double hotOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(hotSt, 100.0, 120.0, 0.0, 40, 65);
+        check(hotOut >= 40.0 && hotOut <= 65.0,
+              "TrackStructureAnalyzer: computeMixOutForPercentWindow falls within [40%, 65%]");
+
+        const double qBeat = TrackStructureAnalyzer::quantizeTimeToBeatgrid(10.22, 100.0, 120.0, 0.0);
+        check(std::abs(qBeat - 10.0) < 1e-6,
+              "TrackStructureAnalyzer: quantizeTimeToBeatgrid snaps to nearest 0.5s beat");
+
+        AutomixTrackInfo aManual = a;
+        aManual.structure.mixOutManualOverride = true;
+        aManual.structure.manualMixOutSeconds = 73.5;
+        AutomixTransitionRecipe rec32 { "", false, 32 };
+        const auto pManual32 = AutomixTransitionEngine::planTransition(aManual, bBeat, 10.0f, rec32);
+        check(std::abs(pManual32.mixOutSeconds - 73.5) < 1e-6 && std::abs(pManual32.transitionBeats - 32.0) < 1e-6,
+              "AutomixPlan: manualMixOutOverride and preferredBeats=32 honored verbatim");
+
+        AutomixTransitionRecipe recCut { "", false, 0 };
+        const auto pCut = AutomixTransitionEngine::planTransition(a, bBeat, 10.0f, recCut);
+        check(pCut.type == AutomixTransitionType::SlamCut,
+              "AutomixPlan: preferredBeats=0 triggers SlamCut mode");
     }
 
     tempRoot.deleteRecursively();

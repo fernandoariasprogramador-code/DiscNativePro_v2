@@ -1267,3 +1267,71 @@ void UsbLibraryView::resized()
         table.setBounds(mainArea);
     }
 }
+
+juce::File UsbLibraryView::resolveSelectedPhysicalFolder() const
+{
+    if (selectedFolderName.isEmpty() || selectedFolderName == "Todas las pistas")
+        return {};
+
+    for (const auto& t : allUsbTracks)
+    {
+        if (t.folder == selectedFolderName && t.file.existsAsFile())
+            return t.file.getParentDirectory();
+    }
+
+    const juce::String prefix = selectedFolderName + " / ";
+    for (const auto& t : allUsbTracks)
+    {
+        if (t.folder.startsWith(prefix) && t.file.existsAsFile())
+        {
+            const juce::String rel = t.folder.substring(prefix.length());
+            int depth = 1;
+            for (int idx = 0; idx < rel.length(); ++idx)
+                if (rel[idx] == '/')
+                    ++depth;
+            juce::File dir = t.file.getParentDirectory();
+            for (int i = 0; i < depth; ++i)
+                dir = dir.getParentDirectory();
+            if (dir.isDirectory())
+                return dir;
+        }
+    }
+
+    return {};
+}
+
+void UsbLibraryView::updateTrackMetadataFromGate(const juce::File& file, const CachedTrackMetadata& meta)
+{
+    auto applyMeta = [&](std::vector<TrackItem>& vec) -> bool
+    {
+        bool changed = false;
+        for (auto& t : vec)
+        {
+            if (t.file == file)
+            {
+                if (meta.duration > 0.0) t.duration = meta.duration;
+                if (meta.bpm >= 40.0) t.bpm = meta.bpm;
+                if (meta.key.isNotEmpty() && meta.key != "--") t.key = meta.key;
+                if (!meta.sections.empty()) t.sections = meta.sections;
+                if (meta.structureSignature.isNotEmpty()) t.structureSignature = meta.structureSignature;
+                if (meta.analysisVersion > 0)
+                {
+                    t.analysisVersion = meta.analysisVersion;
+                    t.introType = meta.introType;
+                    t.mixInSeconds = meta.mixInSeconds;
+                    t.mixOutSeconds = meta.mixOutSeconds;
+                    t.mixOutMidSeconds = meta.mixOutMidSeconds;
+                    t.mixOutFullSeconds = meta.mixOutFullSeconds;
+                    t.noMixZones = meta.noMixZones;
+                    t.energyProfile = meta.energyProfile;
+                }
+                changed = true;
+            }
+        }
+        return changed;
+    };
+
+    const bool updated = applyMeta(allUsbTracks) | applyMeta(filteredUsbTracks);
+    if (updated)
+        table.repaint();
+}

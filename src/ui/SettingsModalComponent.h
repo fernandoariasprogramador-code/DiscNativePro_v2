@@ -36,6 +36,7 @@ public:
     std::function<void(bool)> onUpdateAvailabilityChanged;
     std::function<void()> onShowWelcome;
     std::function<void(TopBarComponent::LayoutMode)> onLayoutModeSelected;
+    std::function<void(int fps)> onWaveformFpsChanged;
 
 private:
     void setupGeneralTab();

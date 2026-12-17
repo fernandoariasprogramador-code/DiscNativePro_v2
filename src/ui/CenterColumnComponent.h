@@ -6,6 +6,9 @@
 #include "DjKnob.h"
 #include "VuMeter.h"
 #include "DjLookAndFeel.h"
+#include "DjButton.h"
+#include "AiMixControlPanel.h"
+#include <functional>
 
 class CenterColumnComponent : public juce::Component,
                               public juce::Timer
@@ -22,6 +25,12 @@ public:
     // volumen; el resto del mixer (knobs, medidor, crossfader, tempo blend)
     // sigue igual.
     void setOndaMode(bool active);
+    void setAiMixMode(bool active);
+    bool isAiMixMode() const { return aiMixMode; }
+
+    AiMixControlPanel& getAiMixPanel() { return aiMixPanel; }
+    VerticalWaveform& getVerticalWaveform() { return verticalWaveform; }
+    std::function<void(bool active)> onAiMixModeChanged;
 
 private:
     void syncTempoBlendState();
@@ -37,8 +46,11 @@ private:
     DjKnob phonesKnob { "PHONES", juce::Colour::fromRGB(156, 163, 175) };
     juce::Label loudnessLabel;
 
-    // Middle section: Dual Vertical Waveform
+    // Middle section: Dual Vertical Waveform & AI MIX Panel
     VerticalWaveform verticalWaveform;
+    AiMixControlPanel aiMixPanel;
+    DjButton aiMixButton { "AI MIX" };
+    bool aiMixMode { false };
 
     // Bottom section: Crossfader Controls
     juce::Label deck1Label;

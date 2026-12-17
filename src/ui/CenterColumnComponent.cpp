@@ -3,7 +3,8 @@
 CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     : audioEngine(engine),
       mixer(engine.getMixer()),
-      verticalWaveform(engine.getDeck(0), engine.getDeck(1))
+      verticalWaveform(engine.getDeck(0), engine.getDeck(1)),
+      aiMixPanel(engine)
 {
 
     // Top Controls: Master, Meter, Phones
@@ -24,8 +25,21 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     loudnessLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
     addAndMakeVisible(loudnessLabel);
 
-    // Middle: Dual Vertical Waveform
+    // Middle: Dual Vertical Waveform & AI MIX toggle/panel
     addAndMakeVisible(verticalWaveform);
+    addChildComponent(aiMixPanel);
+
+    aiMixButton.setFontSize(9.0f);
+    aiMixButton.setCornerRadius(3.5f);
+    aiMixButton.setTooltip(LanguageManager::trUtf8(
+        "Alterna el panel central entre EQ/Forma de Onda y el control en vivo AI MIX",
+        "Toggle center panel between EQ/Waveform and live AI MIX control"));
+    aiMixButton.onClick = [this]() {
+        setAiMixMode(!aiMixMode);
+        if (onAiMixModeChanged)
+            onAiMixModeChanged(aiMixMode);
+    };
+    addAndMakeVisible(aiMixButton);
 
     // Bottom: Crossfader header controls
     deck1Label.setText("1", juce::dontSendNotification);
@@ -91,7 +105,8 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     addChildComponent(ondaMeter2);
 
     syncTempoBlendState();
-    startTimerHz(60);
+    setAiMixMode(false);
+    startTimerHz(30);
 }
 
 CenterColumnComponent::~CenterColumnComponent()
@@ -105,12 +120,30 @@ CenterColumnComponent::~CenterColumnComponent()
 void CenterColumnComponent::setOndaMode(bool active)
 {
     ondaMode = active;
-    verticalWaveform.setVisible(!active);
+    verticalWaveform.setVisible(!active && !aiMixMode);
     masterMeter.setVisible(!active); // P60: en ONDA cada fader ya tiene su VU
     ondaFader1.setVisible(active);
     ondaFader2.setVisible(active);
     ondaMeter1.setVisible(active);
     ondaMeter2.setVisible(active);
+    resized();
+}
+
+void CenterColumnComponent::setAiMixMode(bool active)
+{
+    aiMixMode = active;
+    aiMixPanel.setVisible(active);
+    verticalWaveform.setVisible(!ondaMode && !active);
+    aiMixButton.setCustomColours(
+        active ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f)
+               : juce::Colour::fromRGB(24, 27, 35),
+        active ? juce::Colour::fromRGB(110, 231, 183)
+               : juce::Colour::fromRGB(180, 188, 204),
+        juce::Colours::white,
+        active ? juce::Colour::fromRGB(16, 185, 129)
+               : juce::Colour::fromRGB(52, 58, 72));
+    if (active)
+        aiMixPanel.syncFromEngine();
     resized();
 }
 
@@ -150,6 +183,8 @@ void CenterColumnComponent::timerCallback()
 
     // El motor es la unica verdad del Tempo Blend (AutoMix tambien lo cambia por codigo)
     syncTempoBlendState();
+    if (aiMixMode)
+        aiMixPanel.syncFromEngine();
 
     // Loudness (LUFS) y gain reduction del limiter master
     const auto& limiter = audioEngine.getMasterLimiter();
@@ -264,16 +299,20 @@ void CenterColumnComponent::resized()
     // P60: en ONDA el meter maestro se oculta y los knobs ganan un poco de ancho.
     if (ondaMode)
     {
-        masterKnob.setBounds(knobRow.removeFromLeft(60).reduced(0, 1));
-        phonesKnob.setBounds(knobRow.removeFromRight(60).reduced(0, 1));
+        masterKnob.setBounds(knobRow.removeFromLeft(54).reduced(0, 1));
+        phonesKnob.setBounds(knobRow.removeFromRight(54).reduced(0, 1));
+        aiMixButton.setBounds(knobRow.reduced(2, 11));
+        loudnessLabel.setBounds(topArea.reduced(4, 0));
     }
     else
     {
         masterKnob.setBounds(knobRow.removeFromLeft(48).reduced(0, 1));
         phonesKnob.setBounds(knobRow.removeFromRight(48).reduced(0, 1));
         masterMeter.setBounds(knobRow.reduced(8, 4));
+        aiMixButton.setBounds(topArea.removeFromRight(56).reduced(1, 0));
+        topArea.removeFromRight(4);
+        loudnessLabel.setBounds(topArea.reduced(2, 0));
     }
-    loudnessLabel.setBounds(topArea.reduced(4, 0));
 
     // 2. Bottom Section (64px)
     auto bottomArea = area.removeFromBottom(64).reduced(6, 4);
@@ -295,7 +334,13 @@ void CenterColumnComponent::resized()
     // llenando todo el espacio restante.
     if (ondaMode)
     {
-        auto faderArea = area.reduced(8, 8);
+        if (aiMixMode)
+        {
+            const int aiH = juce::jlimit(96, 126, area.getHeight() * 54 / 100);
+            aiMixPanel.setBounds(area.removeFromTop(aiH).reduced(2, 2));
+        }
+
+        auto faderArea = area.reduced(8, 6);
         const int gap = 12;
         const int halfWidth = juce::jmax(36, (faderArea.getWidth() - gap) / 2);
         auto leftHalf = faderArea.removeFromLeft(halfWidth);
@@ -311,6 +356,10 @@ void CenterColumnComponent::resized()
         };
         placeDeck(leftHalf, ondaFader1, ondaMeter1);
         placeDeck(faderArea, ondaFader2, ondaMeter2);
+    }
+    else if (aiMixMode)
+    {
+        aiMixPanel.setBounds(area.reduced(4, 4));
     }
     else
     {

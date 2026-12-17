@@ -67,6 +67,7 @@ public:
     bool isVideoPlayingActive() const { return isVideoPlaying; }
     // P55: en modo ONDA el disco (jog wheel) se oculta; el resto del deck sigue.
     void setOndaMode(bool active);
+    void applyWaveformRefreshRate(int fps);
     void setVideoVolume(float effectiveVolume);
     void playVideo();
     void pauseVideo();
@@ -97,6 +98,7 @@ public:
     std::function<void(const juce::File& file, double detectedBpm)> onFileLoaded;
     // P16: abre el editor de beat grid de este deck (MainComponent lo aloja).
     std::function<void(int deckIndex)> onEditGrid;
+    std::function<void()> onMixOutEdited;
 
 private:
     // P6: guarda centralizada del Load Lock + carga real separada de la publica.

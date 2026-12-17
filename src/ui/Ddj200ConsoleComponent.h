@@ -6,6 +6,7 @@
 #include "../services/LanguageManager.h"
 #include "ScrollingWaveform.h"
 #include "OverviewWaveform.h"
+#include "AiMixControlPanel.h"
 #include "MarqueeLabel.h"
 #include "DjButton.h"
 #include "VuMeter.h"
@@ -61,6 +62,11 @@ public:
     void setHardwareShiftHeld(bool held);
     bool isShiftActive() const;
     bool isAiHookActive() const { return aiHookEngaged; }
+    void setAiMixMode(bool active);
+    bool isAiMixMode() const { return aiMixMode; }
+    void applyWaveformRefreshRate(int fps) { dualWaveform.applyRefreshRate(fps); }
+    AiMixControlPanel& getAiMixPanel() { return aiMixPanel; }
+    std::function<void()> onMixOutEdited;
 
     // Callbacks delegados hacia MainComponent / DeckComponent
     std::function<void(int deckIndex, const juce::File& file)> onLoadAudioFile;
@@ -135,8 +141,11 @@ private:
     DjButton transitionFxPresetBtn { "Filter+Echo" };
     DjButton aiHookBtn { "AI LOOP" };
     DjButton splitMonoBtn { "SPLIT" };
+    DjButton aiMixModeBtn { "AI MIX" };
+    AiMixControlPanel aiMixPanel;
 
     // Estado compartido
+    bool aiMixMode { false };
     bool uiShiftLatched { false };
     bool hwShiftHeld { false };
     bool aiHookEngaged { false };

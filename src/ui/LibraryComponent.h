@@ -113,7 +113,12 @@ public:
     const std::vector<TrackItem>& getAutomixQueue() const { return automixQueue; }
     void setQueueMessage(const juce::String& message);
     void setSmartBusy(bool busy);
-    bool isSmartBusy() const { return smartBusy; }
+    bool isSmartBusy() const { return smartBusy || automixGateBusy; }
+    void startAutomixFromActiveFolder(bool useAI);
+    void ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks, bool useAI);
+    void cancelAutomixAnalysisGate();
+    // P92 / Paso 4: refresco público del panel tras poblar automixQueue
+    void updateAutomixPanelWidgets();
     std::vector<TrackItem> allLocalTrackItems() const;
     std::vector<CandidateTrackInfo> allLocalCandidateTracks() const;
     void updateTrackBpm(const juce::File& file, double bpm);
@@ -153,6 +158,7 @@ public:
     std::function<void(const std::vector<TrackItem>&)> onStartAutomix;
     std::function<void()> onStopAutomix;
     std::function<void()> onSmartAutomix;
+    std::function<void(const std::vector<TrackItem>& analyzedTracks, bool useAI)> onAutomixTracksReady;
     std::function<void(const std::vector<TrackItem>&)> onAutomixQueueChanged;
     std::function<void(int targetTab)> onOpenSettings;
 
@@ -262,6 +268,7 @@ private:
     DjButton startAutomixBtn;
     DjButton smartAutomixBtn;
     DjButton clearQueueBtn;
+    DjButton automixCancelGateBtn;
     juce::Label queueTitle;
 
     std::vector<TrackItem> allTracks;
@@ -282,6 +289,9 @@ private:
     bool automixDropHover { false };
     bool automixRunning { false };
     bool smartBusy { false };
+    bool automixGateBusy { false };
+    int automixGateDone { 0 };
+    int automixGateTotal { 0 };
     int automixPlayingIndex { -1 };
 
     // P91: el panel Automix se muestra en Local y USB.
@@ -297,10 +307,14 @@ private:
     bool automixPanelHidden { false };
     int automixDragStartWidth { 0 };
     int automixDragStartX { 0 };
-    void updateAutomixPanelWidgets();
     void toggleAutomixPanel();
     void saveAutomixPanelSetting();
     void placeAutomixEdge(const juce::Rectangle<int>& contentArea);
+
+    class AutomixPrepThread;
+    std::unique_ptr<AutomixPrepThread> automixPrepThread;
+
+    void applyTrackAnalysisToViews(const juce::File& file, const struct CachedTrackMetadata& meta);
 
     class AutomixQueueView;
     std::unique_ptr<AutomixQueueView> automixQueueView;

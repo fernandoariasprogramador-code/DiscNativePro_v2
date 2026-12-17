@@ -125,6 +125,8 @@ private:
     void stopAutomix();
     void onAutomixTransitionDone(int newActiveDeckIdx);
     void startSmartAutomix();
+    void startSmartAutomixFromBatch(const std::vector<TrackItem>& analyzedTracks, bool useAI);
+    void triggerAiMixNow();
     void openSettings(int targetTab = 0);
     void openGridEditor(int deckIndex);
     // P45 (Notion #21): editor de beat grid sobre cualquier DeckPlayer

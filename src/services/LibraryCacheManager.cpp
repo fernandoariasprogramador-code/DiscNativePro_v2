@@ -188,6 +188,9 @@ void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMe
                 updated.mixOutSeconds = existing->second.mixOutSeconds;
                 updated.mixOutMidSeconds = existing->second.mixOutMidSeconds;
                 updated.mixOutFullSeconds = existing->second.mixOutFullSeconds;
+                updated.bestBassLoopSeconds = existing->second.bestBassLoopSeconds;
+                updated.mixOutManualOverride = existing->second.mixOutManualOverride;
+                updated.manualMixOutSeconds = existing->second.manualMixOutSeconds;
                 updated.vocalInMixWindow = existing->second.vocalInMixWindow;
                 updated.noMixZones = existing->second.noMixZones;
                 updated.energyProfile = existing->second.energyProfile;
@@ -503,6 +506,13 @@ void LibraryCacheManager::updateTrackStructureAnalysis(const juce::File& file, c
         it->second.mixOutSeconds = result.mixOutSeconds;
         it->second.mixOutMidSeconds = result.mixOutMidSeconds;
         it->second.mixOutFullSeconds = result.mixOutFullSeconds;
+        if (result.bestBassLoopSeconds > 0.0)
+            it->second.bestBassLoopSeconds = result.bestBassLoopSeconds;
+        if (result.mixOutManualOverride)
+        {
+            it->second.mixOutManualOverride = true;
+            it->second.manualMixOutSeconds = result.manualMixOutSeconds;
+        }
         it->second.vocalInMixWindow = result.vocalInMixWindow;
         it->second.noMixZones = result.noMixZones;
         it->second.energyProfile = result.energyProfile;
@@ -510,6 +520,44 @@ void LibraryCacheManager::updateTrackStructureAnalysis(const juce::File& file, c
     }
 
     requestSave();
+}
+
+void LibraryCacheManager::updateManualMixOut(const juce::File& file,
+                                             bool isManualOverride,
+                                             double manualMixOutSeconds,
+                                             double duration)
+{
+    if (!file.existsAsFile())
+        return;
+
+    const auto path = file.getFullPathName();
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(path);
+        if (it == cache.end())
+        {
+            CachedTrackMetadata meta;
+            meta.title = file.getFileNameWithoutExtension();
+            meta.duration = duration;
+            meta.lastModifiedTime = file.getLastModificationTime().toMilliseconds();
+            meta.fileSizeBytes = file.getSize();
+            it = cache.emplace(path, std::move(meta)).first;
+        }
+        if (duration > 0.0 && it->second.duration <= 0.0)
+            it->second.duration = duration;
+        it->second.mixOutManualOverride = isManualOverride;
+        it->second.manualMixOutSeconds = (isManualOverride && std::isfinite(manualMixOutSeconds))
+                                             ? juce::jmax(0.0, manualMixOutSeconds)
+                                             : 0.0;
+        if (isManualOverride && it->second.manualMixOutSeconds > 0.0)
+            it->second.mixOutSeconds = it->second.manualMixOutSeconds;
+        if (it->second.analysisVersion <= 0)
+            it->second.analysisVersion = TrackStructureAnalyzer::version;
+        isDirty = true;
+    }
+
+    // Escritura atómica inmediata para recordar el punto manual entre sesiones.
+    saveCache();
 }
 
 void LibraryCacheManager::loadCache()
@@ -734,6 +782,16 @@ void LibraryCacheManager::loadCache()
                         const auto& mixOutFullVar = itemObj->getProperty("mixOutFullSeconds");
                         st.mixOutMidSeconds = finiteNumber(mixOutMidVar) ? static_cast<double>(mixOutMidVar) : st.mixOutSeconds;
                         st.mixOutFullSeconds = finiteNumber(mixOutFullVar) ? static_cast<double>(mixOutFullVar) : st.mixOutSeconds;
+                        const auto& bassLoopVar = itemObj->getProperty("bestBassLoopSeconds");
+                        st.bestBassLoopSeconds = finiteNumber(bassLoopVar) ? std::max(0.0, static_cast<double>(bassLoopVar)) : 0.0;
+                        const auto& manFlagVar = itemObj->getProperty("mixOutManualOverride");
+                        const auto& manSecVar = itemObj->getProperty("manualMixOutSeconds");
+                        st.mixOutManualOverride = manFlagVar.isBool() && static_cast<bool>(manFlagVar);
+                        st.manualMixOutSeconds = (st.mixOutManualOverride && finiteNumber(manSecVar))
+                                                     ? juce::jlimit(0.0, meta.duration, static_cast<double>(manSecVar))
+                                                     : 0.0;
+                        if (st.mixOutManualOverride && st.manualMixOutSeconds > 0.0)
+                            st.mixOutSeconds = st.manualMixOutSeconds;
                         const auto& vocMixVar = itemObj->getProperty("vocalInMixWindow");
                         st.vocalInMixWindow = vocMixVar.isBool() && static_cast<bool>(vocMixVar);
 
@@ -792,6 +850,9 @@ void LibraryCacheManager::loadCache()
                             meta.mixOutSeconds = st.mixOutSeconds;
                             meta.mixOutMidSeconds = st.mixOutMidSeconds;
                             meta.mixOutFullSeconds = st.mixOutFullSeconds;
+                            meta.bestBassLoopSeconds = st.bestBassLoopSeconds;
+                            meta.mixOutManualOverride = st.mixOutManualOverride;
+                            meta.manualMixOutSeconds = st.manualMixOutSeconds;
                             meta.vocalInMixWindow = st.vocalInMixWindow;
                             meta.noMixZones = std::move(st.noMixZones);
                             meta.energyProfile = std::move(st.energyProfile);
@@ -893,6 +954,9 @@ void LibraryCacheManager::saveCache()
             itemObj->setProperty("mixOutSeconds", meta.mixOutSeconds);
             itemObj->setProperty("mixOutMidSeconds", meta.mixOutMidSeconds);
             itemObj->setProperty("mixOutFullSeconds", meta.mixOutFullSeconds);
+            itemObj->setProperty("bestBassLoopSeconds", meta.bestBassLoopSeconds);
+            itemObj->setProperty("mixOutManualOverride", meta.mixOutManualOverride);
+            itemObj->setProperty("manualMixOutSeconds", meta.manualMixOutSeconds);
             itemObj->setProperty("vocalInMixWindow", meta.vocalInMixWindow);
 
             juce::Array<juce::var> nmArr;

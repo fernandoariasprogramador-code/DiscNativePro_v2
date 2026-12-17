@@ -256,9 +256,17 @@ public:
     const TrackSection* getNextSection() const;
     int getSectionBarsRemaining(double seconds) const;
 
-    // Auto-DJ: análisis estructural (introType, mixInSeconds, mixOutSeconds, noMixZones).
+    // Auto-DJ: análisis estructural (introType, mixInSeconds, mixOutSeconds, noMixZones, bestBassLoopSeconds).
     const TrackStructureResult& getTrackStructure() const { return trackStructure; }
     bool hasTrackStructure() const { return structureReady.load(); }
+    juce::uint32 getStructureRevision() const { return structureRevision.load(); }
+    double getActiveMixOutSeconds() const;
+    double getMixInSeconds() const { return structureReady.load() ? trackStructure.mixInSeconds : 0.0; }
+    double getBestBassLoopSeconds() const { return structureReady.load() ? trackStructure.bestBassLoopSeconds : 0.0; }
+    bool isMixOutManualOverride() const { return structureReady.load() && trackStructure.mixOutManualOverride; }
+    void setManualMixOutSeconds(double rawSeconds, bool quantizeToGrid = true);
+    void resetManualMixOutToAuto(int minPct, int maxPct);
+    void updateMixOutWindowHot(int minPct, int maxPct);
 
     // F7: pre-triggering. Cola SPSC de 8 acciones: se encola desde el hilo de
     // mensajes y solo se ejecuta en el hilo de audio al cruzar `targetSec`
@@ -446,6 +454,7 @@ private:
     double sectionsBpm { 0.0 };
     TrackStructureResult trackStructure;
     std::atomic<bool> structureReady { false };
+    std::atomic<juce::uint32> structureRevision { 0 };
 
     // F2: tramos de tonalidad. dominantKeySection es el índice del tramo que más
     // tiempo cubre; es la referencia contra la que se decide si hay modulación.

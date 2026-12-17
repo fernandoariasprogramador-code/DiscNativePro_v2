@@ -87,6 +87,10 @@ namespace
     constexpr const char* micDuckDepthProperty = "mic.duckDepthDb";
     constexpr const char* masterCeilingProperty = "master.ceilingDb";
     constexpr const char* splitMonoProperty = "audio.splitMono";
+    constexpr const char* mixWindowMinProperty = "automix.mixWindowMinPct";
+    constexpr const char* mixWindowMaxProperty = "automix.mixWindowMaxPct";
+    constexpr const char* automixTransBeatsProperty = "automix.transitionBeats";
+    constexpr const char* waveformFpsProperty = "ui.waveformFps";
 
     // Merge sobre el settings.json existente: se respetan las demas claves
     // (p. ej. recordingDirectory) y solo se toca la propiedad propia.
@@ -145,6 +149,30 @@ namespace
         if (auto* obj = json.getDynamicObject())
             obj->setProperty(property, (double) value);
 
+        file.replaceWithText(juce::JSON::toString(json));
+    }
+
+    int readIntSetting(const char* property, int defaultValue)
+    {
+        auto file = AudioEngine::getSettingsFile();
+        if (!file.existsAsFile())
+            return defaultValue;
+        auto json = juce::JSON::parse(file);
+        if (!json.isObject() || !json.hasProperty(property))
+            return defaultValue;
+        return static_cast<int>(static_cast<double>(json[property]));
+    }
+
+    void writeIntSetting(const char* property, int value)
+    {
+        auto file = AudioEngine::getSettingsFile();
+        juce::var json;
+        if (file.existsAsFile())
+            json = juce::JSON::parse(file);
+        if (!json.isObject())
+            json = juce::var(new juce::DynamicObject());
+        if (auto* obj = json.getDynamicObject())
+            obj->setProperty(property, value);
         file.replaceWithText(juce::JSON::toString(json));
     }
 }
@@ -828,7 +856,15 @@ bool AudioEngine::engageAiBaseLoop(int incomingDeckIndex)
     double bestStart = juce::jlimit(0.0, dur - loopLen,
                                     firstBeat + juce::jmax(0.0, std::round((deck.getPosition() - firstBeat) / interval)) * interval);
 
-    if (!sections.empty())
+    // Prioridad 1: usar bestBassLoopSeconds del análisis DSP (bloque de 4 beats con máx graves y mín voz)
+    const double dspBassLoop = deck.getBestBassLoopSeconds();
+    if (deck.hasTrackStructure() && dspBassLoop > 0.0 && dspBassLoop + loopLen <= dur + 0.05)
+    {
+        bestStart = TrackStructureAnalyzer::quantizeTimeToBeatgrid(
+            juce::jlimit(0.0, dur - loopLen, dspBassLoop), dur, deck.getOriginalBpm(), firstBeat);
+        bestStart = juce::jlimit(0.0, dur - loopLen, bestStart);
+    }
+    else if (!sections.empty())
     {
         double bestScore = -1e9;
         for (const auto& sec : sections)
@@ -885,6 +921,9 @@ bool AudioEngine::engageAiBaseLoop(int incomingDeckIndex)
         }
     }
 
+    deck.setKeylock(true);
+    syncDeckTo(incomingDeckIndex);
+
     deck.setLoop(bestStart, loopLen, true);
     const double curPos = deck.getPosition();
     if (curPos < bestStart || curPos >= bestStart + loopLen)
@@ -911,6 +950,66 @@ bool AudioEngine::isAiBaseLoopEngaged(int deckIndex) const
     if (deckIndex < 0 || deckIndex > 1)
         return false;
     return aiHookActive[static_cast<size_t>(deckIndex)].load() && (deckIndex == 0 ? deck1.isLooping() : deck2.isLooping());
+}
+
+int AudioEngine::determineWaitingDeckIndex() const
+{
+    const bool d1Loaded = deck1.isLoaded();
+    const bool d2Loaded = deck2.isLoaded();
+    if (!d1Loaded && !d2Loaded)
+        return -1;
+    if (d1Loaded && !d2Loaded)
+        return 0;
+    if (d2Loaded && !d1Loaded)
+        return 1;
+    if (deck1.isPlaying() && !deck2.isPlaying())
+        return 1;
+    if (deck2.isPlaying() && !deck1.isPlaying())
+        return 0;
+    return (djMixer.getCrossfader() <= 0.0f) ? 1 : 0;
+}
+
+void AudioEngine::getMixWindowPctSetting(int& outMinPct, int& outMaxPct)
+{
+    int lo = readIntSetting(mixWindowMinProperty, 45);
+    int hi = readIntSetting(mixWindowMaxProperty, 65);
+    lo = juce::jlimit(20, 95, lo);
+    hi = juce::jlimit(lo, 95, hi);
+    outMinPct = lo;
+    outMaxPct = hi;
+}
+
+void AudioEngine::setMixWindowPctSetting(int minPct, int maxPct)
+{
+    const int lo = juce::jlimit(20, 95, minPct);
+    const int hi = juce::jlimit(lo, 95, maxPct);
+    writeIntSetting(mixWindowMinProperty, lo);
+    writeIntSetting(mixWindowMaxProperty, hi);
+}
+
+int AudioEngine::getAutomixTransitionBeatsSetting()
+{
+    const int b = readIntSetting(automixTransBeatsProperty, 16);
+    if (b == 0 || b == 8 || b == 16 || b == 32)
+        return b;
+    return 16;
+}
+
+void AudioEngine::setAutomixTransitionBeatsSetting(int beats)
+{
+    const int sanitized = (beats == 0 || beats == 8 || beats == 16 || beats == 32) ? beats : 16;
+    writeIntSetting(automixTransBeatsProperty, sanitized);
+}
+
+int AudioEngine::getWaveformFpsSetting()
+{
+    const int fps = readIntSetting(waveformFpsProperty, 30);
+    return (fps == 60) ? 60 : 30;
+}
+
+void AudioEngine::setWaveformFpsSetting(int fps)
+{
+    writeIntSetting(waveformFpsProperty, fps >= 45 ? 60 : 30);
 }
 
 void AudioEngine::setCrossfader(float val)

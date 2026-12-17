@@ -39,6 +39,11 @@ public:
     void refreshDrives();
     void selectDrive(int index);
     const std::vector<TrackItem>& getAllTracks() const { return allUsbTracks; }
+    const std::vector<TrackItem>& getFilteredTracks() const { return filteredUsbTracks; }
+    const juce::String& getSelectedFolderName() const { return selectedFolderName; }
+    juce::String getCurrentSearchQuery() const { return searchBox.getText(); }
+    juce::File resolveSelectedPhysicalFolder() const;
+    void updateTrackMetadataFromGate(const juce::File& file, const struct CachedTrackMetadata& meta);
     void selectFolder(const juce::String& folderName);
     void openManualFolder();
 

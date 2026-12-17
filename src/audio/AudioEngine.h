@@ -94,6 +94,15 @@ public:
     bool engageAiBaseLoop(int incomingDeckIndex);
     void releaseAiBaseLoop(int incomingDeckIndex);
     bool isAiBaseLoopEngaged(int deckIndex) const;
+    int determineWaitingDeckIndex() const;
+
+    // Configuración persistente de panel AI MIX & rendimiento gráfico (settings.json).
+    static void getMixWindowPctSetting(int& outMinPct, int& outMaxPct);
+    static void setMixWindowPctSetting(int minPct, int maxPct);
+    static int getAutomixTransitionBeatsSetting(); // -1 auto, 0 = SlamCut ("Corte"), 8/16/32
+    static void setAutomixTransitionBeatsSetting(int beats);
+    static int getWaveformFpsSetting();            // 30 (default) o 60
+    static void setWaveformFpsSetting(int fps);
 
     void setCrossfader(float val);
     void applyTempoBlend(float crossfaderVal);

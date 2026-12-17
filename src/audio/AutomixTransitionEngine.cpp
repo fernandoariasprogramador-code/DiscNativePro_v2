@@ -103,6 +103,11 @@ AutomixTrackInfo AutomixTransitionEngine::buildTrackInfoForDeck(int deckIndex) c
         restored.mixOutSeconds = meta.mixOutSeconds;
         restored.mixOutMidSeconds = meta.mixOutMidSeconds > 0.0 ? meta.mixOutMidSeconds : meta.mixOutSeconds;
         restored.mixOutFullSeconds = meta.mixOutFullSeconds > 0.0 ? meta.mixOutFullSeconds : meta.mixOutSeconds;
+        restored.bestBassLoopSeconds = meta.bestBassLoopSeconds;
+        restored.mixOutManualOverride = meta.mixOutManualOverride;
+        restored.manualMixOutSeconds = meta.manualMixOutSeconds;
+        if (restored.mixOutManualOverride && restored.manualMixOutSeconds > 0.0)
+            restored.mixOutSeconds = restored.manualMixOutSeconds;
         restored.vocalInMixWindow = meta.vocalInMixWindow;
         restored.noMixZones = meta.noMixZones;
         restored.energyProfile = meta.energyProfile;
@@ -165,7 +170,9 @@ void AutomixTransitionEngine::refreshPlanForMonitoring()
 
     const auto infoA = buildTrackInfoForDeck(outDeck);
     const auto infoB = buildTrackInfoForDeck(inDeck);
-    activePlan = planTransition(infoA, infoB, deckB.getPitchRange(), currentRecipe, getMixPointModeSetting());
+    auto recipe = currentRecipe;
+    recipe.preferredBeats = AudioEngine::getAutomixTransitionBeatsSetting();
+    activePlan = planTransition(infoA, infoB, deckB.getPitchRange(), recipe, getMixPointModeSetting());
 
     lastInBpmObserved = deckB.getOriginalBpm();
     lastInStructureObserved = deckB.hasTrackStructure();
@@ -175,6 +182,43 @@ void AutomixTransitionEngine::refreshPlanForMonitoring()
     deckB.setKeylock(true);
     deckB.setPitchPercent(activePlan.deckBPitchPercent);
     applyPreCueForIncomingDeck();
+}
+
+void AutomixTransitionEngine::notifyMixWindowOrOverrideChanged()
+{
+    if (state != State::MonitoringOutDeck)
+        return;
+    refreshPlanForMonitoring();
+}
+
+bool AutomixTransitionEngine::triggerMixNow()
+{
+    if (state != State::MonitoringOutDeck)
+        return false;
+
+    auto& deckA = audioEngine.getDeck(outDeck);
+    auto& deckB = audioEngine.getDeck(inDeck);
+    if (!deckA.isLoaded() || !deckB.isLoaded() || !deckA.isPlaying())
+        return false;
+
+    const double bpmA = (deckA.getOriginalBpm() > 40.0) ? deckA.getOriginalBpm() : 120.0;
+    const double beatSec = 60.0 / bpmA;
+    const double posA = deckA.getPosition();
+    const double durA = deckA.getLengthInSeconds();
+    const double firstBeat = deckA.getFirstBeatOffset();
+
+    // Siguiente downbeat disponible de A (>= posA)
+    const double barSec = 4.0 * beatSec;
+    double nextDownbeat = firstBeat + std::ceil(std::max(0.0, posA - firstBeat) / barSec) * barSec;
+    if (nextDownbeat - posA > barSec * 0.75)
+        nextDownbeat = DeckPlayer::quantizedBeatPos(posA, firstBeat, beatSec, 1.0);
+    if (nextDownbeat < posA)
+        nextDownbeat = posA + 0.05;
+    if (durA > 0.5)
+        nextDownbeat = std::min(nextDownbeat, std::max(0.25, durA - 0.25));
+
+    activePlan.mixOutSeconds = nextDownbeat;
+    return true;
 }
 
 void AutomixTransitionEngine::applyPreCueForIncomingDeck()
@@ -309,6 +353,7 @@ void AutomixTransitionEngine::update()
 
         if (activePlan.type == AutomixTransitionType::SlamCut || outEnded)
         {
+            audioEngine.releaseAiBaseLoop(inDeck);
             const double cutAt = outEnded ? posA : activePlan.mixOutSeconds;
             if (activePlan.useEchoTail && !outEnded)
             {
@@ -346,6 +391,7 @@ void AutomixTransitionEngine::update()
             }
         }
 
+        audioEngine.releaseAiBaseLoop(inDeck);
         deckB.setKeylock(true);
         deckB.setPitchPercent(activePlan.deckBPitchPercent);
         if (std::abs(deckB.getPosition() - activePlan.mixInSeconds) > 0.05)

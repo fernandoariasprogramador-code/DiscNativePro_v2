@@ -1,15 +1,133 @@
 #include "OverviewWaveform.h"
+#include "../audio/AudioEngine.h"
+#include "../audio/TrackStructureAnalyzer.h"
 #include "../services/WaveformTheme.h"
 #include "UiPalette.h"
+#include <algorithm>
+#include <cmath>
 
 OverviewWaveform::OverviewWaveform(DeckPlayer& player, juce::Colour deckAccent, int deckIndex)
     : deck(player), accent(deckAccent), deckIdx(deckIndex)
 {
     setMouseCursor(juce::MouseCursor::PointingHandCursor);
+
+    zoomBtn.setFontSize(8.5f);
+    zoomBtn.setCornerRadius(3.0f);
+    zoomBtn.onClick = [this]() { cycleZoom(); };
+    addAndMakeVisible(zoomBtn);
+
+    updateZoomButtonUi();
+    LanguageManager::getInstance().addListener(this);
 }
 
 OverviewWaveform::~OverviewWaveform()
 {
+    LanguageManager::getInstance().removeListener(this);
+}
+
+void OverviewWaveform::languageChanged()
+{
+    updateZoomButtonUi();
+}
+
+void OverviewWaveform::updateZoomButtonUi()
+{
+    const bool zoomed = zoomFactor > 1;
+    zoomBtn.setText(juce::String(zoomFactor) + "x");
+    zoomBtn.setTooltip(LanguageManager::trUtf8(
+        "Zoom de onda lateral (1x / 2x / 4x)",
+        "Overview waveform zoom (1x / 2x / 4x)"));
+    zoomBtn.setCustomColours(
+        zoomed ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.28f)
+               : juce::Colour::fromRGB(20, 23, 30).withAlpha(0.88f),
+        zoomed ? juce::Colour::fromRGB(110, 231, 183)
+               : juce::Colour::fromRGB(165, 173, 190),
+        juce::Colours::white,
+        zoomed ? juce::Colour::fromRGB(16, 185, 129)
+               : juce::Colour::fromRGB(52, 58, 72));
+}
+
+void OverviewWaveform::setZoomFactor(int factor)
+{
+    const int next = (factor >= 4) ? 4 : ((factor >= 2) ? 2 : 1);
+    if (zoomFactor != next)
+    {
+        zoomFactor = next;
+        updateZoomButtonUi();
+        repaint();
+    }
+}
+
+void OverviewWaveform::cycleZoom()
+{
+    const int next = (zoomFactor == 1) ? 2 : ((zoomFactor == 2) ? 4 : 1);
+    setZoomFactor(next);
+}
+
+void OverviewWaveform::resized()
+{
+    auto b = getLocalBounds();
+    if (b.isEmpty())
+        return;
+
+    const int btnW = juce::jmin(26, juce::jmax(18, b.getWidth() - 4));
+    const int btnH = juce::jmin(14, juce::jmax(11, b.getHeight() - 2));
+    zoomBtn.setBounds(b.getRight() - btnW - 2, b.getY() + 2, btnW, btnH);
+}
+
+void OverviewWaveform::getVisibleRange(double dur, double curPos, double& outStart, double& outEnd) const
+{
+    if (dur <= 0.0)
+    {
+        outStart = 0.0;
+        outEnd = 0.0;
+        return;
+    }
+    if (zoomFactor <= 1)
+    {
+        outStart = 0.0;
+        outEnd = dur;
+        return;
+    }
+    const double visDur = dur / static_cast<double>(zoomFactor);
+    const double half = visDur * 0.5;
+    outStart = juce::jlimit(0.0, std::max(0.0, dur - visDur), curPos - half);
+    outEnd = outStart + visDur;
+}
+
+float OverviewWaveform::timeToCoord(double sec, double visStart, double visSpan, float pxSpan) const
+{
+    if (visSpan <= 0.0 || pxSpan <= 0.0f)
+        return 0.0f;
+    return static_cast<float>((sec - visStart) / visSpan) * pxSpan;
+}
+
+double OverviewWaveform::coordToTime(float coord, double visStart, double visSpan, float pxSpan) const
+{
+    if (visSpan <= 0.0 || pxSpan <= 0.0f)
+        return 0.0;
+    const float norm = juce::jlimit(0.0f, 1.0f, coord / pxSpan);
+    return visStart + static_cast<double>(norm) * visSpan;
+}
+
+bool OverviewWaveform::isOverMixOutHandle(juce::Point<float> pos) const
+{
+    if (!mixOutMarkerVisible)
+        return false;
+    if (mixOutHandleBounds.expanded(3.0f, 2.0f).contains(pos))
+        return true;
+    const float coord = verticalMode ? pos.y : pos.x;
+    return std::abs(coord - mixOutLineCoord) <= 6.0f;
+}
+
+void OverviewWaveform::resetMixOutToAuto()
+{
+    int minPct = 45, maxPct = 65;
+    AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+    deck.resetManualMixOutToAuto(minPct, maxPct);
+    if (onMixOutEdited)
+        onMixOutEdited();
+    repaint();
 }
 
 void OverviewWaveform::seekToMouse(juce::Point<float> pos)
@@ -19,45 +137,177 @@ void OverviewWaveform::seekToMouse(juce::Point<float> pos)
         return;
 
     const float coord = verticalMode ? pos.y : pos.x;
-    float norm = juce::jlimit(0.0f, 1.0f, coord / span);
     if (isVideoProgressActive())
     {
+        double visStart = 0.0, visEnd = videoDur;
+        getVisibleRange(videoDur, videoPos, visStart, visEnd);
         if (onVideoSeek)
-            onVideoSeek((double)norm * videoDur);
+            onVideoSeek(coordToTime(coord, visStart, std::max(0.001, visEnd - visStart), span));
         repaint();
         return;
     }
 
-    double dur = deck.getLengthInSeconds();
+    const double dur = deck.getLengthInSeconds();
     if (dur > 0.0)
     {
-        deck.setPosition((double)norm * dur);
+        double visStart = 0.0, visEnd = dur;
+        getVisibleRange(dur, deck.getPosition(), visStart, visEnd);
+        deck.setPosition(coordToTime(coord, visStart, std::max(0.001, visEnd - visStart), span));
         repaint();
     }
 }
 
+void OverviewWaveform::mouseMove(const juce::MouseEvent& e)
+{
+    if (isOverMixOutHandle(e.position))
+    {
+        setMouseCursor(verticalMode ? juce::MouseCursor::UpDownResizeCursor
+                                    : juce::MouseCursor::LeftRightResizeCursor);
+    }
+    else
+    {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    }
+}
+
+void OverviewWaveform::mouseExit(const juce::MouseEvent&)
+{
+    if (!isDraggingMixOut)
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+
 void OverviewWaveform::mouseDown(const juce::MouseEvent& e)
 {
+    if (!isVideoProgressActive() && isOverMixOutHandle(e.position))
+    {
+        if (e.mods.isPopupMenu())
+        {
+            juce::PopupMenu menu;
+            menu.addItem(1, LanguageManager::trUtf8("Restablecer punto AI MIX automático",
+                                                    "Reset AI MIX point to auto"));
+            menu.showMenuAsync(juce::PopupMenu::Options(),
+                               [safe = juce::Component::SafePointer<OverviewWaveform>(this)](int res) {
+                if (safe != nullptr && res == 1)
+                    safe->resetMixOutToAuto();
+            });
+            return;
+        }
+
+        if (e.getNumberOfClicks() >= 2)
+        {
+            resetMixOutToAuto();
+            return;
+        }
+
+        const double dur = deck.getLengthInSeconds();
+        const float span = verticalMode ? static_cast<float>(getHeight()) : static_cast<float>(getWidth());
+        double visStart = 0.0, visEnd = dur;
+        getVisibleRange(dur, deck.getPosition(), visStart, visEnd);
+        isDraggingMixOut = true;
+        dragPreviewMixOutSec = coordToTime(verticalMode ? e.position.y : e.position.x,
+                                           visStart, std::max(0.001, visEnd - visStart), span);
+        dragPreviewMixOutSec = juce::jlimit(std::min(0.5, dur * 0.25), std::max(0.5, dur - 0.5), dragPreviewMixOutSec);
+        repaint();
+        return;
+    }
+
     seekToMouse(e.position);
 }
 
 void OverviewWaveform::mouseDrag(const juce::MouseEvent& e)
 {
+    if (isDraggingMixOut)
+    {
+        const double dur = deck.getLengthInSeconds();
+        if (dur > 0.5)
+        {
+            const float span = verticalMode ? static_cast<float>(getHeight()) : static_cast<float>(getWidth());
+            double visStart = 0.0, visEnd = dur;
+            getVisibleRange(dur, deck.getPosition(), visStart, visEnd);
+            dragPreviewMixOutSec = coordToTime(verticalMode ? e.position.y : e.position.x,
+                                               visStart, std::max(0.001, visEnd - visStart), span);
+            dragPreviewMixOutSec = juce::jlimit(std::min(0.5, dur * 0.25), std::max(0.5, dur - 0.5), dragPreviewMixOutSec);
+            repaint();
+        }
+        return;
+    }
+
     seekToMouse(e.position);
+}
+
+void OverviewWaveform::mouseUp(const juce::MouseEvent&)
+{
+    if (!isDraggingMixOut)
+        return;
+
+    isDraggingMixOut = false;
+    deck.setManualMixOutSeconds(dragPreviewMixOutSec, true);
+    if (onMixOutEdited)
+        onMixOutEdited();
+    repaint();
 }
 
 void OverviewWaveform::updateWaveform()
 {
+    if (!isVisible())
+        return;
+
+    const juce::uint32 nowMs = juce::Time::getMillisecondCounter();
+    const int targetFps = juce::jlimit(15, 60, AudioEngine::getWaveformFpsSetting());
+    const juce::uint32 minIntervalMs = static_cast<juce::uint32>(std::max(15, (1000 / targetFps) - 2));
+
+    const double pos = deck.getPosition();
+    const size_t peaksSz = deck.getPeaksLow().size();
+    const juce::uint32 secRev = deck.getSectionRevision();
+    const juce::uint32 structRev = deck.getStructureRevision();
+    const bool lpActive = deck.isLooping();
+    const double lpStart = deck.getLoopStart();
+    const double lpLen = deck.getLoopLength();
+
+    const bool changed = isDraggingMixOut
+                      || (std::abs(pos - lastPos) > 1e-3)
+                      || (isVideoProgressActive() && std::abs(videoPos - lastVideoPos) > 1e-3)
+                      || (peaksSz != lastPeaksCount)
+                      || (secRev != lastSectionRev)
+                      || (structRev != lastStructureRev)
+                      || (lpActive != lastLoopActive)
+                      || (lpActive && (std::abs(lpStart - lastLoopStart) > 1e-4 || std::abs(lpLen - lastLoopLen) > 1e-4))
+                      || (lastZoomDrawn != zoomFactor);
+
+    if (!changed)
+        return;
+
+    // Respetar tope de 30 FPS (o ajuste elegido) cuando la reproducción avanza continuamente
+    if (!isDraggingMixOut && peaksSz == lastPeaksCount && structRev == lastStructureRev
+        && secRev == lastSectionRev && (nowMs - lastRepaintMs) < minIntervalMs)
+    {
+        return;
+    }
+
+    lastRepaintMs = nowMs;
+    lastPos = pos;
+    lastVideoPos = videoPos;
+    lastPeaksCount = peaksSz;
+    lastSectionRev = secRev;
+    lastStructureRev = structRev;
+    lastLoopActive = lpActive;
+    lastLoopStart = lpStart;
+    lastLoopLen = lpLen;
+    lastZoomDrawn = zoomFactor;
     repaint();
 }
 
 void OverviewWaveform::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
-    float width = bounds.getWidth();
-    float height = bounds.getHeight();
-    float halfWidth = width * 0.5f;
-    float halfHeight = height * 0.5f;
+    const float width = bounds.getWidth();
+    const float height = bounds.getHeight();
+    const float halfWidth = width * 0.5f;
+    const float halfHeight = height * 0.5f;
+
+    mixOutMarkerVisible = false;
+    mixOutHandleBounds = {};
+    mixOutLineCoord = -100.0f;
 
     // Background #111317
     g.setColour(juce::Colour::fromRGB(17, 19, 23));
@@ -69,23 +319,23 @@ void OverviewWaveform::paint(juce::Graphics& g)
     // Center baseline
     g.setColour(juce::Colour::fromRGB(35, 39, 48));
     if (verticalMode)
-        g.drawVerticalLine((int)halfWidth, bounds.getY(), bounds.getBottom());
+        g.drawVerticalLine((int) halfWidth, bounds.getY(), bounds.getBottom());
     else
-        g.drawHorizontalLine((int)halfHeight, bounds.getX(), bounds.getRight());
+        g.drawHorizontalLine((int) halfHeight, bounds.getX(), bounds.getRight());
 
-    double dur = deck.getLengthInSeconds();
+    const double dur = deck.getLengthInSeconds();
     if ((!deck.isLoaded() || dur <= 0.0) && !isVideoProgressActive())
-    {
         return;
-    }
 
     if (isVideoProgressActive())
     {
-        // Barra de progreso plana para video YouTube (sin picos locales):
-        // tramo reproducido en acento tenue + aguja.
+        double visStart = 0.0, visEnd = videoDur;
+        getVisibleRange(videoDur, videoPos, visStart, visEnd);
+        const double visSpan = std::max(0.001, visEnd - visStart);
+
         if (verticalMode)
         {
-            float playedY = (float)(videoPos / videoDur) * height;
+            const float playedY = juce::jlimit(0.0f, height, timeToCoord(videoPos, visStart, visSpan, height));
             g.setColour(accent.withAlpha(0.35f));
             g.fillRoundedRectangle(0.0f, 0.0f, width, playedY, 3.0f);
             g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.4f));
@@ -95,7 +345,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
         }
         else
         {
-            float playedX = (float)(videoPos / videoDur) * width;
+            const float playedX = juce::jlimit(0.0f, width, timeToCoord(videoPos, visStart, visSpan, width));
             g.setColour(accent.withAlpha(0.35f));
             g.fillRoundedRectangle(0.0f, 0.0f, playedX, height, 3.0f);
             g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.4f));
@@ -107,173 +357,257 @@ void OverviewWaveform::paint(juce::Graphics& g)
     }
 
     const double position = deck.getPosition();
+    double visStart = 0.0, visEnd = dur;
+    getVisibleRange(dur, position, visStart, visEnd);
+    const double visSpan = std::max(0.001, visEnd - visStart);
+    const float spanPx = verticalMode ? height : width;
+
+    // Secciones detectadas
     for (const auto& section : deck.getSections())
     {
+        if (section.endSec <= visStart || section.startSec >= visEnd)
+            continue;
         const bool active = position >= section.startSec && position < section.endSec;
+        const float c0 = juce::jlimit(0.0f, spanPx, timeToCoord(section.startSec, visStart, visSpan, spanPx));
+        const float c1 = juce::jlimit(0.0f, spanPx, timeToCoord(section.endSec, visStart, visSpan, spanPx));
+        if (c1 <= c0)
+            continue;
+
         if (verticalMode)
         {
-            const float top = static_cast<float>(section.startSec / dur) * height;
-            const float bottom = static_cast<float>(section.endSec / dur) * height;
             g.setColour(sectionColour(section.type).withAlpha(active ? 0.22f : 0.12f));
-            g.fillRect(1.0f, top, width - 2.0f, bottom - top);
+            g.fillRect(1.0f, c0, width - 2.0f, c1 - c0);
             g.setColour(sectionColour(section.type).withAlpha(0.75f));
-            g.fillRect(1.0f, top, 2.5f, bottom - top);
+            g.fillRect(1.0f, c0, 2.5f, c1 - c0);
         }
         else
         {
-            const float left = static_cast<float>(section.startSec / dur) * width;
-            const float right = static_cast<float>(section.endSec / dur) * width;
             g.setColour(sectionColour(section.type).withAlpha(active ? 0.22f : 0.12f));
-            g.fillRect(left, 1.0f, right - left, height - 2.0f);
+            g.fillRect(c0, 1.0f, c1 - c0, height - 2.0f);
             g.setColour(sectionColour(section.type).withAlpha(0.7f));
-            g.fillRect(left, 1.0f, right - left, 2.0f);
+            g.fillRect(c0, 1.0f, c1 - c0, 2.0f);
         }
     }
 
+    // Picos de audio en RAM (mismo array de 8000 picos para 1x/2x/4x)
     const auto& low = deck.getPeaksLow();
     const auto& mid = deck.getPeaksMid();
     const auto& high = deck.getPeaksHigh();
-
     if (!low.empty())
     {
-        size_t numPeaks = low.size();
-
-        if (verticalMode)
+        const size_t numPeaks = low.size();
+        const int pxCount = static_cast<int>(spanPx);
+        for (int px = 0; px < pxCount; ++px)
         {
-            for (int y = 0; y < (int)height; ++y)
-            {
-                size_t idx = static_cast<size_t>((float)y / height * (float)numPeaks);
-                if (idx >= numPeaks) idx = numPeaks - 1;
+            const double tSec = visStart + (static_cast<double>(px) / std::max(1.0f, spanPx)) * visSpan;
+            const double normTrack = juce::jlimit(0.0, 0.999999, tSec / dur);
+            const size_t idx = std::min(numPeaks - 1, static_cast<size_t>(normTrack * static_cast<double>(numPeaks)));
 
-                float lAmp = low[idx] * halfWidth;
-                float mAmp = mid[idx] * halfWidth;
-                float hAmp = high[idx] * halfWidth;
+            if (verticalMode)
+            {
+                const float lAmp = low[idx] * halfWidth;
+                const float mAmp = mid[idx] * halfWidth;
+                const float hAmp = high[idx] * halfWidth;
 
                 g.setColour(WaveformTheme::low(deckIdx));
-                g.fillRect(halfWidth - lAmp * 0.8f, (float)y, lAmp * 1.6f, 1.0f);
+                g.fillRect(halfWidth - lAmp * 0.8f, static_cast<float>(px), lAmp * 1.6f, 1.0f);
 
                 g.setColour(WaveformTheme::mid(deckIdx));
-                g.fillRect(halfWidth - mAmp * 0.9f, (float)y, mAmp * 1.8f, 1.0f);
+                g.fillRect(halfWidth - mAmp * 0.9f, static_cast<float>(px), mAmp * 1.8f, 1.0f);
 
                 g.setColour(WaveformTheme::high(deckIdx));
-                g.fillRect(halfWidth - hAmp, (float)y, hAmp * 2.0f, 1.0f);
+                g.fillRect(halfWidth - hAmp, static_cast<float>(px), hAmp * 2.0f, 1.0f);
             }
-        }
-        else
-        {
-            for (int x = 0; x < (int)width; ++x)
+            else
             {
-                size_t idx = static_cast<size_t>((float)x / width * (float)numPeaks);
-                if (idx >= numPeaks) idx = numPeaks - 1;
+                const float lAmp = low[idx] * halfHeight;
+                const float mAmp = mid[idx] * halfHeight;
+                const float hAmp = high[idx] * halfHeight;
 
-                float lAmp = low[idx] * halfHeight;
-                float mAmp = mid[idx] * halfHeight;
-                float hAmp = high[idx] * halfHeight;
-
-                // 1. Low frequency bass base (tema de esta bandeja)
                 g.setColour(WaveformTheme::low(deckIdx));
-                g.fillRect((float)x, halfHeight - lAmp * 0.8f, 1.0f, lAmp * 1.6f);
+                g.fillRect(static_cast<float>(px), halfHeight - lAmp * 0.8f, 1.0f, lAmp * 1.6f);
 
-                // 2. Mid frequency vocals/leads (tema de esta bandeja)
                 g.setColour(WaveformTheme::mid(deckIdx));
-                g.fillRect((float)x, halfHeight - mAmp * 0.9f, 1.0f, mAmp * 1.8f);
+                g.fillRect(static_cast<float>(px), halfHeight - mAmp * 0.9f, 1.0f, mAmp * 1.8f);
 
-                // 3. High frequency transients (tema de esta bandeja)
                 g.setColour(WaveformTheme::high(deckIdx));
-                g.fillRect((float)x, halfHeight - hAmp, 1.0f, hAmp * 2.0f);
+                g.fillRect(static_cast<float>(px), halfHeight - hAmp, 1.0f, hAmp * 2.0f);
             }
         }
     }
 
-    // Active Loop Region
+    // Active Loop Region (azul)
     if (deck.isLooping())
     {
-        if (verticalMode)
+        const double lStart = deck.getLoopStart();
+        const double lEnd = lStart + deck.getLoopLength();
+        if (lEnd > visStart && lStart < visEnd)
         {
-            float loopStartY = (float)(deck.getLoopStart() / dur) * height;
-            float loopHeightY = (float)(deck.getLoopLength() / dur) * height;
-
-            g.setColour(juce::Colour::fromRGB(37, 99, 235).withAlpha(0.35f));
-            g.fillRect(0.0f, loopStartY, width, loopHeightY);
-            g.setColour(UiPalette::accentBright);
-            g.drawRect(0.0f, loopStartY, width, loopHeightY, 1.0f);
-        }
-        else
-        {
-            float loopStartX = (float)(deck.getLoopStart() / dur) * width;
-            float loopWidthX = (float)(deck.getLoopLength() / dur) * width;
-
-            g.setColour(juce::Colour::fromRGB(37, 99, 235).withAlpha(0.35f));
-            g.fillRect(loopStartX, 0.0f, loopWidthX, height);
-            g.setColour(UiPalette::accentBright);
-            g.drawRect(loopStartX, 0.0f, loopWidthX, height, 1.0f);
+            const float c0 = juce::jlimit(0.0f, spanPx, timeToCoord(lStart, visStart, visSpan, spanPx));
+            const float c1 = juce::jlimit(0.0f, spanPx, timeToCoord(lEnd, visStart, visSpan, spanPx));
+            if (verticalMode)
+            {
+                g.setColour(juce::Colour::fromRGB(37, 99, 235).withAlpha(0.35f));
+                g.fillRect(0.0f, c0, width, c1 - c0);
+                g.setColour(UiPalette::accentBright);
+                g.drawRect(0.0f, c0, width, c1 - c0, 1.0f);
+            }
+            else
+            {
+                g.setColour(juce::Colour::fromRGB(37, 99, 235).withAlpha(0.35f));
+                g.fillRect(c0, 0.0f, c1 - c0, height);
+                g.setColour(UiPalette::accentBright);
+                g.drawRect(c0, 0.0f, c1 - c0, height, 1.0f);
+            }
         }
     }
 
-    // Hot Cue Markers (F1: paleta por índice, la misma que los pads)
+    // Punto mixIn (marca sutil de inicio de base rítmica utilizable)
+    if (deck.hasTrackStructure())
+    {
+        const double mixInSec = deck.getMixInSeconds();
+        if (mixInSec > 0.5 && mixInSec >= visStart && mixInSec <= visEnd)
+        {
+            const float inCoord = timeToCoord(mixInSec, visStart, visSpan, spanPx);
+            g.setColour(juce::Colour::fromRGB(34, 211, 238).withAlpha(0.50f));
+            if (verticalMode)
+            {
+                g.drawLine(0.0f, inCoord, width, inCoord, 1.2f);
+                g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+                g.drawText("IN", juce::Rectangle<float>(2.0f, inCoord + 1.0f, 14.0f, 9.0f), juce::Justification::centredLeft);
+            }
+            else
+            {
+                g.drawLine(inCoord, 0.0f, inCoord, height, 1.2f);
+                g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+                g.drawText("IN", juce::Rectangle<float>(inCoord + 2.0f, height - 10.0f, 14.0f, 9.0f), juce::Justification::centredLeft);
+            }
+        }
+    }
+
+    // Hot Cue Markers (F1)
     for (int i = 0; i < DeckPlayer::numHotCues; ++i)
     {
         if (deck.hasHotCue(i))
         {
+            const double hcSec = deck.getHotCue(i);
+            if (hcSec < visStart || hcSec > visEnd)
+                continue;
+
             g.setColour(DeckPlayer::hotCueColour(i));
+            const float cueCoord = timeToCoord(hcSec, visStart, visSpan, spanPx);
             if (verticalMode)
             {
-                float cueY = (float)(deck.getHotCue(i) / dur) * height;
-                g.drawHorizontalLine((int)cueY, 0.0f, width);
-
+                g.drawHorizontalLine((int) cueCoord, 0.0f, width);
                 juce::Path flag;
-                flag.startNewSubPath(0.0f, cueY);
-                flag.lineTo(0.0f, cueY + 8.0f);
-                flag.lineTo(7.0f, cueY);
+                flag.startNewSubPath(0.0f, cueCoord);
+                flag.lineTo(0.0f, cueCoord + 8.0f);
+                flag.lineTo(7.0f, cueCoord);
                 flag.closeSubPath();
                 g.fillPath(flag);
             }
             else
             {
-                float cueX = (float)(deck.getHotCue(i) / dur) * width;
-                g.drawVerticalLine((int)cueX, 0.0f, height);
-
-                // Cue flag marker
+                g.drawVerticalLine((int) cueCoord, 0.0f, height);
                 juce::Path flag;
-                flag.startNewSubPath(cueX, 0.0f);
-                flag.lineTo(cueX + 8.0f, 0.0f);
-                flag.lineTo(cueX, 7.0f);
+                flag.startNewSubPath(cueCoord, 0.0f);
+                flag.lineTo(cueCoord + 8.0f, 0.0f);
+                flag.lineTo(cueCoord, 7.0f);
                 flag.closeSubPath();
                 g.fillPath(flag);
             }
         }
     }
 
-    // Playhead Needle
-    double currentPos = deck.getPosition();
-    if (verticalMode)
+    // Marca visual arrastrable AI MIX (mixOutSeconds + franja de transición)
+    if (deck.hasTrackStructure() || isDraggingMixOut)
     {
-        float needleY = (float)(currentPos / dur) * height;
+        const double activeOut = isDraggingMixOut ? dragPreviewMixOutSec : deck.getActiveMixOutSeconds();
+        if (activeOut > 0.0)
+        {
+            const bool isManual = isDraggingMixOut || deck.isMixOutManualOverride();
+            const double bpm = deck.getOriginalBpm() >= 40.0 ? deck.getOriginalBpm() : 120.0;
+            const int tBeats = AudioEngine::getAutomixTransitionBeatsSetting();
+            const double transDurSec = (tBeats > 0 ? static_cast<double>(tBeats) : 2.0) * (60.0 / bpm);
+            const double bandEnd = std::min(dur, activeOut + transDurSec);
 
-        // Darkened played portion
-        g.setColour(juce::Colours::black.withAlpha(0.25f));
-        g.fillRect(0.0f, 0.0f, width, needleY);
+            const juce::Colour markerCol = isManual
+                ? juce::Colour::fromRGB(245, 158, 11)   // Ámbar brillante = punto manual
+                : juce::Colour::fromRGB(16, 185, 129);  // Esmeralda = punto automático
 
-        // Glowing needle line
-        g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.4f));
-        g.drawLine(0.0f, needleY, width, needleY, 4.0f);
+            if (bandEnd > visStart && activeOut < visEnd)
+            {
+                const float b0 = juce::jlimit(0.0f, spanPx, timeToCoord(activeOut, visStart, visSpan, spanPx));
+                const float b1 = juce::jlimit(0.0f, spanPx, timeToCoord(bandEnd, visStart, visSpan, spanPx));
+                if (b1 > b0)
+                {
+                    g.setColour(markerCol.withAlpha(isManual ? 0.24f : 0.16f));
+                    if (verticalMode)
+                        g.fillRect(0.0f, b0, width, b1 - b0);
+                    else
+                        g.fillRect(b0, 0.0f, b1 - b0, height);
+                }
+            }
 
-        g.setColour(juce::Colour::fromRGB(255, 51, 75));
-        g.drawLine(0.0f, needleY, width, needleY, 1.5f);
+            if (activeOut >= visStart && activeOut <= visEnd)
+            {
+                const float lineC = juce::jlimit(1.0f, spanPx - 1.0f, timeToCoord(activeOut, visStart, visSpan, spanPx));
+                mixOutMarkerVisible = true;
+                mixOutLineCoord = lineC;
+
+                g.setColour(markerCol);
+                if (verticalMode)
+                {
+                    g.drawLine(0.0f, lineC, width, lineC, isManual ? 2.2f : 1.7f);
+                    const float hw = std::min(width - 4.0f, 36.0f);
+                    const float hy = juce::jlimit(1.0f, std::max(1.0f, height - 13.0f), lineC - 6.0f);
+                    mixOutHandleBounds = { 2.0f, hy, hw, 12.0f };
+                }
+                else
+                {
+                    g.drawLine(lineC, 0.0f, lineC, height, isManual ? 2.2f : 1.7f);
+                    const float hw = 38.0f;
+                    const float hx = juce::jlimit(1.0f, std::max(1.0f, width - hw - 28.0f), lineC - hw * 0.5f);
+                    mixOutHandleBounds = { hx, 1.0f, hw, 12.0f };
+                }
+
+                g.setColour(markerCol.withAlpha(isManual ? 0.95f : 0.85f));
+                g.fillRoundedRectangle(mixOutHandleBounds, 2.5f);
+                g.setColour(juce::Colours::black.withAlpha(0.75f));
+                g.drawRoundedRectangle(mixOutHandleBounds, 2.5f, 0.8f);
+
+                g.setColour(juce::Colours::black);
+                g.setFont(juce::FontOptions(7.6f, juce::Font::bold));
+                g.drawText(isManual ? "AI MIX*" : "AI MIX", mixOutHandleBounds, juce::Justification::centred);
+            }
+        }
     }
-    else
+
+    // Playhead Needle
+    if (position >= visStart && position <= visEnd)
     {
-        float needleX = (float)(currentPos / dur) * width;
+        const float needleCoord = timeToCoord(position, visStart, visSpan, spanPx);
+        if (verticalMode)
+        {
+            g.setColour(juce::Colours::black.withAlpha(0.25f));
+            g.fillRect(0.0f, 0.0f, width, needleCoord);
 
-        // Darkened played portion
-        g.setColour(juce::Colours::black.withAlpha(0.25f));
-        g.fillRect(0.0f, 0.0f, needleX, height);
+            g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.4f));
+            g.drawLine(0.0f, needleCoord, width, needleCoord, 4.0f);
 
-        // Glowing needle line
-        g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.4f));
-        g.drawLine(needleX, 0.0f, needleX, height, 4.0f);
+            g.setColour(juce::Colour::fromRGB(255, 51, 75));
+            g.drawLine(0.0f, needleCoord, width, needleCoord, 1.5f);
+        }
+        else
+        {
+            g.setColour(juce::Colours::black.withAlpha(0.25f));
+            g.fillRect(0.0f, 0.0f, needleCoord, height);
 
-        g.setColour(juce::Colour::fromRGB(255, 51, 75));
-        g.drawLine(needleX, 0.0f, needleX, height, 1.5f);
+            g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.4f));
+            g.drawLine(needleCoord, 0.0f, needleCoord, height, 4.0f);
+
+            g.setColour(juce::Colour::fromRGB(255, 51, 75));
+            g.drawLine(needleCoord, 0.0f, needleCoord, height, 1.5f);
+        }
     }
 }

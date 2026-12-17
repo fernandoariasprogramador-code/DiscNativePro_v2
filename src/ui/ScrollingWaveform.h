@@ -22,6 +22,7 @@ public:
     void resized() override;
     void timerCallback() override;
     void visibilityChanged() override;
+    void applyRefreshRate(int fps);
 
     // Mitad superior = Deck 1, inferior = Deck 2. Clic suelto = sin seek
     // absoluto; F5: un tap (sin arrastre) salta al inicio de la sección

@@ -21,6 +21,9 @@ struct TrackStructureResult
     double mixOutSeconds { 0.0 };      // Alias por defecto (= mixOutMidSeconds)
     double mixOutMidSeconds { 0.0 };   // Primer descenso post-coro en 35%-60% (o ~45%)
     double mixOutFullSeconds { 0.0 };  // Salida tradicional post-coro en 65%-85%
+    double bestBassLoopSeconds { 0.0 }; // Downbeat de bloque de 4 beats con máx graves y mín voz
+    bool mixOutManualOverride { false }; // True cuando el usuario arrastró manualmente AI MIX
+    double manualMixOutSeconds { 0.0 };  // Punto manual cuantizado al beatgrid
     bool vocalInMixWindow { false };   // Presencia vocal significativa en la ventana de mixOut
     std::vector<NoMixZone> noMixZones;
     std::vector<float> energyProfile; // 4-beat block normalized energy [0..1]
@@ -47,6 +50,10 @@ inline bool isValidTrackStructure(const TrackStructureResult& result, double dur
     if (!std::isfinite(result.mixOutMidSeconds) || result.mixOutMidSeconds < 0.0 || result.mixOutMidSeconds > duration)
         return false;
     if (!std::isfinite(result.mixOutFullSeconds) || result.mixOutFullSeconds < 0.0 || result.mixOutFullSeconds > duration)
+        return false;
+    if (!std::isfinite(result.bestBassLoopSeconds) || result.bestBassLoopSeconds < 0.0 || result.bestBassLoopSeconds > duration)
+        return false;
+    if (!std::isfinite(result.manualMixOutSeconds) || result.manualMixOutSeconds < 0.0 || result.manualMixOutSeconds > duration)
         return false;
 
     for (const auto& zone : result.noMixZones)
@@ -85,4 +92,19 @@ public:
                                               double beatInterval,
                                               double firstBeatOffset,
                                               const std::vector<NoMixZone>& zones);
+
+    // Recálculo instantáneo (<1 ms, sin leer disco) del punto mixOut dentro de [minPct, maxPct] %
+    // usando energyProfile + noMixZones ya cacheados en memoria.
+    static double computeMixOutForPercentWindow(const TrackStructureResult& result,
+                                                double duration,
+                                                double bpm,
+                                                double firstBeatOffset,
+                                                int minPct,
+                                                int maxPct);
+
+    // Cuantiza un instante arbitrario al beat / downbeat más cercano si bpm > 0.
+    static double quantizeTimeToBeatgrid(double targetSec,
+                                         double duration,
+                                         double bpm,
+                                         double firstBeatOffset);
 };

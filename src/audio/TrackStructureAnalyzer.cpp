@@ -134,6 +134,101 @@ double TrackStructureAnalyzer::adjustMixOutForNoMixZones(double candidateMixOut,
     return juce::jlimit(0.5, std::max(0.5, duration - 0.25), result);
 }
 
+double TrackStructureAnalyzer::quantizeTimeToBeatgrid(double targetSec,
+                                                      double duration,
+                                                      double bpm,
+                                                      double firstBeatOffset)
+{
+    if (!std::isfinite(duration) || duration <= 0.0)
+        return 0.0;
+    const double minBound = std::min(0.5, duration * 0.25);
+    const double maxBound = std::max(minBound, duration - 0.5);
+    const double clamped = juce::jlimit(minBound, maxBound, std::isfinite(targetSec) ? targetSec : duration * 0.5);
+
+    if (!std::isfinite(bpm) || bpm < 40.0 || bpm > 250.0)
+        return clamped;
+
+    const double beatSec = 60.0 / bpm;
+    const double offset = (std::isfinite(firstBeatOffset) && firstBeatOffset >= 0.0 && firstBeatOffset < duration)
+                              ? firstBeatOffset
+                              : 0.0;
+    const double snapped = offset + std::round((clamped - offset) / beatSec) * beatSec;
+    return juce::jlimit(minBound, maxBound, snapped);
+}
+
+double TrackStructureAnalyzer::computeMixOutForPercentWindow(const TrackStructureResult& result,
+                                                            double duration,
+                                                            double bpm,
+                                                            double firstBeatOffset,
+                                                            int minPct,
+                                                            int maxPct)
+{
+    if (!std::isfinite(duration) || duration <= 0.5)
+        return 0.0;
+
+    const int loPct = juce::jlimit(20, 95, minPct);
+    const int hiPct = juce::jlimit(loPct, 95, maxPct);
+    const double minSec = juce::jlimit(0.5, std::max(0.5, duration - 1.5), duration * (static_cast<double>(loPct) / 100.0));
+    const double maxSec = juce::jlimit(minSec, std::max(minSec, duration - 1.0), duration * (static_cast<double>(hiPct) / 100.0));
+
+    const double effBpm = (std::isfinite(bpm) && bpm >= 40.0 && bpm <= 250.0) ? bpm : 120.0;
+    const double beatSec = 60.0 / effBpm;
+    const double barSec = 4.0 * beatSec;
+    const double offset = (std::isfinite(firstBeatOffset) && firstBeatOffset >= 0.0 && firstBeatOffset < duration)
+                              ? firstBeatOffset
+                              : 0.0;
+
+    double candidate = 0.5 * (minSec + maxSec);
+    if (!result.energyProfile.empty())
+    {
+        const int numBars = static_cast<int>(result.energyProfile.size());
+        const int bStart = juce::jlimit(0, numBars - 1, static_cast<int>(std::floor((minSec - offset) / barSec)));
+        const int bEnd = juce::jlimit(bStart, numBars - 1, static_cast<int>(std::ceil((maxSec - offset) / barSec)));
+
+        double peakE = -1.0;
+        int peakBar = bStart;
+        for (int b = bStart; b <= bEnd; ++b)
+        {
+            const float prev = (b > 0) ? result.energyProfile[static_cast<size_t>(b - 1)] : result.energyProfile[static_cast<size_t>(b)];
+            const double smooth = 0.5 * (static_cast<double>(prev) + static_cast<double>(result.energyProfile[static_cast<size_t>(b)]));
+            if (smooth > peakE)
+            {
+                peakE = smooth;
+                peakBar = b;
+            }
+        }
+
+        int dropBar = peakBar;
+        if (peakE > 0.05)
+        {
+            const int dropSearchEnd = std::min(numBars - 1, std::max(bEnd, peakBar + 2));
+            const double dropCutoff = peakE * 0.80;
+            bool inHigh = true;
+            for (int b = peakBar + 1; b <= dropSearchEnd; ++b)
+            {
+                const double e = static_cast<double>(result.energyProfile[static_cast<size_t>(b)]);
+                if (inHigh && e <= dropCutoff)
+                {
+                    dropBar = b;
+                    break;
+                }
+                if (b == dropSearchEnd)
+                    dropBar = std::min(bEnd, peakBar + 1);
+            }
+        }
+
+        const int phraseBar = ((dropBar + 3) / 4) * 4;
+        const double phraseSec = offset + static_cast<double>(phraseBar) * barSec;
+        if (phraseSec >= minSec && phraseSec <= maxSec)
+            candidate = phraseSec;
+        else
+            candidate = juce::jlimit(minSec, maxSec, offset + static_cast<double>(dropBar) * barSec);
+    }
+
+    candidate = quantizeTimeToBeatgrid(candidate, duration, effBpm, offset);
+    return adjustMixOutForNoMixZones(candidate, duration, beatSec, offset, result.noMixZones);
+}
+
 TrackStructureResult TrackStructureAnalyzer::analyze(juce::AudioFormatReader* reader,
                                                      double bpm,
                                                      double firstBeatOffset,
@@ -637,6 +732,54 @@ TrackStructureResult TrackStructureAnalyzer::analyze(juce::AudioFormatReader* re
         return vocalBars >= 2;
     };
     result.vocalInMixWindow = hasVocalNear(result.mixOutMidSeconds) || hasVocalNear(result.mixOutFullSeconds);
+
+    // Calcular bestBassLoopSeconds: bloque de 4 beats con máxima energía grave (40-150 Hz)
+    // y menor presencia vocal (300 Hz - 3 kHz), fuera de noMixZones si es posible.
+    {
+        double maxBassVal = 1e-7;
+        double maxVocVal = 1e-7;
+        double maxFluxVal = 1e-7;
+        for (const auto& m : bars)
+        {
+            maxBassVal = std::max(maxBassVal, m.bassRms);
+            maxVocVal = std::max(maxVocVal, m.vocalRms);
+            maxFluxVal = std::max(maxFluxVal, m.bassFlux);
+        }
+
+        const int loopStartMinBar = juce::jlimit(0, std::max(0, numBars - 1), mixInBar);
+        const int loopEndMaxBar = std::max(loopStartMinBar, numBars - 2);
+        double bestBassScore = -1e9;
+        double bestLoopSec = juce::jlimit(0.0, std::max(0.0, duration - barSec), result.mixInSeconds);
+
+        for (int b = loopStartMinBar; b <= loopEndMaxBar; ++b)
+        {
+            const double sec = effectiveOffset + static_cast<double>(b) * barSec;
+            if (sec + barSec > duration)
+                break;
+
+            bool inNoMix = false;
+            for (const auto& z : result.noMixZones)
+            {
+                if (sec < z.end && (sec + barSec) > z.start)
+                {
+                    inNoMix = true;
+                    break;
+                }
+            }
+
+            const auto& m = bars[static_cast<size_t>(b)];
+            const double bassNorm = m.bassRms / maxBassVal;
+            const double vocNorm = m.vocalRms / maxVocVal;
+            const double fluxNorm = m.bassFlux / maxFluxVal;
+            double score = bassNorm * 1.4 - vocNorm * 1.2 + fluxNorm * 0.35 - (inNoMix ? 1.5 : 0.0);
+            if (score > bestBassScore)
+            {
+                bestBassScore = score;
+                bestLoopSec = sec;
+            }
+        }
+        result.bestBassLoopSeconds = juce::jlimit(0.0, std::max(0.0, duration - barSec), bestLoopSec);
+    }
 
     // Por defecto, mixOutSeconds apunta a mixOutMidSeconds (~40-60%)
     result.mixOutSeconds = result.mixOutMidSeconds;

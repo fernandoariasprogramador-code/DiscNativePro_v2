@@ -6,6 +6,10 @@ MixerComponent::MixerComponent(AudioEngine& engine)
       centerColumn(engine),
       channel2(1, engine.getMixer().getChannel(1), juce::Colour::fromRGB(148, 163, 184))
 {
+    centerColumn.onAiMixModeChanged = [this](bool active) {
+        channel1.setAiMixMode(active);
+        channel2.setAiMixMode(active);
+    };
     addAndMakeVisible(channel1);
     addAndMakeVisible(centerColumn);
     addAndMakeVisible(channel2);
@@ -20,6 +24,14 @@ void MixerComponent::setOndaMode(bool active)
     centerColumn.setOndaMode(active);
     channel1.setOndaMode(active);
     channel2.setOndaMode(active);
+    resized();
+}
+
+void MixerComponent::setAiMixMode(bool active)
+{
+    centerColumn.setAiMixMode(active);
+    channel1.setAiMixMode(active);
+    channel2.setAiMixMode(active);
     resized();
 }
 

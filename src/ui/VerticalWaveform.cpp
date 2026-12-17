@@ -1,4 +1,5 @@
 #include "VerticalWaveform.h"
+#include "../audio/AudioEngine.h"
 #include "../services/WaveformTheme.h"
 #include "../services/LanguageManager.h"
 #include <cmath>
@@ -11,7 +12,7 @@ VerticalWaveform::VerticalWaveform(DeckPlayer& p1, DeckPlayer& p2)
     // P72: arrancar siempre. visibilityChanged() con isShowing() podía dejar
     // el timer detenido si la ventana aún no era visible al construir el
     // componente (wave congelado aunque la pista sonara).
-    startTimerHz(60);
+    startTimerHz(AudioEngine::getWaveformFpsSetting());
 }
 
 void VerticalWaveform::visibilityChanged()
@@ -23,13 +24,19 @@ void VerticalWaveform::visibilityChanged()
     {
         lastPos1 = -1.0;
         lastPos2 = -1.0;
-        startTimerHz(60);
+        startTimerHz(AudioEngine::getWaveformFpsSetting());
         repaint();
     }
     else
     {
         stopTimer();
     }
+}
+
+void VerticalWaveform::applyRefreshRate(int fps)
+{
+    if (isVisible())
+        startTimerHz(fps >= 45 ? 60 : 30);
 }
 
 VerticalWaveform::~VerticalWaveform()

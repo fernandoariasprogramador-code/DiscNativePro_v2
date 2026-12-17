@@ -64,7 +64,7 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
     };
     addAndMakeVisible(cueButton);
 
-    startTimerHz(60);
+    startTimerHz(30);
 }
 
 ChannelStripComponent::~ChannelStripComponent()
@@ -79,6 +79,17 @@ void ChannelStripComponent::setOndaMode(bool active)
     // P54: el vumetro se va con su fader al centro en modo ONDA.
     volumeFader.setVisible(!active);
     vuMeter.setVisible(!active);
+    resized();
+}
+
+void ChannelStripComponent::setAiMixMode(bool active)
+{
+    aiMixMode = active;
+    const bool showEq = !active;
+    highKnob.setVisible(showEq);
+    midKnob.setVisible(showEq);
+    lowKnob.setVisible(showEq);
+    filterKnob.setVisible(showEq);
     resized();
 }
 

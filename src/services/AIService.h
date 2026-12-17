@@ -67,6 +67,8 @@ struct CandidateTrackInfo
     juce::String introType;
     double mixInSeconds { 0.0 };
     double mixOutSeconds { 0.0 };
+    int rating { 0 };
+    float meanEnergy { 0.5f };
 };
 
 struct CurrentTrackContext
@@ -177,7 +179,15 @@ public:
     static std::vector<ScoredTrackCandidate> scoreLocalCandidates(
         const CurrentTrackContext& context,
         const std::vector<CandidateTrackInfo>& candidates,
-        bool excludeRecent = true);
+        bool excludeRecent = true,
+        bool enforceMinDuration60s = true);
+
+    // Ordenamiento encadenado greedy (Camelot, AudioEngine::normalizeBpmTo, curva de
+    // energía y valoración rating) para listas de Automix ya analizadas.
+    static std::vector<ScoredTrackCandidate> orderCandidatesChain(
+        const CurrentTrackContext& initialContext,
+        const std::vector<CandidateTrackInfo>& candidates,
+        bool excludeRecent = false);
 
     // Helper to resolve whether a recommendation matches any track in local library
     static void resolveLocalMatches(std::vector<AIRecommendation>& recs,

@@ -229,6 +229,8 @@ target_sources(DiscNativePro
         src/ui/YouTubeEmbedHtml.cpp
         src/ui/MixerComponent.h
         src/ui/MixerComponent.cpp
+        src/ui/AiMixControlPanel.h
+        src/ui/AiMixControlPanel.cpp
         src/ui/LibraryComponent.h
         src/ui/LibraryComponent.cpp
         src/ui/YouTubeLibraryView.h

@@ -484,6 +484,18 @@ void PortableCacheManager::loadVolumeFromDiskLocked(VolumeCacheState& state)
             meta.mixOutSeconds = mixOut;
             meta.mixOutMidSeconds = mixOutMid;
             meta.mixOutFullSeconds = mixOutFull;
+            const auto& bassLoopVar = entry->getProperty("bestBassLoopSeconds");
+            meta.bestBassLoopSeconds = isFiniteJsonNumber(bassLoopVar)
+                                           ? juce::jlimit(0.0, duration, static_cast<double>(bassLoopVar))
+                                           : 0.0;
+            const auto& manFlagVar = entry->getProperty("mixOutManualOverride");
+            const auto& manSecVar = entry->getProperty("manualMixOutSeconds");
+            meta.mixOutManualOverride = manFlagVar.isBool() && static_cast<bool>(manFlagVar);
+            meta.manualMixOutSeconds = (meta.mixOutManualOverride && isFiniteJsonNumber(manSecVar))
+                                           ? juce::jlimit(0.0, duration, static_cast<double>(manSecVar))
+                                           : 0.0;
+            if (meta.mixOutManualOverride && meta.manualMixOutSeconds > 0.0)
+                meta.mixOutSeconds = meta.manualMixOutSeconds;
             const auto& vocMixVar = entry->getProperty("vocalInMixWindow");
             meta.vocalInMixWindow = vocMixVar.isBool() && static_cast<bool>(vocMixVar);
             meta.noMixZones = std::move(zones);
@@ -618,6 +630,9 @@ bool PortableCacheManager::storeTrack(const juce::File& audioFile, const CachedT
                     updated.mixOutSeconds = existing->second.mixOutSeconds;
                     updated.mixOutMidSeconds = existing->second.mixOutMidSeconds;
                     updated.mixOutFullSeconds = existing->second.mixOutFullSeconds;
+                    updated.bestBassLoopSeconds = existing->second.bestBassLoopSeconds;
+                    updated.mixOutManualOverride = existing->second.mixOutManualOverride;
+                    updated.manualMixOutSeconds = existing->second.manualMixOutSeconds;
                     updated.vocalInMixWindow = existing->second.vocalInMixWindow;
                     updated.noMixZones = existing->second.noMixZones;
                     updated.energyProfile = existing->second.energyProfile;
@@ -668,11 +683,56 @@ bool PortableCacheManager::updateTrackStructure(const juce::File& audioFile,
     meta.mixOutSeconds = structure.mixOutSeconds;
     meta.mixOutMidSeconds = structure.mixOutMidSeconds;
     meta.mixOutFullSeconds = structure.mixOutFullSeconds;
+    if (structure.bestBassLoopSeconds > 0.0)
+        meta.bestBassLoopSeconds = structure.bestBassLoopSeconds;
+    if (structure.mixOutManualOverride)
+    {
+        meta.mixOutManualOverride = true;
+        meta.manualMixOutSeconds = structure.manualMixOutSeconds;
+    }
     meta.vocalInMixWindow = structure.vocalInMixWindow;
     meta.noMixZones = structure.noMixZones;
     meta.energyProfile = structure.energyProfile;
 
     return storeTrack(audioFile, meta, false, volumeRoot);
+}
+
+bool PortableCacheManager::updateManualMixOut(const juce::File& audioFile,
+                                              bool isManualOverride,
+                                              double manualMixOutSeconds,
+                                              double duration,
+                                              const juce::File& rootOverride)
+{
+    if (!audioFile.existsAsFile())
+        return false;
+
+    const juce::File volumeRoot = rootOverride.isDirectory()
+                                      ? rootOverride
+                                      : resolveExternalVolumeRoot(audioFile);
+    if (!volumeRoot.isDirectory() || !isVolumeWritable(volumeRoot))
+        return false;
+
+    CachedTrackMetadata meta;
+    if (!getTrack(audioFile, meta, volumeRoot))
+    {
+        meta.title = audioFile.getFileNameWithoutExtension();
+        meta.duration = duration;
+        meta.fileSizeBytes = audioFile.getSize();
+        meta.lastModifiedTime = audioFile.getLastModificationTime().toMilliseconds();
+    }
+
+    if (duration > 0.0 && meta.duration <= 0.0)
+        meta.duration = duration;
+    meta.mixOutManualOverride = isManualOverride;
+    meta.manualMixOutSeconds = (isManualOverride && std::isfinite(manualMixOutSeconds))
+                                   ? juce::jmax(0.0, manualMixOutSeconds)
+                                   : 0.0;
+    if (isManualOverride && meta.manualMixOutSeconds > 0.0)
+        meta.mixOutSeconds = meta.manualMixOutSeconds;
+    if (meta.analysisVersion <= 0)
+        meta.analysisVersion = TrackStructureAnalyzer::version;
+
+    return storeTrack(audioFile, meta, true, volumeRoot);
 }
 
 bool PortableCacheManager::writeVolumeSnapshot(const juce::File& volumeRoot,
@@ -722,6 +782,9 @@ bool PortableCacheManager::writeVolumeSnapshot(const juce::File& volumeRoot,
             entry->setProperty("mixOutSeconds", meta.mixOutSeconds);
             entry->setProperty("mixOutMidSeconds", meta.mixOutMidSeconds);
             entry->setProperty("mixOutFullSeconds", meta.mixOutFullSeconds);
+            entry->setProperty("bestBassLoopSeconds", meta.bestBassLoopSeconds);
+            entry->setProperty("mixOutManualOverride", meta.mixOutManualOverride);
+            entry->setProperty("manualMixOutSeconds", meta.manualMixOutSeconds);
             entry->setProperty("vocalInMixWindow", meta.vocalInMixWindow);
 
             juce::Array<juce::var> nmArr;

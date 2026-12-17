@@ -533,9 +533,20 @@ void SettingsModalComponent::setupGeneralTab()
     waveformFpsLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
     bodyContent.addChildComponent(waveformFpsLabel);
 
-    waveformFpsCombo.addItem(juce::String::fromUTF8("60 FPS (Fluidez ultra suave - Recomendado)"), 1);
-    waveformFpsCombo.addItem(juce::String::fromUTF8("30 FPS (Ahorro de batería y recursos)"), 2);
-    waveformFpsCombo.setSelectedId(1, juce::dontSendNotification);
+    waveformFpsCombo.addItem(LanguageManager::trUtf8("30 FPS (Ahorro térmico y de recursos - Recomendado)",
+                                                     "30 FPS (Thermal & Resource Saver - Recommended)"), 1);
+    waveformFpsCombo.addItem(LanguageManager::trUtf8("60 FPS (Fluidez máxima)",
+                                                     "60 FPS (Maximum Smoothness)"), 2);
+    waveformFpsCombo.setSelectedId(AudioEngine::getWaveformFpsSetting() == 60 ? 2 : 1, juce::dontSendNotification);
+    waveformFpsCombo.setTooltip(LanguageManager::trUtf8(
+        "Frecuencia de refresco de las formas de onda (30 FPS reduce consumo de CPU/GPU)",
+        "Waveform display refresh rate (30 FPS lowers CPU/GPU usage)"));
+    waveformFpsCombo.onChange = [this]() {
+        const int fps = (waveformFpsCombo.getSelectedId() == 2) ? 60 : 30;
+        AudioEngine::setWaveformFpsSetting(fps);
+        if (onWaveformFpsChanged)
+            onWaveformFpsChanged(fps);
+    };
     bodyContent.addChildComponent(waveformFpsCombo);
 
     // Section 3: Grabación de Sesiones
@@ -1012,11 +1023,17 @@ void SettingsModalComponent::refreshLanguage()
 
     generalSectionDisplay.setText(LanguageManager::trUtf8("Visualización y Rendimiento", "Display & Performance"), juce::dontSendNotification);
     waveformFpsLabel.setText(LanguageManager::trUtf8("Tasa de refresco de formas de onda:", "Waveform Refresh Rate:"), juce::dontSendNotification);
-    int curFps = waveformFpsCombo.getSelectedId();
+    const int curFpsId = waveformFpsCombo.getSelectedId();
     waveformFpsCombo.clear(juce::dontSendNotification);
-    waveformFpsCombo.addItem(LanguageManager::trUtf8("60 FPS (Fluidez ultra suave - Recomendado)", "60 FPS (Ultra Smooth - Recommended)"), 1);
-    waveformFpsCombo.addItem(LanguageManager::trUtf8("30 FPS (Ahorro de batería y recursos)", "30 FPS (Battery & Resource Saver)"), 2);
-    waveformFpsCombo.setSelectedId(curFps > 0 ? curFps : 1, juce::dontSendNotification);
+    waveformFpsCombo.addItem(LanguageManager::trUtf8("30 FPS (Ahorro térmico y de recursos - Recomendado)",
+                                                     "30 FPS (Thermal & Resource Saver - Recommended)"), 1);
+    waveformFpsCombo.addItem(LanguageManager::trUtf8("60 FPS (Fluidez máxima)",
+                                                     "60 FPS (Maximum Smoothness)"), 2);
+    waveformFpsCombo.setSelectedId(curFpsId > 0 ? curFpsId : (AudioEngine::getWaveformFpsSetting() == 60 ? 2 : 1),
+                                 juce::dontSendNotification);
+    waveformFpsCombo.setTooltip(LanguageManager::trUtf8(
+        "Frecuencia de refresco de las formas de onda (30 FPS reduce consumo de CPU/GPU)",
+        "Waveform display refresh rate (30 FPS lowers CPU/GPU usage)"));
 
     recSectionLabel.setText(LanguageManager::trUtf8("Grabación de Sesiones", "Session Recording"), juce::dontSendNotification);
     recFolderDescLabel.setText(LanguageManager::trUtf8("Carpeta de destino para archivos grabados (.wav 24-bit):", "Destination folder for recorded files (.wav 24-bit):"), juce::dontSendNotification);

@@ -78,6 +78,10 @@ DeckComponent::DeckComponent(int deckNum, DeckPlayer& player, AudioEngine& audio
     // Overview Waveform
     addAndMakeVisible(overviewWaveform);
     overviewWaveform.onVideoSeek = [this](double seconds) { seekVideo(seconds); };
+    overviewWaveform.onMixOutEdited = [this]() {
+        if (onMixOutEdited)
+            onMixOutEdited();
+    };
     addChildComponent(sectionPanel);
 
     // Pitch Section Controls
@@ -546,7 +550,12 @@ DeckComponent::DeckComponent(int deckNum, DeckPlayer& player, AudioEngine& audio
     refreshStemButtons();
 
     LanguageManager::getInstance().addListener(this);
-    startTimerHz(60);
+    startTimerHz(AudioEngine::getWaveformFpsSetting());
+}
+
+void DeckComponent::applyWaveformRefreshRate(int fps)
+{
+    startTimerHz(fps >= 45 ? 60 : 30);
 }
 
 DeckComponent::~DeckComponent()
@@ -2136,7 +2145,8 @@ void DeckComponent::timerCallback()
 
             // La imagen deriva respecto del audio: resincronizar ~1 s y solo
             // si la desviación supera 1.5 s (nunca reparar cada frame).
-            if (++videoResyncTick >= 60)
+            const int resyncTicksPerSec = juce::jmax(1, getTimerInterval() > 0 ? (1000 / getTimerInterval()) : 30);
+            if (++videoResyncTick >= resyncTicksPerSec)
             {
                 videoResyncTick = 0;
                 if (std::fabs(videoFramePositionSeconds - deckPos) > 1.5)
@@ -2159,7 +2169,8 @@ void DeckComponent::timerCallback()
     // exigir una re-carga manual de la pista.
     if (!deck.isStemsReady() && deck.isLoaded())
     {
-        if (++stemsPollTick >= 60)
+        const int pollTicksPerSec = juce::jmax(1, getTimerInterval() > 0 ? (1000 / getTimerInterval()) : 30);
+        if (++stemsPollTick >= pollTicksPerSec)
         {
             stemsPollTick = 0;
             deck.tryAttachStemsIfReady();
