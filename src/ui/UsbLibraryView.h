@@ -35,6 +35,7 @@ public:
 
     // Callbacks
     std::function<void(int deckIndex, const juce::File& file)> onLoadTrack;
+    std::function<void(const juce::String& folderPath)> onFolderFocusChanged;
 
     void refreshDrives();
     void selectDrive(int index);
@@ -132,6 +133,8 @@ private:
     std::vector<TrackItem> filteredUsbTracks;
 
     bool isSyncing { false };
+    bool fullDriveScanCompleted { false };
+    bool focusedSubfolderScan { false };
     juce::String currentlyScannedDriveId;
 
     // Left Sidebar controls

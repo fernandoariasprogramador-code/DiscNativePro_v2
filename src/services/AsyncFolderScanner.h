@@ -19,10 +19,12 @@ public:
     std::function<void(int totalFound, const juce::String& currentFolderName, uint64_t scanId)> onProgress;
     std::function<void(int totalFound, uint64_t scanId)> onScanFinished;
 
-    void startScan(const juce::File& rootFolder, const juce::String& baseFolderTag = {});
+    void startScan(const juce::File& rootFolder, const juce::String& baseFolderTag = {},
+                   const juce::File& logicalTagRoot = {});
     void cancelScan();
     bool isScanning() const { return isThreadRunning(); }
     uint64_t getScanId() const { return currentScanId.load(); }
+    juce::File getRootToScan() const { return rootToScan; }
 
     void run() override;
 
@@ -35,6 +37,7 @@ private:
 
     juce::AudioFormatManager& formatManager;
     juce::File rootToScan;
+    juce::File tagRootDir;
     juce::String rootBaseTag;
 
     std::atomic<uint64_t> currentScanId { 0 };

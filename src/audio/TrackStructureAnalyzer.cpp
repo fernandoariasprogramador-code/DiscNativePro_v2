@@ -263,24 +263,29 @@ TrackStructureResult TrackStructureAnalyzer::analyze(juce::AudioFormatReader* re
     std::vector<double> barVocalFluxSum(static_cast<size_t>(numBars), 0.0);
     std::vector<int> barFrameCount(static_cast<size_t>(numBars), 0);
 
+    // Diezmado ligero a ~11-12 kHz (el filtro más alto es 3000 Hz, muy por debajo de Nyquist)
+    // y lectura en bloques grandes para reducir 4x-8x el costo CPU/I/O sin perder precisión en bars/25ms.
+    const int decimFactor = (sr >= 40000.0) ? std::max(1, static_cast<int>(std::floor(sr / 11025.0))) : 1;
+    const double effSr = sr / static_cast<double>(decimFactor);
+
     // Filtros IIR de 2.º orden (mono): graves 40-150 Hz, medios/vocales 300-3000 Hz
     BiquadFilter bassHp, bassLp, vocalHp, vocalLp;
-    const bool useBassHp = sr > 160.0;
-    const bool useBassLp = sr > 400.0;
-    const bool useVocalHp = sr > 800.0;
-    const double vocalLpCutoff = std::min(3000.0, sr * 0.42);
+    const bool useBassHp = effSr > 160.0;
+    const bool useBassLp = effSr > 400.0;
+    const bool useVocalHp = effSr > 800.0;
+    const double vocalLpCutoff = std::min(3000.0, effSr * 0.42);
     const bool useVocalLp = vocalLpCutoff > 400.0;
 
-    if (useBassHp)  bassHp.setHighPass(sr, 40.0);
-    if (useBassLp)  bassLp.setLowPass(sr, 150.0);
-    if (useVocalHp) vocalHp.setHighPass(sr, 300.0);
-    if (useVocalLp) vocalLp.setLowPass(sr, vocalLpCutoff);
+    if (useBassHp)  bassHp.setHighPass(effSr, 40.0);
+    if (useBassLp)  bassLp.setLowPass(effSr, 150.0);
+    if (useVocalHp) vocalHp.setHighPass(effSr, 300.0);
+    if (useVocalLp) vocalLp.setLowPass(effSr, vocalLpCutoff);
 
-    const int chunkSize = 4096;
+    const int chunkSize = 32768;
     const int channels = static_cast<int>(std::min(2u, reader->numChannels));
     juce::AudioBuffer<float> buffer(channels, chunkSize);
 
-    const int frameSamples = std::max(64, static_cast<int>(std::llround(0.025 * sr)));
+    const int frameSamples = std::max(16, static_cast<int>(std::llround(0.025 * effSr)));
     double frameBassSqSum = 0.0;
     double frameVocalSqSum = 0.0;
     int frameSampleCounter = 0;
@@ -303,14 +308,19 @@ TrackStructureResult TrackStructureAnalyzer::analyze(juce::AudioFormatReader* re
         const float* ch0 = buffer.getReadPointer(0);
         const float* ch1 = (channels > 1) ? buffer.getReadPointer(1) : nullptr;
 
-        for (int i = 0; i < toRead; ++i)
+        for (int i = 0; i < toRead; i += decimFactor)
         {
-            double mono = static_cast<double>(ch0[i]);
-            if (ch1 != nullptr)
-                mono = 0.5 * (mono + static_cast<double>(ch1[i]));
-
-            if (!std::isfinite(mono))
-                mono = 0.0;
+            const int endStep = std::min(i + decimFactor, toRead);
+            double monoSum = 0.0;
+            for (int k = i; k < endStep; ++k)
+            {
+                double m = static_cast<double>(ch0[k]);
+                if (ch1 != nullptr)
+                    m = 0.5 * (m + static_cast<double>(ch1[k]));
+                if (std::isfinite(m))
+                    monoSum += m;
+            }
+            const double mono = monoSum / static_cast<double>(endStep - i);
 
             double bassSample = mono;
             if (useBassHp) bassSample = bassHp.process(bassSample);

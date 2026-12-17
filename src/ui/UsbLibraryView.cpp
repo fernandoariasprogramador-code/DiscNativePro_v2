@@ -317,6 +317,8 @@ UsbLibraryView::UsbLibraryView(juce::AudioFormatManager& fm)
 
     asyncScanner->onScanFinished = [this](int /*totalFound*/, uint64_t /*scanId*/) {
         isSyncing = false;
+        if (!focusedSubfolderScan)
+            fullDriveScanCompleted = true;
         if (selectedFolderName != "Todas las pistas" && !allUsbTracks.empty())
         {
             bool anyMatch = false;
@@ -629,8 +631,13 @@ void UsbLibraryView::selectDrive(int index)
     selectedDriveIndex = index;
     selectedFolderName = "Todas las pistas";
     currentlyScannedDriveId = drive.id;
+    fullDriveScanCompleted = false;
+    focusedSubfolderScan = false;
     saveUsbStringSetting (usbLastDriveProperty, drive.id);
     saveUsbStringSetting (usbLastFolderProperty, selectedFolderName);
+
+    if (onFolderFocusChanged)
+        onFolderFocusChanged(selectedFolderName);
 
     if (asyncScanner)
         asyncScanner->cancelScan();
@@ -645,13 +652,14 @@ void UsbLibraryView::selectDrive(int index)
     table.updateContent();
     table.repaint();
 
+    isSyncing = true;
     updateSyncStatusLabel(0, true);
 
     if (asyncScanner)
     {
         PortableCacheManager::getInstance().registerPortableRoot(drive.root);
         PortableCacheManager::getInstance().preloadVolume(drive.root);
-        asyncScanner->startScan(drive.root, drive.name);
+        asyncScanner->startScan(drive.root, drive.name, drive.root);
     }
 
     filterTracks(searchBox.getText());
@@ -668,6 +676,46 @@ void UsbLibraryView::selectFolder(const juce::String& folderName)
     // P88: cambiar de carpeta vuelve el scroll al inicio de la tabla.
     table.getViewport()->setViewPosition(0, 0);
     refreshDrives();
+
+    if (onFolderFocusChanged)
+        onFolderFocusChanged(folderName);
+
+    // Al entrar a una carpeta específica mientras otro escaneo sigue corriendo en otra parte
+    // de la unidad, detener el escaneo global y centrarlo en la carpeta abierta.
+    if (asyncScanner != nullptr && selectedDriveIndex >= 0 && selectedDriveIndex < (int)drives.size())
+    {
+        const auto& drive = drives[static_cast<size_t>(selectedDriveIndex)];
+        if (folderName != "Todas las pistas")
+        {
+            if (asyncScanner->isScanning() || (!fullDriveScanCompleted && focusedSubfolderScan))
+            {
+                juce::File targetDir = resolveSelectedPhysicalFolder();
+                if (!targetDir.isDirectory())
+                {
+                    const juce::String rel = stripDrivePrefixUsb(folderName, drive.name).replace(" / ", "/");
+                    if (rel.isNotEmpty())
+                        targetDir = drive.root.getChildFile(rel);
+                }
+
+                if (targetDir.isDirectory() && asyncScanner->getRootToScan() != targetDir)
+                {
+                    focusedSubfolderScan = true;
+                    isSyncing = true;
+                    updateSyncStatusLabel((int)filteredUsbTracks.size(), true, targetDir.getFileName());
+                    asyncScanner->cancelScan();
+                    asyncScanner->startScan(targetDir, drive.name, drive.root);
+                }
+            }
+        }
+        else if (focusedSubfolderScan && !fullDriveScanCompleted)
+        {
+            focusedSubfolderScan = false;
+            isSyncing = true;
+            updateSyncStatusLabel((int)filteredUsbTracks.size(), true, drive.name);
+            asyncScanner->cancelScan();
+            asyncScanner->startScan(drive.root, drive.name, drive.root);
+        }
+    }
 }
 
 void UsbLibraryView::saveSidebarWidthSetting()

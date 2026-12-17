@@ -228,6 +228,8 @@ private:
     void analyzeFolderTracks(const juce::String& folderPath, bool forceReanalyze);
     void showAnalyzeFolderMenu();
     void updateAnalyzeProgress(int done, int remaining);
+    void focusScansOnActiveFolder(const juce::String& folderPath);
+    bool shouldAutoQueueBpm(const TrackItem& item) const;
 
     // Declarado antes de `table` para que viva más que el header que lo usa.
     std::unique_ptr<DjLookAndFeel> headerLookAndFeel;
@@ -336,6 +338,8 @@ private:
     // Carpetas importadas por el usuario: se guardan en settings.json y se
     // vuelven a escanear al arrancar (las fichas ya estan en la cache).
     juce::StringArray restoreFolders;
+    juce::String activeScanBaseTag;
+    juce::File activeScanRootDir;
     void startNextRestoreFolder();
 
     // Hardware browsing state

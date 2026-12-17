@@ -29,12 +29,14 @@ bool AsyncFolderScanner::isValidAudioFile(const juce::File& file)
             ext == ".aac"  || ext == ".ogg");
 }
 
-void AsyncFolderScanner::startScan(const juce::File& rootFolder, const juce::String& baseFolderTag)
+void AsyncFolderScanner::startScan(const juce::File& rootFolder, const juce::String& baseFolderTag,
+                                   const juce::File& logicalTagRoot)
 {
     cancelScan();
 
     rootToScan = rootFolder;
-    rootBaseTag = baseFolderTag.isNotEmpty() ? baseFolderTag : rootFolder.getFileName();
+    tagRootDir = logicalTagRoot.isDirectory() ? logicalTagRoot : rootFolder;
+    rootBaseTag = baseFolderTag.isNotEmpty() ? baseFolderTag : tagRootDir.getFileName();
     cancelRequested = false;
     tracksFoundCount = 0;
     batchBuffer.clear();
@@ -61,12 +63,14 @@ void AsyncFolderScanner::run()
     if (!rootToScan.isDirectory() || threadShouldExit() || cancelRequested.load())
         return;
 
-    // Solo precargar caché portable si rootToScan pertenece a un volumen externo/USB
-    const juce::File externalRoot = PortableCacheManager::getInstance().resolveExternalVolumeRoot(rootToScan);
+    const juce::File effectiveTagRoot = tagRootDir.isDirectory() ? tagRootDir : rootToScan;
+
+    // Solo precargar caché portable si effectiveTagRoot pertenece a un volumen externo/USB
+    const juce::File externalRoot = PortableCacheManager::getInstance().resolveExternalVolumeRoot(effectiveTagRoot);
     if (externalRoot.isDirectory())
         PortableCacheManager::getInstance().preloadVolume(externalRoot);
 
-    scanDirectoryRecursive(rootToScan, rootToScan, rootBaseTag, scanId);
+    scanDirectoryRecursive(rootToScan, effectiveTagRoot, rootBaseTag, scanId);
 
     if (!threadShouldExit() && !cancelRequested.load() && scanId == currentScanId.load())
     {

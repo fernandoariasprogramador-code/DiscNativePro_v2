@@ -55,7 +55,7 @@ std::vector<TrackSection> SectionAnalyzer::analyze(juce::AudioFormatReader* read
     const int count = static_cast<int>(beatCount);
     const int windowSamples = std::max(1, static_cast<int>(interval * 0.8 * reader->sampleRate));
     const int channels = static_cast<int>(std::min(2u, reader->numChannels));
-    juce::AudioBuffer<float> buffer(2, windowSamples);
+    juce::AudioBuffer<float> buffer(2, 32768);
     std::vector<BeatEnergy> raw(static_cast<size_t>(count));
     std::array<double, 2> lowState {}, highState {};
     const double lowCoeff = std::exp(-juce::MathConstants<double>::twoPi * 250.0 / reader->sampleRate);
@@ -63,36 +63,108 @@ std::vector<TrackSection> SectionAnalyzer::analyze(juce::AudioFormatReader* read
     const bool hasHighBand = reader->sampleRate > 8000.0;
     auto cancelled = [&shouldCancel] { return shouldCancel && shouldCancel(); };
 
-    for (int beat = 0; beat < count; ++beat)
+    // Lectura secuencial contigua para evitar cientos de seeks aleatorios en MP3/M4A.
+    const auto beatStartSample = [&](int beatIdx) -> juce::int64
+    {
+        const double seconds = firstBeatOffset + static_cast<double>(beatIdx) * interval;
+        return static_cast<juce::int64>(std::llround(seconds * reader->sampleRate));
+    };
+
+    int curBeat = 0;
+    juce::int64 curStart = beatStartSample(0);
+    juce::int64 curEnd = std::min(reader->lengthInSamples, curStart + windowSamples);
+    BeatEnergy curValue;
+    int curSamples = 0;
+
+    auto finalizeBeat = [&]()
+    {
+        if (curBeat < count && curSamples > 0)
+        {
+            const double divisor = static_cast<double>(curSamples * channels);
+            raw[static_cast<size_t>(curBeat)] = {
+                std::sqrt(curValue.rms / divisor),
+                std::sqrt(curValue.bass / divisor),
+                std::sqrt(curValue.high / divisor)
+            };
+        }
+        ++curBeat;
+        curValue = {};
+        curSamples = 0;
+        if (curBeat < count)
+        {
+            curStart = beatStartSample(curBeat);
+            curEnd = std::min(reader->lengthInSamples, curStart + windowSamples);
+        }
+    };
+
+    juce::int64 pos = std::max<juce::int64>(0, curStart);
+    while (pos < reader->lengthInSamples && curBeat < count)
     {
         if (cancelled()) return {};
-        const double seconds = firstBeatOffset + static_cast<double>(beat) * interval;
-        const auto start = static_cast<juce::int64>(std::llround(seconds * reader->sampleRate));
-        const int samples = static_cast<int>(std::min<juce::int64>(windowSamples, reader->lengthInSamples - start));
-        if (samples <= 0) continue;
-        if (!reader->read(&buffer, 0, samples, start, true, channels > 1)) return {};
-        BeatEnergy value;
-        for (int ch = 0; ch < channels; ++ch)
+
+        const int toRead = static_cast<int>(std::min<juce::int64>(32768, reader->lengthInSamples - pos));
+        if (!reader->read(&buffer, 0, toRead, pos, true, channels > 1)) return {};
+
+        const float* ch0 = buffer.getReadPointer(0);
+        const float* ch1 = (channels > 1) ? buffer.getReadPointer(1) : nullptr;
+
+        int i = 0;
+        while (i < toRead && curBeat < count)
         {
-            const float* data = buffer.getReadPointer(ch);
-            auto& low = lowState[static_cast<size_t>(ch)];
-            auto& highLow = highState[static_cast<size_t>(ch)];
-            for (int sample = 0; sample < samples; ++sample)
+            const juce::int64 absSample = pos + i;
+            if (absSample >= curEnd)
             {
-                const double input = data[sample];
-                if (!std::isfinite(input)) return {};
-                low = lowCoeff * low + (1.0 - lowCoeff) * input;
-                highLow = highCoeff * highLow + (1.0 - highCoeff) * input;
-                value.rms += input * input;
-                value.bass += low * low;
-                if (hasHighBand) value.high += (input - highLow) * (input - highLow);
+                finalizeBeat();
+                continue;
             }
+            if (absSample < curStart)
+            {
+                const juce::int64 skip = curStart - absSample;
+                if (skip >= toRead - i)
+                    break;
+                i += static_cast<int>(skip);
+                continue;
+            }
+
+            const int segEnd = static_cast<int>(std::min<juce::int64>(toRead, i + (curEnd - absSample)));
+            auto& low0 = lowState[0];
+            auto& high0 = highState[0];
+            auto& low1 = lowState[1];
+            auto& high1 = highState[1];
+
+            for (int s = i; s < segEnd; ++s)
+            {
+                const double in0 = ch0[s];
+                if (!std::isfinite(in0)) return {};
+                low0 = lowCoeff * low0 + (1.0 - lowCoeff) * in0;
+                high0 = highCoeff * high0 + (1.0 - highCoeff) * in0;
+                curValue.rms += in0 * in0;
+                curValue.bass += low0 * low0;
+                if (hasHighBand) curValue.high += (in0 - high0) * (in0 - high0);
+
+                if (ch1 != nullptr)
+                {
+                    const double in1 = ch1[s];
+                    if (!std::isfinite(in1)) return {};
+                    low1 = lowCoeff * low1 + (1.0 - lowCoeff) * in1;
+                    high1 = highCoeff * high1 + (1.0 - highCoeff) * in1;
+                    curValue.rms += in1 * in1;
+                    curValue.bass += low1 * low1;
+                    if (hasHighBand) curValue.high += (in1 - high1) * (in1 - high1);
+                }
+            }
+
+            curSamples += (segEnd - i);
+            i = segEnd;
+            if (pos + i >= curEnd)
+                finalizeBeat();
         }
-        const double divisor = static_cast<double>(samples * channels);
-        raw[static_cast<size_t>(beat)] = { std::sqrt(value.rms / divisor), std::sqrt(value.bass / divisor),
-                                         std::sqrt(value.high / divisor) };
-        if (cancelled()) return {};
+
+        pos += toRead;
     }
+
+    if (curBeat < count && curSamples > 0)
+        finalizeBeat();
 
     const auto overall = meanEnergy(raw, 0, count);
     std::vector<BeatEnergy> smooth(static_cast<size_t>(count));
