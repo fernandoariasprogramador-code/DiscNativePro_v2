@@ -336,7 +336,7 @@ void CenterColumnComponent::resized()
     {
         if (aiMixMode)
         {
-            const int aiH = juce::jlimit(96, 126, area.getHeight() * 54 / 100);
+            const int aiH = juce::jlimit(114, 148, area.getHeight() * 58 / 100);
             aiMixPanel.setBounds(area.removeFromTop(aiH).reduced(2, 2));
         }
 

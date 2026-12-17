@@ -257,6 +257,17 @@ MainComponent::MainComponent()
     automixEngine->onTransitionComplete = [this](int newActiveDeckIdx) {
         onAutomixTransitionDone(newActiveDeckIdx);
     };
+    automixEngine->onManualCrossfaderOverride = [this]() {
+        automixActive = false;
+        automixCurrentIndex = -1;
+        automixPlaylist.clear();
+        automixRecipes.clear();
+        library.setAutomixRunning(false);
+        library.setAutomixPlayingIndex(-1);
+        library.setQueueMessage(LanguageManager::trUtf8(
+            "Control manual del crossfader activo",
+            "Manual crossfader control active"));
+    };
     tooltipWindow = std::make_unique<juce::TooltipWindow>(this, 700);
     // Inicialización pesada diferida a un tick del message loop: la ventana ya
     // está pintada cuando arranca el audio, así un dispositivo que tarde o se
@@ -1523,8 +1534,9 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
     ctx.energyIntent = AIService::getSessionEnergyIntent();
     ctx.recentTracks = getRecentSessionTrackLabels(curSig);
 
-    // Paso 4: ordenar con la cadena armónica/BPM/energía/rating sobre los datos 100% analizados
-    const auto chained = AIService::orderCandidatesChain(ctx, validCandidates, false);
+    // Paso 4: ordenar con niveles BPM (x1 primero, x2/÷2 último recurso), Camelot, energía y rating
+    const double pitchRangePct = static_cast<double>(audioEngine.getPitchRange());
+    const auto chained = AIService::orderCandidatesChain(ctx, validCandidates, false, pitchRangePct);
     std::vector<TrackItem> orderedTracks;
     orderedTracks.reserve(std::min<size_t>(100, chained.size()));
     std::vector<CandidateTrackInfo> orderedCandidates;
@@ -1577,7 +1589,8 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
     library.setSmartBusy(true);
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
-    AIService::requestRecommendationsAsync(ctx, [safeThis, fallback = std::move(orderedTracks)](
+    AIService::requestRecommendationsAsync(ctx, [safeThis, fallback = std::move(orderedTracks),
+                                                 refBpm = ctx.bpm, pitchRangePct](
             const std::vector<AIRecommendation>& recs, const juce::String& errorMsg) {
         if (safeThis == nullptr)
             return;
@@ -1593,6 +1606,9 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
             {
                 for (const auto& cand : fallback)
                 {
+                    if (refBpm >= 20.0 && cand.bpm >= 20.0 && isAutomixQuadrupleMultiple(cand.bpm, refBpm))
+                        continue;
+
                     bool alreadyIn = false;
                     for (const auto& m : matched)
                     {
@@ -1615,11 +1631,41 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
             }
         }
 
+        // Garantizar frente al primer enganche desde refBpm que ninguna recomendación x2/÷2
+        // pase por delante de candidatas x1 disponibles.
+        if (refBpm >= 20.0 && matched.size() > 1)
+        {
+            auto bestTierIt = matched.begin();
+            int bestTier = static_cast<int>(classifyAutomixBpmMatch(matched[0].bpm, refBpm, pitchRangePct).tier);
+            size_t bestIdx = 0;
+            for (size_t i = 1; i < matched.size(); ++i)
+            {
+                const int t = static_cast<int>(classifyAutomixBpmMatch(matched[i].bpm, refBpm, pitchRangePct).tier);
+                if (t < bestTier)
+                {
+                    bestTier = t;
+                    bestIdx = i;
+                    bestTierIt = matched.begin() + static_cast<std::ptrdiff_t>(i);
+                }
+            }
+            if (bestIdx > 0)
+            {
+                auto topTrack = *bestTierIt;
+                auto topRecipe = matchedRecipes[bestIdx];
+                matched.erase(bestTierIt);
+                matchedRecipes.erase(matchedRecipes.begin() + static_cast<std::ptrdiff_t>(bestIdx));
+                matched.insert(matched.begin(), std::move(topTrack));
+                matchedRecipes.insert(matchedRecipes.begin(), std::move(topRecipe));
+            }
+        }
+
         // Completar con el orden local para respetar todas las pistas seleccionadas
         for (const auto& fb : fallback)
         {
             if (matched.size() >= 100)
                 break;
+            if (refBpm >= 20.0 && fb.bpm >= 20.0 && isAutomixQuadrupleMultiple(fb.bpm, refBpm))
+                continue;
             bool alreadyIn = false;
             for (const auto& m : matched)
             {

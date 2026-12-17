@@ -26,12 +26,14 @@ public:
 
     std::function<void()> onMixWindowChanged;
     std::function<void()> onTransitionDurationChanged;
+    std::function<void()> onCrossfaderCurveChanged;
     std::function<void()> onMixNowClicked;
 
 private:
     void refreshLanguage();
     void updateWindowLabel(int minPct, int maxPct);
     void updateDurationButtons(int beats);
+    void updateCurveButtons(AutomixCrossfaderCurve curve);
     void updateBassLoopButton(bool engaged);
 
     AudioEngine& audioEngine;
@@ -45,6 +47,11 @@ private:
     DjButton dur16Btn { "16B" };
     DjButton dur32Btn { "32B" };
     DjButton durCutBtn { "CORTE" };
+
+    juce::Label curveLabel;
+    DjButton curveSmoothBtn { "Smooth" };
+    DjButton curveClubBtn { "Club" };
+    DjButton curveCutBtn { "Cut" };
 
     DjButton bassLoopBtn { "BASE 4B" };
     DjButton mixNowBtn { "MEZCLAR YA" };

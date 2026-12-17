@@ -1,5 +1,6 @@
 #include "AutomixTransitionEngine.h"
 #include "AudioEngine.h"
+#include "AutomixCrossfadeMath.h"
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
 #include <algorithm>
@@ -74,7 +75,11 @@ AutomixTrackInfo AutomixTransitionEngine::buildTrackInfoForDeck(int deckIndex) c
         return info;
 
     info.duration = deck.getLengthInSeconds();
-    info.bpm = deck.getOriginalBpm();
+    // Usar BPM efectivo en el plato saliente para emparejar al entrante sin alterar al saliente
+    if (deckIndex == outDeck && deck.getBpm() >= 20.0)
+        info.bpm = deck.getBpm();
+    else
+        info.bpm = deck.getOriginalBpm();
     info.firstBeatOffset = deck.getFirstBeatOffset();
     info.key = deck.getTrackCamelot();
     if (info.key.isEmpty() || info.key == "--")
@@ -129,9 +134,8 @@ void AutomixTransitionEngine::startMonitoring(int outDeckIdx, int inDeckIdx, con
     juce::ignoreUnused(inDeckIdx);
     currentRecipe = aiRecipe;
 
-    // Regla 4: desactivar Tempo Blend para proteger el BPM de A
+    // Desactivar Tempo Blend para no alterar el BPM del saliente; prohibido tocar pitch/BPM de A.
     audioEngine.setTempoBlend(false);
-    audioEngine.getDeck(outDeck).setPitchPercent(0.0f);
 
     lastInBpmObserved = 0.0;
     lastInStructureObserved = false;
@@ -147,6 +151,9 @@ void AutomixTransitionEngine::stop()
 {
     audioEngine.cancelAtomicSlamCut();
     audioEngine.disarmPhaseAlign();
+    audioEngine.setAutomixTransitionActive(false);
+    audioEngine.resetAutomixManualXfOverride();
+    audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
 
     if (state != State::Idle)
     {
@@ -177,8 +184,7 @@ void AutomixTransitionEngine::refreshPlanForMonitoring()
     lastInBpmObserved = deckB.getOriginalBpm();
     lastInStructureObserved = deckB.hasTrackStructure();
 
-    // Regla 4: proteger velocidad de A; preparar pitch + KeyLock de B
-    deckA.setPitchPercent(0.0f);
+    // Prohibido modificar pitch/BPM del saliente (outDeck); preparar KeyLock + BPM únicamente en B
     deckB.setKeylock(true);
     deckB.setPitchPercent(activePlan.deckBPitchPercent);
     applyPreCueForIncomingDeck();
@@ -268,12 +274,15 @@ void AutomixTransitionEngine::finishTransition()
 {
     audioEngine.cancelAtomicSlamCut();
     audioEngine.disarmPhaseAlign();
+    audioEngine.setAutomixTransitionActive(false);
+    audioEngine.resetAutomixManualXfOverride();
+    audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
 
     auto& deckA = audioEngine.getDeck(outDeck);
     if (deckA.isPlaying())
         deckA.pause();
 
-    audioEngine.setCrossfader(targetCrossfader);
+    audioEngine.setCrossfader(targetCrossfader, true);
     restoreNeutralState(outDeck);
     restoreNeutralState(inDeck);
 
@@ -345,7 +354,12 @@ void AutomixTransitionEngine::update()
             }
         }
 
-        if (!(deckA.isPlaying() && posA >= triggerAt) && !outEnded)
+        // Pre-alineado en silencio (1-2 beats antes de mixOutSeconds) solo para transiciones mezcladas
+        const bool isBlendedMix = (activePlan.type != AutomixTransitionType::SlamCut && !outEnded);
+        const double preAlignLeadSec = isBlendedMix ? juce::jlimit(0.60, 1.50, 2.0 * beatSec) : 0.0;
+        const double enterWindowAt = isBlendedMix ? std::max(0.0, triggerAt - preAlignLeadSec) : triggerAt;
+
+        if (!(deckA.isPlaying() && posA >= enterWindowAt) && !outEnded)
             return;
 
         startCrossfader = (outDeck == 0) ? -1.0f : 1.0f;
@@ -373,13 +387,18 @@ void AutomixTransitionEngine::update()
             return;
         }
 
-        // Arrancar transición mezclada (EqSwap16 / EqSwap32 / IntroLayer)
+        // Preparar bandeja entrante B en silencio con volumen en 0 (crossfader aparcado en A)
+        audioEngine.resetAutomixManualXfOverride();
+        audioEngine.setAutomixTransitionActive(true);
+        audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
+        audioEngine.setCrossfader(startCrossfader, true);
+
         auto& stripB = audioEngine.getMixer().getChannel(inDeck);
-        stripB.eqLow.store(0.0f);
+        stripB.eqLow.store(AutomixCrossfadeMath::kLowCutKnob); // -15 dB suave al entrar
         stripB.filterKnob.store(activePlan.type == AutomixTransitionType::IntroLayer ? 0.28f : 0.0f);
 
         auto& stripA = audioEngine.getMixer().getChannel(outDeck);
-        stripA.eqLow.store(0.5f);
+        stripA.eqLow.store(AutomixCrossfadeMath::kLowUnityKnob); // A conserva sus graves al 100 %
         stripA.filterKnob.store(0.0f);
 
         if (!stemActivatedOnOutDeck && activePlan.useVocalStemDuck)
@@ -394,15 +413,76 @@ void AutomixTransitionEngine::update()
         audioEngine.releaseAiBaseLoop(inDeck);
         deckB.setKeylock(true);
         deckB.setPitchPercent(activePlan.deckBPitchPercent);
-        if (std::abs(deckB.getPosition() - activePlan.mixInSeconds) > 0.05)
-            deckB.setPosition(activePlan.mixInSeconds, false);
+        // Retroceder 1-2 beats si mixInSeconds lo permite para cruzar el mixIn justo al abrir fader,
+        // siempre con userInitiated = false para no desarmar processPhaseAlign().
+        const double preCuePos = (activePlan.mixInSeconds >= preAlignLeadSec + 0.1)
+                                     ? (activePlan.mixInSeconds - preAlignLeadSec)
+                                     : activePlan.mixInSeconds;
+        if (std::abs(deckB.getPosition() - preCuePos) > 0.04)
+            deckB.setPosition(preCuePos, false);
 
-        // Regla 4: alinear fase hacia B sin activar Tempo Blend (A mantiene 0%)
-        audioEngine.armPhaseAlign(outDeck, true);
+        if (!deckB.isPitchClamped())
+            audioEngine.armAutomixPhaseLock(outDeck, inDeck);
         deckB.play();
+
+        preAlignStartMs = juce::Time::getMillisecondCounter();
+        preAlignTriggerSec = triggerAt;
+        state = State::PreAligning;
+        return;
+    }
+
+    if (state == State::PreAligning)
+    {
+        if (audioEngine.consumeAutomixManualXfOverride())
+        {
+            audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
+            audioEngine.setAutomixTransitionActive(false);
+            audioEngine.disarmPhaseAlign();
+            restoreNeutralState(outDeck);
+            restoreNeutralState(inDeck);
+            state = State::Idle;
+            activePlan = AutomixTransitionPlan{};
+            if (onManualCrossfaderOverride)
+                onManualCrossfaderOverride();
+            return;
+        }
+
+        if (!deckB.isLoaded())
+        {
+            audioEngine.setAutomixTransitionActive(false);
+            audioEngine.disarmPhaseAlign();
+            restoreNeutralState(outDeck);
+            restoreNeutralState(inDeck);
+            state = State::MonitoringOutDeck;
+            return;
+        }
+
+        // Mantener B inaudible mientras el sincronizador realiza el seek silencioso exacto (< 2 ms)
+        audioEngine.setCrossfader(startCrossfader, true);
+
+        const double bpmA = (deckA.getBpm() > 40.0) ? deckA.getBpm()
+                                                    : ((deckA.getOriginalBpm() > 40.0) ? deckA.getOriginalBpm() : 120.0);
+        const double beatSec = 60.0 / bpmA;
+        const double posA = deckA.getPosition();
+        const double durA = deckA.getLengthInSeconds();
+        const bool outEnded = !deckA.isPlaying() && durA > 0.0 && posA >= durA - 0.15;
+        const double preAlignElapsed = static_cast<double>(juce::Time::getMillisecondCounter() - preAlignStartMs) * 0.001;
+        const double errAbs = std::abs(audioEngine.getCurrentPhaseErrorSeconds(outDeck, inDeck));
+
+        if (!deckB.isPitchClamped() && !audioEngine.isAutomixPhaseLockActive())
+            audioEngine.armAutomixPhaseLock(outDeck, inDeck);
+
+        const bool readyToOpenFader = outEnded
+            || (posA >= preAlignTriggerSec && (errAbs < 0.002 || preAlignElapsed >= 1.8 || deckB.isPitchClamped()));
+        if (!readyToOpenFader)
+            return;
 
         transitionStartMs = juce::Time::getMillisecondCounter();
         transitionDurationSec = juce::jlimit(2.5, 32.0, activePlan.transitionBeats * beatSec);
+        bassSwapDownbeatSec = AutomixCrossfadeMath::computeCentralDownbeatSec(
+            posA, deckA.getFirstBeatOffset(), beatSec, activePlan.transitionBeats);
+        bassSwapWindowSec = juce::jlimit(0.35, 1.50, 1.5 * beatSec);
+        audioEngine.getMixer().setAutomixOrganicCurve(true, outDeck);
         state = State::Crossfading;
         return;
     }
@@ -430,33 +510,49 @@ void AutomixTransitionEngine::update()
 
     if (state == State::Crossfading)
     {
+        // Prioridad manual absoluta: si el usuario mueve el crossfader, ceder sin pelear y restaurar EQ
+        if (audioEngine.consumeAutomixManualXfOverride())
+        {
+            audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
+            audioEngine.setAutomixTransitionActive(false);
+            audioEngine.disarmPhaseAlign();
+            restoreNeutralState(outDeck);
+            restoreNeutralState(inDeck);
+            state = State::Idle;
+            activePlan = AutomixTransitionPlan{};
+            if (onManualCrossfaderOverride)
+                onManualCrossfaderOverride();
+            return;
+        }
+
         const double elapsedSec = static_cast<double>(juce::Time::getMillisecondCounter() - transitionStartMs) * 0.001;
         const float progress = static_cast<float>(juce::jlimit(0.0, 1.0, elapsedSec / std::max(0.5, transitionDurationSec)));
+        const float tSmooth = AutomixCrossfadeMath::smoothstep01(progress);
 
-        const float xf = startCrossfader + (targetCrossfader - startCrossfader) * progress;
-        audioEngine.setCrossfader(xf);
+        const float xf = startCrossfader + (targetCrossfader - startCrossfader) * tSmooth;
+        audioEngine.setCrossfader(xf, true);
 
         auto& stripA = audioEngine.getMixer().getChannel(outDeck);
         auto& stripB = audioEngine.getMixer().getChannel(inDeck);
 
         if (activePlan.type == AutomixTransitionType::IntroLayer)
         {
-            // Regla 1 (Intro Layering): B entra con graves en kill y HPF suave;
-            // al llegar al 70% (caída de base en B), abre graves de B y recorta los de A.
             const float filterSweep = juce::jlimit(0.0f, 0.28f, 0.28f * (1.0f - progress / 0.70f));
             stripB.filterKnob.store(filterSweep);
+        }
 
-            const float swapPhase = juce::jlimit(0.0f, 1.0f, (progress - 0.65f) / 0.25f);
-            stripB.eqLow.store(0.5f * swapPhase);
-            stripA.eqLow.store(0.5f * (1.0f - swapPhase));
-        }
-        else
-        {
-            // EQ Swap centrado en la mitad de la frase (0.35 .. 0.65)
-            const float swapPhase = juce::jlimit(0.0f, 1.0f, (progress - 0.35f) / 0.30f);
-            stripB.eqLow.store(0.5f * swapPhase);
-            stripA.eqLow.store(0.5f * (1.0f - swapPhase));
-        }
+        // Smart Bass-Swap sincronizado al downbeat central (rápido en curva Cut, musical en Smooth/Club)
+        const auto activeCurve = audioEngine.getMixer().getAutomixCrossfaderCurve();
+        const double beatSecNow = (deckA.getOriginalBpm() > 40.0) ? (60.0 / deckA.getOriginalBpm()) : 0.5;
+        const double activeSwapWin = (activeCurve == AutomixCrossfaderCurve::Cut)
+                                         ? juce::jlimit(0.15, 0.35, 0.5 * beatSecNow)
+                                         : bassSwapWindowSec;
+        float lowA = AutomixCrossfadeMath::kLowUnityKnob;
+        float lowB = AutomixCrossfadeMath::kLowUnityKnob;
+        AutomixCrossfadeMath::computeSmartBassSwapLowKnobs(
+            deckA.getPosition(), bassSwapDownbeatSec, activeSwapWin, lowA, lowB);
+        stripA.eqLow.store(lowA);
+        stripB.eqLow.store(lowB);
 
         if (activePlan.useVocalStemDuck && (deckA.isStemsActive() || deckA.isStems2Active()))
         {

@@ -4,6 +4,19 @@
 
 ---
 
+## Descargar Última Compilación de Windows (x64)
+
+- **Compilación automática más reciente (GitHub Actions — `main`)**:
+  1. Abre **[Build Windows Release (x64)](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/actions/workflows/build-windows.yml)** y entra a la última ejecución exitosa (marca verde ✓).
+  2. En la parte inferior (**Artifacts**), descarga **`DiscNativePro-Windows-x64` (`DiscNativePro-Windows-x64.zip`)**.
+  3. Descomprime el `.zip` completo en una carpeta propia y ejecuta **`DiscNativePro.exe`**.
+- **Versiones empaquetadas (Releases / Instalador)**:
+  - Consulta **[Releases](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/releases/latest)** para descargar el instalador **`DiscNativePro-Windows-x64-Setup.exe`** o el paquete **`DiscNativePro-Windows-x64.msix`** (incluyen ambos modelos de Stems en `models/`).
+
+> **Importante en Windows (DLLs requeridas):** `DiscNativePro.exe` debe conservar en la misma carpeta **`WebView2Loader.dll`**, **`onnxruntime.dll`** y **`onnxruntime_providers_shared.dll`** (si mueves solo el `.exe`, Windows arrojará error `0xc0000135` / `0xc000007b`). En sistemas Windows 11 con *Smart App Control* estricto, los binarios compilados sin firma EV pueden requerir desbloquear el `.zip` antes de extraer (*Propiedades → Desbloquear*).
+
+---
+
 ## Características Principales
 
 - **Arquitectura de Doble Bandeja (Dual Deck)**:
@@ -19,7 +32,8 @@
 - **Motor de Audio de Grado Profesional**:
   - Ecualizador de 3 bandas (High, Mid, Low) con respuesta suave y curvas Kill.
   - Filtros dedicados bipolar (Low-Pass / High-Pass) por canal; desde **v1.6.0** el filtro puede enlazarse como **macro de efectos** en cada slot FX (botón «FILT» con profundidad).
-  - Faders de volumen de canal y crossfader central con curvas configurables (Smooth / Scratch).
+  - Faders de volumen de canal y crossfader central con curvas configurables (Smooth / Scratch) y selector dedicado **Curva Crossfader Automix** (**`Smooth`** / **`Club`** / **`Cut`**).
+  - **Panel `AI MIX` en vivo** (intercambiable en el centro del mezclador manteniendo visibles `MASTER`, `PHONES`, faders y crossfader): ventana de mezcla ajustable en caliente (`20 %–95 %`), loop de 4 tiempos sobre graves limpios (`BASE 4B`), *Smart Bass-Swap* sincronizado al *downbeat* central, *Phase Lock* continuo sobre el plato entrante y disparo inmediato (`MEZCLAR YA`).
   - Monitoreo independiente de auriculares (*Cue/Phones*) con balance Master/Cue.
   - Grabación en vivo sin pérdidas (*Lossless Audio Recorder*).
   - Drivers de baja latencia nativos: **CoreAudio** en macOS y **WASAPI / ASIO** en Windows.
@@ -49,7 +63,7 @@
   - Editor de BPM / beat grid por clic derecho, con audición por preview sin necesidad de cargar la pista a una bandeja.
   - Ordenamiento por cualquier columna (texto natural, BPM/duración numéricos, KEY en Camelot) y **valoración por estrellas** (0–5) guardada por archivo. Desde **v1.6.0**, columna **ESTRUCTURA** (firma de secciones con icono de color, análisis en segundo plano) y selector **«COLUMNAS»** para mostrar u ocultar columnas.
   - **Biblioteca USB**: árbol jerárquico de discos y carpetas, sidebar arrastrable y persistido, orden por columnas y navegación/carga completa desde la controladora.
-  - **Automix**: cola reordenable por arrastre con mezcla automática y **AutoMix IA**; panel redimensionable y ocultable, disponible también en la vista USB.
+  - **Automix y AutoMix IA**: cola reordenable por arrastre o armada desde la carpeta activa (con confirmación de subcarpetas y gate de análisis DSP previo), priorización estricta por nivel de BPM real (`×1` antes que `×2`/`÷2`), mezcla por mitad del tema (~40 %) o completo desde Ajustes, marca **`AI MIX`** arrastrable y zoom `1x/2x/4x` en `OverviewWaveform`, y caché portable `.DiscNativePro/analysis_cache.json` para discos/USB.
   - Menú contextual para **eliminar archivos del disco** y borrado de la caché temporal de YouTube (tope de 500 MB, se limpia al cerrar).
   - **Descargas de YouTube**: el botón Descargar distingue **Listo** (caché temporal) de **Guardado** (en disco) y desde **v1.5.1** la pista entra al instante en **Biblioteca → Descargas**, sin reiniciar. La carpeta por defecto es `~/Music/DiscNativePro/Downloads` y se cambia en **Ajustes → General**.
   - Generador procedural de carátulas para pistas sin arte de tapa.
@@ -131,11 +145,13 @@ open build/DiscNativePro_artefacts/Release/DiscNativePro.app
 Tienes dos alternativas para obtener el binario de Windows:
 
 ### Opción A: Descarga Automática desde GitHub Actions (Recomendada)
-No necesitas tener una computadora con Windows ni compilar manualmente:
-1. Dirígete a la pestaña **[Actions](https://github.com/axel-molina/DiscNativePro/actions)** de este repositorio.
-2. Selecciona la ejecución más reciente del flujo **Build Windows Release (x64)** (o haz clic en *"Run workflow"* para disparar una compilación a demanda).
+No necesitas compilar manualmente:
+1. Dirígete a **[Build Windows Release (x64)](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/actions/workflows/build-windows.yml)** en este repositorio.
+2. Selecciona la ejecución más reciente con estado exitoso (o haz clic en *"Run workflow"* para disparar una compilación a demanda).
 3. En la sección inferior **Artifacts**, descarga el archivo comprimido **`DiscNativePro-Windows-x64.zip`**.
 4. Descomprímelo en cualquier PC con Windows y ejecuta directamente **`DiscNativePro.exe`**.
+
+También puedes descargar instaladores completos desde **[Releases](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/releases/latest)** (`DiscNativePro-Windows-x64-Setup.exe` / `DiscNativePro-Windows-x64.msix`).
 
 > **El `.exe` debe conservar estos 4 archivos juntos.** Los releases oficiales desde v1.5.0 incluyen además la carpeta `models/`; los artefactos de desarrollo pueden omitirla. La app carga
 > ONNX Runtime de forma estática al arrancar (`onnxruntime.lib`), así que el loader de

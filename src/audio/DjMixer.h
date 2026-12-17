@@ -3,6 +3,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
 #include "DeckFxChain.h"
+#include "AutomixCrossfadeMath.h"
 #include <atomic>
 #include <vector>
 
@@ -92,6 +93,26 @@ public:
     void setCrossfader(float value) { crossfader.store(juce::jlimit(-1.0f, 1.0f, value)); }
     float getCrossfader() const     { return crossfader.load(); }
 
+    // Curva orgánica Club/Full-Center exclusiva para transiciones Automix IA (no altera modo manual)
+    void setAutomixOrganicCurve(bool enabled, int outgoingDeckIdx = 0)
+    {
+        automixOutgoingDeck.store(juce::jlimit(0, 1, outgoingDeckIdx), std::memory_order_release);
+        automixOrganicActive.store(enabled, std::memory_order_release);
+    }
+    bool isAutomixOrganicCurveActive() const { return automixOrganicActive.load(std::memory_order_acquire); }
+
+    void setAutomixCrossfaderCurve(AutomixCrossfaderCurve curve)
+    {
+        automixCrossfaderCurve.store(juce::jlimit(0, 2, static_cast<int>(curve)), std::memory_order_release);
+    }
+    AutomixCrossfaderCurve getAutomixCrossfaderCurve() const
+    {
+        const int c = automixCrossfaderCurve.load(std::memory_order_acquire);
+        if (c == 0) return AutomixCrossfaderCurve::Smooth;
+        if (c == 2) return AutomixCrossfaderCurve::Cut;
+        return AutomixCrossfaderCurve::Club;
+    }
+
     void setMasterVolume(float vol) { masterVolume.store(juce::jlimit(0.0f, 2.0f, vol)); }
     float getMasterVolume() const   { return masterVolume.load(); }
 
@@ -166,6 +187,9 @@ private:
     std::atomic<double> deck2BeatPhase { -1.0 };
 
     std::atomic<float> crossfader { 0.0f };    // -1.0 = Deck 1 full, 0.0 = Center, +1.0 = Deck 2 full
+    std::atomic<bool> automixOrganicActive { false };
+    std::atomic<int> automixOutgoingDeck { 0 };
+    std::atomic<int> automixCrossfaderCurve { static_cast<int>(AutomixCrossfaderCurve::Club) };
     std::atomic<float> masterVolume { 1.0f };
     std::atomic<float> phonesVolume { 1.0f };
 

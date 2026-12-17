@@ -1862,7 +1862,9 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
     const CurrentTrackContext& context,
     const std::vector<CandidateTrackInfo>& candidates,
     bool excludeRecent,
-    bool enforceMinDuration60s)
+    bool enforceMinDuration60s,
+    bool strictAutomixBpmTiers,
+    double pitchRangePct)
 {
     std::vector<ScoredTrackCandidate> scored;
     scored.reserve(candidates.size());
@@ -1891,6 +1893,15 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
             continue;
         }
 
+        AutomixBpmMatch bpmMatch;
+        if (strictAutomixBpmTiers && context.bpm > 20.0 && c.bpm > 20.0)
+        {
+            bpmMatch = classifyAutomixBpmMatch(c.bpm, context.bpm, pitchRangePct);
+            // Descartar x4 / ÷4 en el scorer de Automix (nunca emparejar a cuádruple/cuarta velocidad)
+            if (bpmMatch.isQuadrupleMultiple)
+                continue;
+        }
+
         int score = 0;
         const auto candArtistNorm = normalizeTrackMetadata(c.artist);
         const auto candFileNorm = normalizeTrackMetadata(c.file.getFileNameWithoutExtension());
@@ -1912,19 +1923,26 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
                 score += 35;
         }
 
-        // 3. BPM proximity with Half-Time / Double-Time + energy curve intention
+        // 3. BPM proximity (en Automix: clasificación estricta x1 > x2/÷2; fuera: normalizeBpmTo)
+        double candAbsDiff = 1.0;
         if (context.bpm > 20.0 && c.bpm > 20.0)
         {
-            const double candNorm = AudioEngine::normalizeBpmTo(c.bpm, context.bpm);
+            const double candNorm = strictAutomixBpmTiers
+                                        ? bpmMatch.matchedBpm
+                                        : AudioEngine::normalizeBpmTo(c.bpm, context.bpm);
             const double signedDelta = (candNorm - context.bpm) / context.bpm;
             const double absDiff = std::abs(signedDelta);
+            candAbsDiff = absDiff;
 
-            if (absDiff <= 0.04)
-                score += 25;
-            else if (absDiff <= 0.08)
-                score += 18;
-            else if (absDiff <= 0.15)
-                score += 8;
+            if (!strictAutomixBpmTiers || bpmMatch.tier != AutomixBpmTier::FallbackIncompatible)
+            {
+                if (absDiff <= 0.04)
+                    score += 25;
+                else if (absDiff <= 0.08)
+                    score += 18;
+                else if (absDiff <= 0.15)
+                    score += 8;
+            }
 
             switch (context.energyIntent)
             {
@@ -1994,13 +2012,22 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
         ScoredTrackCandidate entry;
         entry.score = score;
         entry.originalIndex = static_cast<int>(i);
+        entry.bpmTier = strictAutomixBpmTiers ? bpmMatch.tier : AutomixBpmTier::DirectX1Preferred;
+        entry.bpmAbsDeltaPct = candAbsDiff;
         entry.item = c;
         scored.push_back(std::move(entry));
     }
 
-    std::stable_sort(scored.begin(), scored.end(), [](const ScoredTrackCandidate& a, const ScoredTrackCandidate& b) {
-        return a.score > b.score;
-    });
+    if (strictAutomixBpmTiers)
+    {
+        sortAutomixScoredByTierAndScore(scored);
+    }
+    else
+    {
+        std::stable_sort(scored.begin(), scored.end(), [](const ScoredTrackCandidate& a, const ScoredTrackCandidate& b) {
+            return a.score > b.score;
+        });
+    }
 
     return scored;
 }
@@ -2008,7 +2035,8 @@ std::vector<ScoredTrackCandidate> AIService::scoreLocalCandidates(
 std::vector<ScoredTrackCandidate> AIService::orderCandidatesChain(
     const CurrentTrackContext& initialContext,
     const std::vector<CandidateTrackInfo>& candidates,
-    bool excludeRecent)
+    bool excludeRecent,
+    double pitchRangePct)
 {
     std::vector<ScoredTrackCandidate> ordered;
     if (candidates.empty())
@@ -2058,7 +2086,7 @@ std::vector<ScoredTrackCandidate> AIService::orderCandidatesChain(
         {
             const size_t idx = static_cast<size_t>(bestSeed);
             used[idx] = true;
-            ordered.push_back({ bestSeedScore, bestSeed, candidates[idx] });
+            ordered.push_back({ bestSeedScore, bestSeed, AutomixBpmTier::DirectX1Preferred, 0.0, candidates[idx] });
             curCtx.title = candidates[idx].title;
             curCtx.artist = candidates[idx].artist;
             curCtx.bpm = candidates[idx].bpm;
@@ -2084,16 +2112,16 @@ std::vector<ScoredTrackCandidate> AIService::orderCandidatesChain(
         if (remaining.empty())
             break;
 
-        auto ranked = scoreLocalCandidates(curCtx, remaining, excludeRecent, false);
+        auto ranked = scoreLocalCandidates(curCtx, remaining, excludeRecent, false, true, pitchRangePct);
         if (ranked.empty() && excludeRecent)
-            ranked = scoreLocalCandidates(curCtx, remaining, false, false);
+            ranked = scoreLocalCandidates(curCtx, remaining, false, false, true, pitchRangePct);
         if (ranked.empty())
             break;
 
         const auto& pick = ranked.front();
         const int origIdx = remainingOrigIdx[static_cast<size_t>(pick.originalIndex)];
         used[static_cast<size_t>(origIdx)] = true;
-        ordered.push_back({ pick.score, origIdx, pick.item });
+        ordered.push_back({ pick.score, origIdx, pick.bpmTier, pick.bpmAbsDeltaPct, pick.item });
 
         curCtx.title = pick.item.title;
         curCtx.artist = pick.item.artist;

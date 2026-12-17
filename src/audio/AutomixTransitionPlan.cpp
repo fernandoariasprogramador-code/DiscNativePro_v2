@@ -1,16 +1,27 @@
 #include "AutomixTransitionEngine.h"
+#include "../services/AutomixBpmScorer.h"
 #include <algorithm>
 #include <cmath>
 
 namespace
 {
-double normalizeBpmToRef(double bpm, double referenceBpm)
+double normalizeBpmToRef(double bpm, double referenceBpm, float effectiveRangePct)
 {
     if (bpm <= 0.0 || referenceBpm <= 0.0)
         return bpm;
+
+    // Priorizar x1 directo si está dentro del rango permitido; solo recurrir a x2 / ÷2 si x1 no alcanza.
+    // Descartar x4 / ÷4 por completo en Automix.
+    const double directPct = std::abs((referenceBpm / bpm) - 1.0) * 100.0;
+    if (directPct <= static_cast<double>(effectiveRangePct) + 1e-4)
+        return bpm;
+
+    if (isAutomixQuadrupleMultiple(bpm, referenceBpm))
+        return bpm;
+
     double best = bpm;
     double bestDiff = std::abs(best - referenceBpm);
-    const double candidates[] = { bpm, bpm * 2.0, bpm / 2.0, bpm * 4.0, bpm / 4.0 };
+    const double candidates[] = { bpm, bpm * 2.0, bpm / 2.0 };
     for (double cand : candidates)
     {
         if (cand < 30.0 || cand > 300.0)
@@ -95,18 +106,26 @@ AutomixTransitionPlan AutomixTransitionEngine::planTransition(const AutomixTrack
 
     // --- Regla 4: ajuste de BPM en B dentro del límite seguro (±10% o rango del deck) ---
     const float effectiveRange = juce::jlimit(1.0f, kMaxAutomixPitchRangePercent, deckBPitchRange);
-    if (trackA.bpm > 40.0 && trackB.bpm > 40.0)
+    if (trackA.bpm >= 20.0 && trackB.bpm >= 20.0)
     {
-        const double normalizedB = normalizeBpmToRef(trackB.bpm, trackA.bpm);
-        const float reqPitchB = static_cast<float>(((trackA.bpm / normalizedB) - 1.0) * 100.0);
-        if (std::abs(reqPitchB) > effectiveRange + 1e-4f)
+        if (isAutomixQuadrupleMultiple(trackB.bpm, trackA.bpm))
         {
             plan.forceCut = true;
             plan.deckBPitchPercent = 0.0f;
         }
         else
         {
-            plan.deckBPitchPercent = reqPitchB;
+            const double normalizedB = normalizeBpmToRef(trackB.bpm, trackA.bpm, effectiveRange);
+            const float reqPitchB = static_cast<float>(((trackA.bpm / normalizedB) - 1.0) * 100.0);
+            if (std::abs(reqPitchB) > effectiveRange + 1e-4f)
+            {
+                plan.forceCut = true;
+                plan.deckBPitchPercent = 0.0f;
+            }
+            else
+            {
+                plan.deckBPitchPercent = reqPitchB;
+            }
         }
     }
 

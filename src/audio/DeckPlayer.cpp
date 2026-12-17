@@ -1416,9 +1416,9 @@ void DeckPlayer::play()
     {
         // P84: tras llegar al fin, el cursor queda parked en la duración y el
         // check de fin re-apagaba el transporte. Comportamiento estándar DJ:
-        // play desde el final reinicia desde el principio.
+        // play desde el final reinicia desde el principio (salvo que ya haya un seek pendiente).
         const double dur = trackDurationSeconds.load();
-        if (dur > 0.0 && getPosition() >= dur - 1e-4)
+        if (!seekPending.load(std::memory_order_acquire) && dur > 0.0 && getPosition() >= dur - 1e-4)
             setPosition(0.0);
         playing.store(true);
     }

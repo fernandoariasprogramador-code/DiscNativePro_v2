@@ -91,18 +91,20 @@ public:
     void update();
 
     bool isActive() const { return state != State::Idle; }
-    bool isTransitioning() const { return state == State::PreEchoSlamCut || state == State::Crossfading; }
+    bool isTransitioning() const { return state == State::PreAligning || state == State::PreEchoSlamCut || state == State::Crossfading; }
     int getOutDeckIndex() const { return outDeck; }
     int getInDeckIndex() const { return inDeck; }
     const AutomixTransitionPlan& getActivePlan() const { return activePlan; }
 
     std::function<void(int newActiveDeckIdx)> onTransitionComplete;
+    std::function<void()> onManualCrossfaderOverride;
 
 private:
     enum class State
     {
         Idle,
         MonitoringOutDeck,
+        PreAligning,
         PreEchoSlamCut,
         Crossfading
     };
@@ -127,7 +129,11 @@ private:
 
     // Estado de la transición en curso
     juce::uint32 transitionStartMs { 0 };
+    juce::uint32 preAlignStartMs { 0 };
+    double preAlignTriggerSec { 0.0 };
     double transitionDurationSec { 8.0 };
+    double bassSwapDownbeatSec { 0.0 };
+    double bassSwapWindowSec { 0.75 };
     float startCrossfader { -1.0f };
     float targetCrossfader { 1.0f };
     bool echoArmedOnOutDeck { false };

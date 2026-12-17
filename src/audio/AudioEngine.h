@@ -101,10 +101,15 @@ public:
     static void setMixWindowPctSetting(int minPct, int maxPct);
     static int getAutomixTransitionBeatsSetting(); // -1 auto, 0 = SlamCut ("Corte"), 8/16/32
     static void setAutomixTransitionBeatsSetting(int beats);
+    static AutomixCrossfaderCurve getAutomixCrossfaderCurveSetting();
+    static void setAutomixCrossfaderCurveSetting(AutomixCrossfaderCurve curve);
     static int getWaveformFpsSetting();            // 30 (default) o 60
     static void setWaveformFpsSetting(int fps);
 
-    void setCrossfader(float val);
+    void setCrossfader(float val, bool fromAutomix = false);
+    void setAutomixTransitionActive(bool active) { automixTransitionActive.store(active, std::memory_order_release); }
+    void resetAutomixManualXfOverride() { automixManualXfOverride.store(false, std::memory_order_release); }
+    bool consumeAutomixManualXfOverride() { return automixManualXfOverride.exchange(false, std::memory_order_acq_rel); }
     void applyTempoBlend(float crossfaderVal);
 
     // P3-bis / P3-ter: matematicas puras de alineacion de fase (estaticas y testeables)
@@ -120,6 +125,14 @@ public:
     // y decide nudge / re-anclaje. masterDeckIndex: 0 = deck1, 1 = deck2.
     void armPhaseAlign(int masterDeckIndex, bool automixWithoutTempoBlend = false);
     void disarmPhaseAlign();
+    void armAutomixPhaseLock(int masterDeckIndex, int slaveDeckIndex);
+    void disarmAutomixPhaseLock();
+    double getCurrentPhaseErrorSeconds(int masterDeckIndex, int slaveDeckIndex) const;
+    bool isPhaseUserOverrideActive() const { return phaseUserOverride.load(std::memory_order_acquire); }
+    bool isAutomixPhaseAlignActive() const { return automixPhaseLockActive.load(std::memory_order_acquire); }
+    bool isAutomixPhaseLockActive() const { return automixPhaseLockActive.load(std::memory_order_acquire); }
+    int getAutomixMasterDeck() const { return automixMasterDeck.load(std::memory_order_acquire); }
+    int getAutomixSlaveDeck() const { return automixSlaveDeck.load(std::memory_order_acquire); }
 
     // Auto-DJ Regla 2 / 4: corte seco atómico en el mismo bloque de audio (RT-safe).
     void armAtomicSlamCut(int outDeckIndex, int inDeckIndex,
@@ -192,6 +205,8 @@ private:
     std::atomic<bool> loadLockEnabled { false };
     std::atomic<bool> autoplayOnLoadEnabled { true };
     std::atomic<float> currentCrossfaderVal { 0.0f };
+    std::atomic<bool> automixTransitionActive { false };
+    std::atomic<bool> automixManualXfOverride { false };
     enum class CrossfaderZone { Deck1, Center, Deck2 };
     CrossfaderZone lastCrossfaderZone { CrossfaderZone::Center };
     mutable juce::File customRecordDir;
@@ -214,7 +229,11 @@ private:
     // (cruce del crossfader al centro) o hasta reactivar Tempo Blend. Sin esto el
     // rearme por deriva volvia a alinear y arrastraba la otra bandeja al seek.
     std::atomic<bool> phaseUserOverride { false };
-    std::atomic<bool> automixPhaseAlignActive { false };
+    std::atomic<bool> automixPhaseLockActive { false };
+    std::atomic<int> automixMasterDeck { -1 };
+    std::atomic<int> automixSlaveDeck { -1 };
+    float automixAppliedNudgeVal { 0.0f };
+    int automixSilentSeekCount { 0 };
     juce::uint32 lastUserSeek1 { 0 };
     juce::uint32 lastUserSeek2 { 0 };
 

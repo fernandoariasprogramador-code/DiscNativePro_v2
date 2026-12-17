@@ -63,6 +63,27 @@ AiMixControlPanel::AiMixControlPanel(AudioEngine& engine)
     wireDurBtn(dur32Btn, 32);
     wireDurBtn(durCutBtn, 0);
 
+    curveLabel.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+    curveLabel.setJustificationType(juce::Justification::centredLeft);
+    curveLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(148, 156, 172));
+    addAndMakeVisible(curveLabel);
+
+    auto wireCurveBtn = [this](DjButton& btn, AutomixCrossfaderCurve curve) {
+        btn.setFontSize(9.0f);
+        btn.setCornerRadius(3.5f);
+        btn.onClick = [this, curve]() {
+            AudioEngine::setAutomixCrossfaderCurveSetting(curve);
+            audioEngine.getMixer().setAutomixCrossfaderCurve(curve);
+            updateCurveButtons(curve);
+            if (onCrossfaderCurveChanged)
+                onCrossfaderCurveChanged();
+        };
+        addAndMakeVisible(btn);
+    };
+    wireCurveBtn(curveSmoothBtn, AutomixCrossfaderCurve::Smooth);
+    wireCurveBtn(curveClubBtn, AutomixCrossfaderCurve::Club);
+    wireCurveBtn(curveCutBtn, AutomixCrossfaderCurve::Cut);
+
     bassLoopBtn.setFontSize(9.5f);
     bassLoopBtn.setCornerRadius(4.0f);
     bassLoopBtn.onClick = [this]() {
@@ -115,6 +136,8 @@ void AiMixControlPanel::refreshLanguage()
                        juce::dontSendNotification);
     durationLabel.setText(LanguageManager::trUtf8("DURACIÓN DE TRANSICIÓN", "TRANSITION LENGTH"),
                           juce::dontSendNotification);
+    curveLabel.setText(LanguageManager::trUtf8("CURVA CROSSFADER", "CROSSFADER CURVE"),
+                       juce::dontSendNotification);
 
     mixWindowSlider.setTooltip(LanguageManager::trUtf8(
         "Rango porcentual (20%-95%) para recalcular el punto de mezcla automático en caliente sin tocar overrides manuales",
@@ -128,6 +151,19 @@ void AiMixControlPanel::refreshLanguage()
     dur32Btn.setTooltip(LanguageManager::trUtf8("Transición extendida de 32 beats", "Extended 32-beat transition"));
     durCutBtn.setText(LanguageManager::trUtf8("CORTE", "CUT"));
     durCutBtn.setTooltip(LanguageManager::trUtf8("Corte limpio sincronizado al beat (Slam Cut)", "Beat-synced clean cut (Slam Cut)"));
+
+    curveSmoothBtn.setText("Smooth");
+    curveSmoothBtn.setTooltip(LanguageManager::trUtf8(
+        "Mezcla suave: curva progresiva ideal para transiciones largas",
+        "Smooth blend: progressive curve for long transitions"));
+    curveClubBtn.setText("Club");
+    curveClubBtn.setTooltip(LanguageManager::trUtf8(
+        "Club / Full-Center: mantiene el volumen al máximo hasta el centro sin caída de energía",
+        "Club / Full-Center: keeps full energy up to the center without volume dip"));
+    curveCutBtn.setText("Cut");
+    curveCutBtn.setTooltip(LanguageManager::trUtf8(
+        "Corte rápido: entra al 100 % en el primer 10–15 % del recorrido",
+        "Fast cut: reaches 100% within the first 10–15% of travel"));
 
     bassLoopBtn.setText(LanguageManager::trUtf8("BASE 4B", "BASS LOOP"));
     bassLoopBtn.setTooltip(LanguageManager::trUtf8(
@@ -143,6 +179,7 @@ void AiMixControlPanel::refreshLanguage()
     AudioEngine::getMixWindowPctSetting(lo, hi);
     updateWindowLabel(lo, hi);
     updateDurationButtons(AudioEngine::getAutomixTransitionBeatsSetting());
+    updateCurveButtons(audioEngine.getMixer().getAutomixCrossfaderCurve());
     updateBassLoopButton(audioEngine.isAiBaseLoopEngaged(0) || audioEngine.isAiBaseLoopEngaged(1));
 }
 
@@ -173,6 +210,24 @@ void AiMixControlPanel::updateDurationButtons(int beats)
     styleDur(durCutBtn, 0);
 }
 
+void AiMixControlPanel::updateCurveButtons(AutomixCrossfaderCurve curve)
+{
+    auto styleCurve = [curve](DjButton& btn, AutomixCrossfaderCurve target) {
+        const bool active = (curve == target);
+        btn.setCustomColours(
+            active ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.28f)
+                   : juce::Colour::fromRGB(22, 25, 34),
+            active ? UiPalette::accentBright
+                   : juce::Colour::fromRGB(148, 156, 172),
+            juce::Colours::white,
+            active ? juce::Colour::fromRGB(16, 185, 129)
+                   : juce::Colour::fromRGB(45, 50, 64));
+    };
+    styleCurve(curveSmoothBtn, AutomixCrossfaderCurve::Smooth);
+    styleCurve(curveClubBtn, AutomixCrossfaderCurve::Club);
+    styleCurve(curveCutBtn, AutomixCrossfaderCurve::Cut);
+}
+
 void AiMixControlPanel::updateBassLoopButton(bool engaged)
 {
     bassLoopBtn.setCustomColours(
@@ -200,6 +255,7 @@ void AiMixControlPanel::syncFromEngine()
     }
 
     updateDurationButtons(AudioEngine::getAutomixTransitionBeatsSetting());
+    updateCurveButtons(audioEngine.getMixer().getAutomixCrossfaderCurve());
     updateBassLoopButton(audioEngine.isAiBaseLoopEngaged(0) || audioEngine.isAiBaseLoopEngaged(1));
 }
 
@@ -214,16 +270,17 @@ void AiMixControlPanel::paint(juce::Graphics& g)
 
 void AiMixControlPanel::resized()
 {
-    auto area = getLocalBounds().reduced(8, 6);
+    auto area = getLocalBounds().reduced(8, 5);
     if (area.getHeight() < 40 || area.getWidth() < 40)
         return;
 
-    const bool compact = area.getHeight() < 120;
+    const bool compact = area.getHeight() < 138;
+    const bool showSectionLabels = area.getHeight() >= 158;
     if (!compact)
     {
         titleLabel.setVisible(true);
-        titleLabel.setBounds(area.removeFromTop(14));
-        area.removeFromTop(3);
+        titleLabel.setBounds(area.removeFromTop(13));
+        area.removeFromTop(2);
     }
     else
     {
@@ -231,12 +288,12 @@ void AiMixControlPanel::resized()
     }
 
     // Fila 1: Etiqueta + Slider de rango doble [min% - max%]
-    mixWindowLabel.setBounds(area.removeFromTop(14));
-    mixWindowSlider.setBounds(area.removeFromTop(compact ? 20 : 24));
-    area.removeFromTop(compact ? 3 : 5);
+    mixWindowLabel.setBounds(area.removeFromTop(13));
+    mixWindowSlider.setBounds(area.removeFromTop(compact ? 17 : 22));
+    area.removeFromTop(compact ? 2 : 4);
 
     // Fila inferior: BASE 4B + MEZCLAR YA
-    const int actionH = juce::jlimit(22, 28, area.getHeight() / 2);
+    const int actionH = juce::jlimit(20, 26, area.getHeight() / 3);
     auto actionRow = area.removeFromBottom(actionH);
     const int gap = 6;
     const int halfW = std::max(10, (actionRow.getWidth() - gap) / 2);
@@ -246,11 +303,11 @@ void AiMixControlPanel::resized()
 
     area.removeFromBottom(compact ? 3 : 5);
 
-    // Fila intermedia: Duración 8B / 16B / 32B / CORTE
-    if (!compact && area.getHeight() >= 34)
+    // Fila intermedia 1: Duración 8B / 16B / 32B / CORTE
+    if (showSectionLabels)
     {
         durationLabel.setVisible(true);
-        durationLabel.setBounds(area.removeFromTop(13));
+        durationLabel.setBounds(area.removeFromTop(12));
         area.removeFromTop(2);
     }
     else
@@ -258,7 +315,8 @@ void AiMixControlPanel::resized()
         durationLabel.setVisible(false);
     }
 
-    auto durRow = area.removeFromTop(juce::jlimit(18, 24, area.getHeight()));
+    const int rowH = juce::jlimit(18, 23, (area.getHeight() - (showSectionLabels ? 16 : 4)) / 2);
+    auto durRow = area.removeFromTop(rowH);
     const int btnGap = 4;
     const int bw = std::max(10, (durRow.getWidth() - btnGap * 3) / 4);
     dur8Btn.setBounds(durRow.removeFromLeft(bw));
@@ -268,4 +326,26 @@ void AiMixControlPanel::resized()
     dur32Btn.setBounds(durRow.removeFromLeft(bw));
     durRow.removeFromLeft(btnGap);
     durCutBtn.setBounds(durRow);
+
+    area.removeFromTop(compact ? 3 : 4);
+
+    // Fila intermedia 2: Curva Crossfader (Smooth / Club / Cut)
+    if (showSectionLabels && area.getHeight() >= 30)
+    {
+        curveLabel.setVisible(true);
+        curveLabel.setBounds(area.removeFromTop(12));
+        area.removeFromTop(2);
+    }
+    else
+    {
+        curveLabel.setVisible(false);
+    }
+
+    auto curveRow = area.removeFromTop(juce::jlimit(18, 23, area.getHeight()));
+    const int cbw = std::max(10, (curveRow.getWidth() - btnGap * 2) / 3);
+    curveSmoothBtn.setBounds(curveRow.removeFromLeft(cbw));
+    curveRow.removeFromLeft(btnGap);
+    curveClubBtn.setBounds(curveRow.removeFromLeft(cbw));
+    curveRow.removeFromLeft(btnGap);
+    curveCutBtn.setBounds(curveRow);
 }

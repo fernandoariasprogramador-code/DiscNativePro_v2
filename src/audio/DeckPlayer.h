@@ -45,6 +45,7 @@ public:
     // userInitiated = true cuando el salto lo pide una persona (onda, MIDI,
     // jog). El controlador de fase usa false: sus seeks no deben desarmarlo.
     void setPosition(double seconds, bool userInitiated = true);
+    bool isSeekPending() const { return seekPending.load(std::memory_order_acquire); }
     juce::uint32 getUserSeekSerial() const { return userSeekSerial.load(); }
     double getPosition() const;
     double getLengthInSeconds() const { return trackDurationSeconds.load(); }

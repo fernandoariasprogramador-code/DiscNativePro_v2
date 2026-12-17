@@ -1,4 +1,5 @@
 #include "DjMixer.h"
+#include "AutomixCrossfadeMath.h"
 #include <cmath>
 
 void ChannelStrip::prepare(double sampleRate, int blockSize)
@@ -402,11 +403,28 @@ void DjMixer::process(juce::AudioBuffer<float>& deck1Buffer,
     processTransitionFxDeck(0, deck1Buffer, numSamples, tDepth0, deck1Bpm.load());
     processTransitionFxDeck(1, deck2Buffer, numSamples, tDepth1, deck2Bpm.load());
 
-    // Crossfader calculation: constant power curve, interpolada por muestra
-    // entre el bloque anterior y este (sin peldaños de 10 ms al mover el fader).
-    float norm = (xf + 1.0f) * 0.5f; // 0.0 to 1.0
-    const float gain1Target = std::cos(norm * juce::MathConstants<float>::halfPi);
-    const float gain2Target = std::sin(norm * juce::MathConstants<float>::halfPi);
+    // Crossfader calculation: durante transición Automix IA usa curva Club/Full-Center
+    // con compensación de headroom en el centro; en modo manual conserva potencia constante intacta.
+    float gain1Target = 1.0f;
+    float gain2Target = 0.0f;
+    if (automixOrganicActive.load(std::memory_order_acquire))
+    {
+        const int outIdx = automixOutgoingDeck.load(std::memory_order_acquire);
+        const float u = (outIdx == 0)
+                            ? juce::jlimit(0.0f, 1.0f, (xf + 1.0f) * 0.5f)
+                            : juce::jlimit(0.0f, 1.0f, (1.0f - xf) * 0.5f);
+        float gOut = 1.0f;
+        float gIn  = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(u, getAutomixCrossfaderCurve(), gOut, gIn);
+        gain1Target = (outIdx == 0) ? gOut : gIn;
+        gain2Target = (outIdx == 0) ? gIn  : gOut;
+    }
+    else
+    {
+        const float norm = (xf + 1.0f) * 0.5f; // 0.0 to 1.0
+        gain1Target = std::cos(norm * juce::MathConstants<float>::halfPi);
+        gain2Target = std::sin(norm * juce::MathConstants<float>::halfPi);
+    }
     const float gain1Start = lastGain1;
     const float gain2Start = lastGain2;
 

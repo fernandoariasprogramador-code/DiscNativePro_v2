@@ -1,4 +1,5 @@
 #include "AudioEngine.h"
+#include "AutomixPhaseMath.h"
 #if JUCE_WINDOWS
 #include "MediaFoundationAudioFormat_win.h"
 #endif
@@ -37,20 +38,16 @@ bool defaultInputAndOutputShareDevice()
     return inputId == outputId;
 }
 #endif
-// P3-ter: umbrales del controlador de fase
-constexpr double phaseDeadbandSec     = 0.001; // 1 ms -> nudge liberado (convergido)
-constexpr double phaseReanchorSec     = 0.015; // 15 ms -> por encima, re-anclaje al beat
-constexpr double phaseMaxNudge        = 0.01;  // +/-1 % de pitchBend
-constexpr double phaseDriftRearmSec   = 0.025; // ~25 ms para auto re-armado estando enclavado
+// P3-ter: umbrales del controlador de fase (delegados a AutomixPhaseMath)
+constexpr double phaseDeadbandSec     = AutomixPhaseMath::kManualDeadbandSec;
+constexpr double phaseReanchorSec     = AutomixPhaseMath::kManualReanchorSec;
+constexpr double phaseMaxNudge        = AutomixPhaseMath::kManualMaxNudge;
+constexpr double phaseDriftRearmSec   = AutomixPhaseMath::kManualDriftRearmSec;
 constexpr double phaseAbortNudgeTol   = 1e-5;
 // Crossfader constante-potencia: a |x|>=0.9 el otro deck esta a ~-22 dB, o sea
 // inaudible. Solo ahi se permite un seek de alineacion (ver processPhaseAlign).
 constexpr float  phaseSilentXf        = 0.9f;
 
-// Grid del master: la alineacion significa que el beat del slave caiga donde cae
-// el del master. Con tempos iguales (caso del Tempo Blend) ambas medidas coinciden;
-// con tempos muy distintos la alineacion es transitoria por diseno y el controlador
-// la re-evalua cada bloque.
 double deckBeatInterval(const DeckPlayer& deck)
 {
     double bpm = deck.getBpm();
@@ -59,20 +56,28 @@ double deckBeatInterval(const DeckPlayer& deck)
     return interval > 0.0 ? interval : 0.5;
 }
 
-double deckPhaseSeconds(const DeckPlayer& deck, double interval)
+double deckMasterPhaseSeconds(const DeckPlayer& masterDeck, double realBeatInterval)
 {
-    double phase = std::fmod(deck.getPosition() - deck.getFirstBeatOffset(), interval);
-    if (phase < 0.0) phase += interval;
-    return phase;
+    const double origBpm = masterDeck.getOriginalBpm();
+    return AutomixPhaseMath::normalizedPhaseInRealInterval(
+        masterDeck.getPosition(), masterDeck.getFirstBeatOffset(), origBpm, realBeatInterval);
 }
 
-// Nudge proporcional al error, saturado a +/-1 % de pitch (aditivo).
-float phaseNudgeFor(double errorSec, double interval)
+double deckSlavePhaseSeconds(const DeckPlayer& slaveDeck, const DeckPlayer& masterDeck, double realBeatInterval,
+                             double& outSlaveFileBeatBpm)
 {
-    const double half = interval * 0.5;
-    if (half <= 0.0) return 0.0f;
-    const double nudge = (errorSec / half) * phaseMaxNudge;
-    return static_cast<float>(juce::jlimit(-phaseMaxNudge, phaseMaxNudge, nudge));
+    const double mOrig = masterDeck.getOriginalBpm();
+    const double sOrig = slaveDeck.getOriginalBpm();
+    outSlaveFileBeatBpm = (sOrig > 0.0 && mOrig > 0.0)
+                              ? AutomixPhaseMath::normalizeBeatGridBpmToRef(sOrig, mOrig)
+                              : sOrig;
+    return AutomixPhaseMath::normalizedPhaseInRealInterval(
+        slaveDeck.getPosition(), slaveDeck.getFirstBeatOffset(), outSlaveFileBeatBpm, realBeatInterval);
+}
+
+float phaseNudgeFor(double errorSec, double interval, bool automixMode)
+{
+    return AutomixPhaseMath::computePhaseNudge(errorSec, interval, automixMode);
 }
 } // namespace
 
@@ -90,6 +95,7 @@ namespace
     constexpr const char* mixWindowMinProperty = "automix.mixWindowMinPct";
     constexpr const char* mixWindowMaxProperty = "automix.mixWindowMaxPct";
     constexpr const char* automixTransBeatsProperty = "automix.transitionBeats";
+    constexpr const char* automixCrossfaderCurveProperty = "automix.crossfaderCurve";
     constexpr const char* waveformFpsProperty = "ui.waveformFps";
 
     // Merge sobre el settings.json existente: se respetan las demas claves
@@ -175,6 +181,30 @@ namespace
             obj->setProperty(property, value);
         file.replaceWithText(juce::JSON::toString(json));
     }
+
+    juce::String readStringSetting(const char* property, const juce::String& defaultValue)
+    {
+        auto file = AudioEngine::getSettingsFile();
+        if (!file.existsAsFile())
+            return defaultValue;
+        auto json = juce::JSON::parse(file);
+        if (!json.isObject() || !json.hasProperty(property))
+            return defaultValue;
+        return json[property].toString();
+    }
+
+    void writeStringSetting(const char* property, const juce::String& value)
+    {
+        auto file = AudioEngine::getSettingsFile();
+        juce::var json;
+        if (file.existsAsFile())
+            json = juce::JSON::parse(file);
+        if (!json.isObject())
+            json = juce::var(new juce::DynamicObject());
+        if (auto* obj = json.getDynamicObject())
+            obj->setProperty(property, value);
+        file.replaceWithText(juce::JSON::toString(json));
+    }
 }
 
 AudioEngine::AudioEngine()
@@ -211,6 +241,9 @@ AudioEngine::AudioEngine()
 
     // Salida Splitter Mono (L = Master, R = Cue) para Pioneer DDJ-200
     splitMonoOutput.store(readBoolSetting(splitMonoProperty, false));
+
+    // Curva de crossfader Automix IA (por defecto Club / Full-Center)
+    djMixer.setAutomixCrossfaderCurve(getAutomixCrossfaderCurveSetting());
 }
 
 AudioEngine::~AudioEngine()
@@ -1001,6 +1034,26 @@ void AudioEngine::setAutomixTransitionBeatsSetting(int beats)
     writeIntSetting(automixTransBeatsProperty, sanitized);
 }
 
+AutomixCrossfaderCurve AudioEngine::getAutomixCrossfaderCurveSetting()
+{
+    const auto v = readStringSetting(automixCrossfaderCurveProperty, "club").toLowerCase().trim();
+    if (v == "smooth")
+        return AutomixCrossfaderCurve::Smooth;
+    if (v == "cut")
+        return AutomixCrossfaderCurve::Cut;
+    return AutomixCrossfaderCurve::Club;
+}
+
+void AudioEngine::setAutomixCrossfaderCurveSetting(AutomixCrossfaderCurve curve)
+{
+    juce::String name = "club";
+    if (curve == AutomixCrossfaderCurve::Smooth)
+        name = "smooth";
+    else if (curve == AutomixCrossfaderCurve::Cut)
+        name = "cut";
+    writeStringSetting(automixCrossfaderCurveProperty, name);
+}
+
 int AudioEngine::getWaveformFpsSetting()
 {
     const int fps = readIntSetting(waveformFpsProperty, 30);
@@ -1012,13 +1065,24 @@ void AudioEngine::setWaveformFpsSetting(int fps)
     writeIntSetting(waveformFpsProperty, fps >= 45 ? 60 : 30);
 }
 
-void AudioEngine::setCrossfader(float val)
+void AudioEngine::setCrossfader(float val, bool fromAutomix)
 {
     val = juce::jlimit(-1.0f, 1.0f, val);
-    currentCrossfaderVal.store(val);
+    const float prevVal = currentCrossfaderVal.exchange(val);
     djMixer.setCrossfader(val);
 
-    if (tempoBlendActive.load() && deck1.isLoaded() && deck2.isLoaded())
+    if (!fromAutomix
+        && (automixTransitionActive.load(std::memory_order_acquire) || djMixer.isAutomixOrganicCurveActive())
+        && std::abs(val - prevVal) > 0.004f)
+    {
+        // Prioridad manual inmediata: ceder sin pelear contra el mouse/MIDI
+        djMixer.setAutomixOrganicCurve(false, 0);
+        automixTransitionActive.store(false, std::memory_order_release);
+        automixManualXfOverride.store(true, std::memory_order_release);
+    }
+
+    if (tempoBlendActive.load() && !automixPhaseLockActive.load(std::memory_order_acquire)
+        && deck1.isLoaded() && deck2.isLoaded())
     {
         CrossfaderZone currentZone = (val <= -0.75f) ? CrossfaderZone::Deck1
                                    : (val >=  0.75f) ? CrossfaderZone::Deck2
@@ -1052,7 +1116,7 @@ void AudioEngine::setCrossfader(float val)
 
 void AudioEngine::applyTempoBlend(float val)
 {
-    if (!tempoBlendActive.load()) return;
+    if (!tempoBlendActive.load() || automixPhaseLockActive.load(std::memory_order_acquire)) return;
     if (!deck1.isLoaded() || !deck2.isLoaded()) return;
 
     double b1 = deck1.getOriginalBpm();
@@ -1083,25 +1147,64 @@ void AudioEngine::applyTempoBlend(float val)
 // Helpers puros y testeables (P3-bis)
 double AudioEngine::wrappedPhaseError(double masterPhaseSec, double slavePhaseSec, double interval)
 {
-    if (interval <= 0.0) return 0.0;
-    double error = masterPhaseSec - slavePhaseSec;
-    if (error > interval * 0.5) error -= interval;
-    if (error < -interval * 0.5) error += interval;
-    return error;
+    return AutomixPhaseMath::wrappedPhaseError(masterPhaseSec, slavePhaseSec, interval);
 }
 
 double AudioEngine::quantizedSeekDelta(double errorSec, double interval)
 {
-    if (interval <= 0.0) return 0.0;
-    // error < 0 => slave adelantado: hay que saltar al siguiente ciclo del grid del master
-    // para caer exactamente en la fase del master. Siempre hacia delante.
-    double delta = errorSec + (errorSec < 0.0 ? interval : 0.0);
-    if (delta < 0.0) delta = 0.0;
-    return delta;
+    return AutomixPhaseMath::quantizedSeekDelta(errorSec, interval);
+}
+
+double AudioEngine::getCurrentPhaseErrorSeconds(int masterDeckIndex, int slaveDeckIndex) const
+{
+    const auto& masterDeck = (masterDeckIndex == 0) ? deck1 : deck2;
+    const auto& slaveDeck = (slaveDeckIndex == 0) ? deck1 : deck2;
+    if (!masterDeck.isLoaded() || !slaveDeck.isLoaded()
+        || masterDeck.getBpm() <= 0.0 || slaveDeck.getBpm() <= 0.0)
+    {
+        return 0.0;
+    }
+
+    const double beatInterval = deckBeatInterval(masterDeck);
+    const double masterPhase = deckMasterPhaseSeconds(masterDeck, beatInterval);
+    double slaveFileBpm = 0.0;
+    const double slavePhase = deckSlavePhaseSeconds(slaveDeck, masterDeck, beatInterval, slaveFileBpm);
+    return wrappedPhaseError(masterPhase, slavePhase, beatInterval);
+}
+
+void AudioEngine::armAutomixPhaseLock(int masterDeckIndex, int slaveDeckIndex)
+{
+    const int safeMaster = (masterDeckIndex == 0) ? 0 : 1;
+    const int safeSlave = (slaveDeckIndex == safeMaster) ? (safeMaster == 0 ? 1 : 0)
+                                                         : (slaveDeckIndex == 0 ? 0 : 1);
+    automixAppliedNudgeVal = 0.0f;
+    automixSilentSeekCount = 0;
+    automixMasterDeck.store(safeMaster, std::memory_order_release);
+    automixSlaveDeck.store(safeSlave, std::memory_order_release);
+    automixPhaseLockActive.store(true, std::memory_order_release);
+}
+
+void AudioEngine::disarmAutomixPhaseLock()
+{
+    automixPhaseLockActive.store(false, std::memory_order_release);
+    const int slaveIdx = automixSlaveDeck.exchange(-1, std::memory_order_acq_rel);
+    automixMasterDeck.store(-1, std::memory_order_release);
+    automixAppliedNudgeVal = 0.0f;
+    automixSilentSeekCount = 0;
+    // Solo liberar pitchBend en el entrante; nunca tocar el saliente
+    if (slaveIdx == 0 || slaveIdx == 1)
+        getDeck(slaveIdx).setPitchBend(0.0f);
 }
 
 void AudioEngine::armPhaseAlign(int masterDeckIndex, bool automixWithoutTempoBlend)
 {
+    if (automixWithoutTempoBlend)
+    {
+        const int safeMaster = (masterDeckIndex == 0) ? 0 : 1;
+        armAutomixPhaseLock(safeMaster, safeMaster == 0 ? 1 : 0);
+        return;
+    }
+
     phaseAlignMasterIndexVal = masterDeckIndex == 0 ? 0 : 1;
     phaseAlignState = PhaseAlignState::Settle;
     phaseAlignSettleBlocks = 0;
@@ -1109,13 +1212,14 @@ void AudioEngine::armPhaseAlign(int masterDeckIndex, bool automixWithoutTempoBle
     phaseAlignArmedFlag = true;
     phaseNudgeActiveFlag = false;
     phaseAppliedNudgeVal = 0.0f;
-    automixPhaseAlignActive.store(automixWithoutTempoBlend, std::memory_order_release);
+    lastUserSeek1 = deck1.getUserSeekSerial();
+    lastUserSeek2 = deck2.getUserSeekSerial();
     phaseUserOverride.store(false); // el cruce al centro vuelve a ceder el mando
 }
 
 void AudioEngine::disarmPhaseAlign()
 {
-    automixPhaseAlignActive.store(false, std::memory_order_release);
+    disarmAutomixPhaseLock();
     phaseAlignArmedFlag = false;
     phaseAlignState = PhaseAlignState::Idle;
     phaseNudgeActiveFlag = false;
@@ -1193,12 +1297,99 @@ void AudioEngine::processAtomicSlamCut()
 
 void AudioEngine::processPhaseAlign()
 {
-    if (!tempoBlendActive.load() && !automixPhaseAlignActive.load(std::memory_order_acquire)) return;
+    // --- Reglas 1-3 exclusivas de Automix IA: arranque t=0, Master/Slave fijo e inmutable,
+    //     sin umbrales de crossfader ni Idle, activo hasta que automixMasterDeck se pare. ---
+    if (automixPhaseLockActive.load(std::memory_order_acquire))
+    {
+        const int masterIdx = automixMasterDeck.load(std::memory_order_acquire);
+        const int slaveIdx  = automixSlaveDeck.load(std::memory_order_acquire);
+        if ((masterIdx != 0 && masterIdx != 1) || (slaveIdx != 0 && slaveIdx != 1) || masterIdx == slaveIdx)
+        {
+            disarmAutomixPhaseLock();
+            return;
+        }
+
+        auto& masterDeck = getDeck(masterIdx);
+        auto& slaveDeck  = getDeck(slaveIdx);
+
+        // Regla 3: al detenerse el plato saliente (!isPlaying), liberar pitchBend del entrante y limpiar
+        if (!masterDeck.isLoaded() || !masterDeck.isPlaying())
+        {
+            automixPhaseLockActive.store(false, std::memory_order_release);
+            automixMasterDeck.store(-1, std::memory_order_release);
+            automixSlaveDeck.store(-1, std::memory_order_release);
+            automixAppliedNudgeVal = 0.0f;
+            automixSilentSeekCount = 0;
+            slaveDeck.setPitchBend(0.0f);
+            return;
+        }
+
+        if (!slaveDeck.isLoaded() || !slaveDeck.isPlaying())
+            return;
+
+        if (masterDeck.isScratching() || slaveDeck.isScratching())
+            return;
+
+        // Excepción: pitch clampeado o BPM faltante -> liberar bend sin forzar lock ni tocar saliente
+        if (slaveDeck.isPitchClamped() || masterDeck.getBpm() <= 0.0 || slaveDeck.getBpm() <= 0.0)
+        {
+            if (std::abs(automixAppliedNudgeVal) > 1e-6f || std::abs(slaveDeck.getPitchBend()) > 1e-6f)
+            {
+                slaveDeck.setPitchBend(0.0f);
+                automixAppliedNudgeVal = 0.0f;
+            }
+            return;
+        }
+
+        // Esperar este único bloque si aún hay un seek pendiente (applyPendingSeek corre en getNextAudioBlock)
+        if (masterDeck.isSeekPending() || slaveDeck.isSeekPending())
+            return;
+
+        const double beatInterval = deckBeatInterval(masterDeck);
+        const double masterPhase  = deckMasterPhaseSeconds(masterDeck, beatInterval);
+        double slaveFileBpm = 0.0;
+        const double slavePhase   = deckSlavePhaseSeconds(slaveDeck, masterDeck, beatInterval, slaveFileBpm);
+        const double error        = wrappedPhaseError(masterPhase, slavePhase, beatInterval);
+        const double errorAbs     = std::abs(error);
+
+        // Seek silencioso exacto mientras slaveDeck siga inaudible en el lado del master (PreAligning)
+        const float xf = currentCrossfaderVal.load(std::memory_order_acquire);
+        const bool slaveInaudible = (slaveIdx == 0) ? (xf >= phaseSilentXf) : (xf <= -phaseSilentXf);
+        if (slaveInaudible && errorAbs > AutomixPhaseMath::kAutomixSilentReanchorSec && automixSilentSeekCount < 6)
+        {
+            if (std::abs(automixAppliedNudgeVal) > 1e-7f)
+            {
+                slaveDeck.setPitchBend(0.0f);
+                automixAppliedNudgeVal = 0.0f;
+            }
+            const double deltaReal = quantizedSeekDelta(error, beatInterval);
+            if (deltaReal > 0.0)
+            {
+                const double scaleToFile = (slaveFileBpm > 0.0 && beatInterval > 0.0)
+                                               ? ((60.0 / slaveFileBpm) / beatInterval)
+                                               : 1.0;
+                slaveDeck.seekRelative(deltaReal * scaleToFile, false);
+            }
+            ++automixSilentSeekCount;
+            return;
+        }
+
+        // Lazo continuo bloque a bloque hasta !masterDeck.isPlaying(), sin Idle ni inversión Master/Slave,
+        // con zona muerta + amortiguación suave cerca de 0 ms para evitar vibración.
+        const float nudge = AutomixPhaseMath::computePhaseNudge(error, beatInterval, true);
+        if (std::abs(static_cast<double>(nudge) - static_cast<double>(automixAppliedNudgeVal)) > 1e-7
+            || std::abs(static_cast<double>(slaveDeck.getPitchBend()) - static_cast<double>(nudge)) > 1e-6)
+        {
+            slaveDeck.setPitchBend(nudge);
+            automixAppliedNudgeVal = nudge;
+        }
+        return;
+    }
+
+    // --- Modo manual (Tempo Blend) intacto ---
+    if (!tempoBlendActive.load()) return;
     if (!deck1.isLoaded() || !deck2.isLoaded()) return;
 
-    // P3 sobre P5: el BPM y el offset llegan del worker de analisis. Hasta que
-    // ambos decks los tengan, el grid caeria al fallback de 120 BPM y el
-    // controlador podria seekear/nudgear sobre un compas equivocado.
     if (deck1.getBpm() <= 0.0 || deck2.getBpm() <= 0.0) return;
 
     if (phaseAlignState == PhaseAlignState::Idle && phaseAlignArmedFlag)
@@ -1208,8 +1399,6 @@ void AudioEngine::processPhaseAlign()
         phaseAlignSeekCount = 0;
     }
 
-    // Opcion A: si el fader esta aparcado en un lado, el master es la bandeja
-    // que suena. Asi el seek (cuando toque) cae siempre en la muteada.
     const float xf = currentCrossfaderVal.load();
     const int masterIdx = (std::abs(xf) >= phaseSilentXf)
                               ? ((xf < 0.0f) ? 0 : 1)
@@ -1218,14 +1407,8 @@ void AudioEngine::processPhaseAlign()
     auto& masterDeck = getDeck(masterIdx);
     auto& slaveDeck  = getDeck(slaveIdx);
 
-    // Un seek solo es aceptable si la bandeja a mover NO se oye. Si suena, la
-    // fase se corrige con nudge (bend <=1 %), nunca con un salto audible.
     const bool slaveInaudible = (slaveIdx == 0) ? (xf >= phaseSilentXf) : (xf <= -phaseSilentXf);
 
-    // Intervencion manual del transporte: si el usuario mueve una bandeja (onda,
-    // MIDI, jog), el controlador se desarma. Antes el rearme por deriva (>25 ms)
-    // volvia a alinear y seekeaba la OTRA bandeja al mismo instante, asi que un
-    // arrastre en la mitad izquierda movia las dos.
     const juce::uint32 s1 = deck1.getUserSeekSerial();
     const juce::uint32 s2 = deck2.getUserSeekSerial();
     if (s1 != lastUserSeek1 || s2 != lastUserSeek2)
@@ -1247,8 +1430,8 @@ void AudioEngine::processPhaseAlign()
 
     if (!masterDeck.isPlaying() || !slaveDeck.isPlaying()) return;
     if (masterDeck.isScratching() || slaveDeck.isScratching()) return;
+    if (masterDeck.isSeekPending() || slaveDeck.isSeekPending()) return;
 
-    // Abortar por intervencion del usuario: comparar getPitchBend() con el ultimo nudge escrito por el controlador
     if (phaseNudgeActiveFlag)
     {
         const float pb = slaveDeck.getPitchBend();
@@ -1265,21 +1448,15 @@ void AudioEngine::processPhaseAlign()
     }
 
     const double beatInterval = deckBeatInterval(masterDeck);
-    const double masterPhase  = deckPhaseSeconds(masterDeck, beatInterval);
-    const double slavePhase   = deckPhaseSeconds(slaveDeck,  beatInterval);
+    const double masterPhase  = deckMasterPhaseSeconds(masterDeck, beatInterval);
+    double slaveFileBpm = 0.0;
+    const double slavePhase   = deckSlavePhaseSeconds(slaveDeck, masterDeck, beatInterval, slaveFileBpm);
     const double error        = wrappedPhaseError(masterPhase, slavePhase, beatInterval);
     const double errorAbs     = std::abs(error);
 
-    // Auto re-armado si la deriva supera ~25 ms estando enclavado (Idle).
-    // Desactivado mientras el usuario mande (seek manual): su intervencion no
-    // se revierte sola.
     if (phaseAlignState == PhaseAlignState::Idle && phaseAlignArmedFlag == false
         && !phaseUserOverride.load())
     {
-        // P85: si el pitch quedó clampeado (diferencia de BPM fuera del rango),
-        // la fase nunca converge y el re-armado en bucle seekearía la bandeja
-        // muda eternamente (su onda salta sin parar). Sin pitch alcanzable no
-        // hay alineación posible: no re-armar.
         if (errorAbs > phaseDriftRearmSec
             && !masterDeck.isPitchClamped() && !slaveDeck.isPitchClamped())
         {
@@ -1310,7 +1487,6 @@ void AudioEngine::processPhaseAlign()
 
     if (phaseAlignState == PhaseAlignState::Measure)
     {
-        // Convergido
         if (errorAbs < phaseDeadbandSec)
         {
             if (phaseNudgeActiveFlag || std::abs(slaveDeck.getPitchBend()) > 1e-6f)
@@ -1325,10 +1501,6 @@ void AudioEngine::processPhaseAlign()
             return;
         }
 
-        // Desfase grande (>15 ms): UN seek por iteracion, SOLO si la bandeja
-        // esta muteada (inaudible). Si suena, cae al nudge de abajo.
-        // P85: con pitch clampeado el re-anclaje no converge; decae a nudge
-        // en vez de saltar la bandeja muda en bucle.
         if (errorAbs > phaseReanchorSec && slaveInaudible
             && !masterDeck.isPitchClamped() && !slaveDeck.isPitchClamped())
         {
@@ -1351,27 +1523,27 @@ void AudioEngine::processPhaseAlign()
                 phaseAppliedNudgeVal = 0.0f;
                 phaseNudgeActiveFlag = false;
             }
-            const double delta = quantizedSeekDelta(error, beatInterval);
-            if (delta > 0.0)
-                slaveDeck.seekRelative(delta, false); // seek del controlador, no del usuario
+            const double deltaReal = quantizedSeekDelta(error, beatInterval);
+            if (deltaReal > 0.0)
+            {
+                const double scaleToFile = (slaveFileBpm > 0.0 && beatInterval > 0.0)
+                                               ? ((60.0 / slaveFileBpm) / beatInterval)
+                                               : 1.0;
+                slaveDeck.seekRelative(deltaReal * scaleToFile, false);
+            }
             ++phaseAlignSeekCount;
             phaseAlignState = PhaseAlignState::Settle;
             phaseAlignSettleBlocks = 0;
             return;
         }
 
-        // Nudge aditivo <=1 %: correccion sin salto. Se aplica siempre que no
-        // se haya seekeado, incluidos los desfases grandes de una bandeja que
-        // suena (el seek ahi seria audible).
-        float nudge = phaseNudgeFor(error, beatInterval);
-        nudge = static_cast<float>(juce::jlimit(-phaseMaxNudge, phaseMaxNudge, (double)nudge));
+        const float nudge = phaseNudgeFor(error, beatInterval, false);
         if (std::abs((double)nudge - (double)phaseAppliedNudgeVal) > 1e-7)
         {
             slaveDeck.setPitchBend(nudge);
             phaseAppliedNudgeVal = nudge;
         }
         phaseNudgeActiveFlag = std::abs((double)nudge) > 1e-7;
-        // seguir midiendo - stay in Measure
         return;
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include "AutomixBpmScorer.h"
 #include <functional>
 #include <vector>
 
@@ -93,6 +94,8 @@ struct ScoredTrackCandidate
 {
     int score { 0 };
     int originalIndex { 0 };
+    AutomixBpmTier bpmTier { AutomixBpmTier::FallbackIncompatible };
+    double bpmAbsDeltaPct { 1.0 };
     CandidateTrackInfo item;
 };
 
@@ -180,14 +183,17 @@ public:
         const CurrentTrackContext& context,
         const std::vector<CandidateTrackInfo>& candidates,
         bool excludeRecent = true,
-        bool enforceMinDuration60s = true);
+        bool enforceMinDuration60s = true,
+        bool strictAutomixBpmTiers = false,
+        double pitchRangePct = 10.0);
 
-    // Ordenamiento encadenado greedy (Camelot, AudioEngine::normalizeBpmTo, curva de
+    // Ordenamiento encadenado greedy (niveles BPM x1 > x2/÷2, Camelot, curva de
     // energía y valoración rating) para listas de Automix ya analizadas.
     static std::vector<ScoredTrackCandidate> orderCandidatesChain(
         const CurrentTrackContext& initialContext,
         const std::vector<CandidateTrackInfo>& candidates,
-        bool excludeRecent = false);
+        bool excludeRecent = false,
+        double pitchRangePct = 10.0);
 
     // Helper to resolve whether a recommendation matches any track in local library
     static void resolveLocalMatches(std::vector<AIRecommendation>& recs,

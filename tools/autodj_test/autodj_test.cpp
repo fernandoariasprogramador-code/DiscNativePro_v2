@@ -2,7 +2,10 @@
 #include <juce_core/juce_core.h>
 #include "audio/TrackStructureAnalyzer.h"
 #include "audio/AutomixTransitionEngine.h"
+#include "audio/AutomixPhaseMath.h"
+#include "audio/AutomixCrossfadeMath.h"
 #include "services/PortableCacheManager.h"
+#include "services/AutomixBpmScorer.h"
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -432,6 +435,214 @@ int main()
         const auto pCut = AutomixTransitionEngine::planTransition(a, bBeat, 10.0f, recCut);
         check(pCut.type == AutomixTransitionType::SlamCut,
               "AutomixPlan: preferredBeats=0 triggers SlamCut mode");
+
+        // ---------------------------------------------------------------------
+        // 5. Prioridad estricta BPM Automix: x1 > x1 amplio > x2/÷2, descartar x4/÷4
+        // ---------------------------------------------------------------------
+        struct TestCand
+        {
+            juce::String name;
+            double bpm { 0.0 };
+            int score { 0 };
+            AutomixBpmTier bpmTier { AutomixBpmTier::FallbackIncompatible };
+            double bpmAbsDeltaPct { 1.0 };
+        };
+
+        auto rankPool = [](double refBpm, std::vector<TestCand> pool, double pitchRangePct = 10.0)
+        {
+            std::vector<TestCand> filtered;
+            for (auto& c : pool)
+            {
+                const auto m = classifyAutomixBpmMatch(c.bpm, refBpm, pitchRangePct);
+                if (m.isQuadrupleMultiple)
+                    continue;
+                c.bpmTier = m.tier;
+                c.bpmAbsDeltaPct = m.absDeltaPct;
+                filtered.push_back(c);
+            }
+            sortAutomixScoredByTierAndScore(filtered);
+            return filtered;
+        };
+
+        const double ref128 = 128.0;
+        const auto r1 = rankPool(ref128, {
+            { "half64_perfectKey", 64.0, 200 },
+            { "double256_perfectKey", 256.0, 195 },
+            { "quadDown32", 32.0, 300 },
+            { "quadUp512", 512.0, 300 },
+            { "direct126", 126.0, 40 },
+            { "wide115", 115.0, 150 }
+        });
+        check(!r1.empty() && r1.front().name == "direct126"
+              && r1.front().bpmTier == AutomixBpmTier::DirectX1Preferred,
+              "AutomixScorer: 126 BPM (x1) beats 64/256 BPM even when half/double has higher score");
+
+        bool hasQuad = false;
+        for (const auto& item : r1)
+            if (item.name == "quadDown32" || item.name == "quadUp512")
+                hasQuad = true;
+        check(!hasQuad, "AutomixScorer: x4 and /4 candidates are never selected");
+
+        // Retirar x1 directo -> Nivel 2 (x1 amplio <= ±12%) gana sobre Nivel 3 (x2/÷2)
+        const auto r2 = rankPool(ref128, {
+            { "half64_perfectKey", 64.0, 200 },
+            { "wide115", 115.0, 40 }
+        });
+        check(!r2.empty() && r2.front().name == "wide115"
+              && r2.front().bpmTier == AutomixBpmTier::DirectX1Wide,
+              "AutomixScorer: falls back to wide x1 (<=12%) before half/double");
+
+        // Retirar Niveles 1 y 2 -> cae ordenadamente a Nivel 3 (x2/÷2)
+        const auto r3 = rankPool(ref128, {
+            { "far90", 90.0, 120 },
+            { "half64", 64.0, 50 }
+        });
+        check(!r3.empty() && r3.front().name == "half64"
+              && r3.front().bpmTier == AutomixBpmTier::HalfDoubleX2,
+              "AutomixScorer: falls back to Tier 3 (x2/÷2) when no x1 candidates exist");
+
+        // AutomixTransitionPlan también descarta x4 / ÷4
+        AutomixTrackInfo b32 = bBeat;
+        b32.bpm = 32.0;
+        const auto pQuad = AutomixTransitionEngine::planTransition(a128, b32, 10.0f);
+        check(pQuad.forceCut && pQuad.type == AutomixTransitionType::SlamCut,
+              "AutomixPlan: 32 vs 128 BPM (/4) forces SlamCut and never pitch-matches");
+
+        // ---------------------------------------------------------------------
+        // 6. Phase Lock rápido Automix (< 1 s para desfase 45 ms) + sin deriva x/BPM
+        // ---------------------------------------------------------------------
+        const double realInt = 60.0 / 128.0;
+        const double pA_128 = AutomixPhaseMath::normalizedPhaseInRealInterval(16.0 * (60.0 / 128.0), 0.0, 128.0, realInt);
+        const double pB_125 = AutomixPhaseMath::normalizedPhaseInRealInterval(16.0 * (60.0 / 125.0), 0.0, 125.0, realInt);
+        const double diffCross = std::abs(AutomixPhaseMath::wrappedPhaseError(pA_128, pB_125, realInt));
+        check(diffCross < 1e-6,
+              "AutomixPhaseMath: normalized file beat phase avoids drift when origBpm A != origBpm B");
+
+        double errorSec = 0.048; // +48 ms de desfase inicial en banda audible
+        const double dtBlock = 512.0 / 44100.0;
+        double simTime = 0.0;
+        bool convergedUnder1s = false;
+        float finalReleasedBend = 1.0f;
+        bool exceeded5Pct = false;
+        bool oscillatedAfterLock = false;
+
+        for (int step = 0; step < 200; ++step)
+        {
+            const float nudge = AutomixPhaseMath::computePhaseNudge(errorSec, realInt, true);
+            if (std::abs(nudge) > 0.050001f)
+                exceeded5Pct = true;
+
+            if (!convergedUnder1s && std::abs(errorSec) < 0.002 && std::abs(nudge) < 1e-6f)
+            {
+                convergedUnder1s = (simTime < 1.0);
+                finalReleasedBend = nudge;
+            }
+            else if (convergedUnder1s)
+            {
+                if (std::abs(nudge) > 1e-6f || std::abs(errorSec) >= 0.002)
+                    oscillatedAfterLock = true;
+            }
+
+            errorSec -= static_cast<double>(nudge) * dtBlock;
+            simTime += dtBlock;
+        }
+        check(!exceeded5Pct && convergedUnder1s && std::abs(finalReleasedBend) < 1e-6f && !oscillatedAfterLock,
+              "AutomixPhaseMath: 48 ms error converges < 2 ms in < 1 s via +/-5% nudge and releases to 0.0");
+
+        const float manualPartial = AutomixPhaseMath::computePhaseNudge(0.08, realInt, false);
+        const float manualClamp = AutomixPhaseMath::computePhaseNudge(realInt * 0.5, realInt, false);
+        check(manualPartial > 0.0f && manualPartial <= 0.01f + 1e-6f
+              && std::abs(manualClamp - 0.01f) < 1e-6f,
+              "AutomixPhaseMath: manual mode preserves +/-1% max nudge");
+
+        // ---------------------------------------------------------------------
+        // 7. Curva orgánica Club/Full-Center + Smart Bass-Swap al downbeat
+        // ---------------------------------------------------------------------
+        float gOut0 = 0.0f, gIn0 = 1.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.0f, gOut0, gIn0);
+        float gOut1 = 1.0f, gIn1 = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(1.0f, gOut1, gIn1);
+        check(std::abs(gOut0 - 1.0f) < 1e-5f && std::abs(gIn0) < 1e-5f
+              && std::abs(gOut1) < 1e-5f && std::abs(gIn1 - 1.0f) < 1e-5f,
+              "AutomixCrossfadeMath: endpoints match standard 0/1 gains (zero click)");
+
+        float gOutP1 = 0.0f, gInP1 = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.30f, gOutP1, gInP1);
+        const float rmsSumP1 = std::sqrt(gOutP1 * gOutP1 + gInP1 * gInP1);
+        float gOutCtr = 0.0f, gInCtr = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.50f, gOutCtr, gInCtr);
+        const float rmsSumCtr = std::sqrt(gOutCtr * gOutCtr + gInCtr * gInCtr);
+        check(rmsSumP1 >= 0.99f && gOutP1 >= 0.80f && rmsSumCtr >= 1.02f && rmsSumCtr <= 1.22f,
+              "AutomixCrossfadeMath: full-center holds energy in Phase 1 and caps center headroom");
+
+        float gOutEnd = 1.0f, gInEnd = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.85f, gOutEnd, gInEnd);
+        check(gInEnd >= 0.96f && gOutEnd < 0.25f && gOutEnd > 0.05f,
+              "AutomixCrossfadeMath: Phase 3 holds B near 100% while A decays smoothly");
+
+        // Downbeat central en mezcla de 16 y 32 beats (@ 120 BPM, beatSec = 0.5s, offset = 0)
+        const double db16 = AutomixCrossfadeMath::computeCentralDownbeatSec(20.0, 0.0, 0.5, 16.0);
+        const double db32 = AutomixCrossfadeMath::computeCentralDownbeatSec(20.0, 0.0, 0.5, 32.0);
+        check(std::abs(db16 - 24.0) < 1e-6 && std::abs(db32 - 28.0) < 1e-6,
+              "AutomixCrossfadeMath: Smart Bass-Swap snaps to central downbeat (beat 8 / beat 16)");
+
+        float lowA = 0.0f, lowB = 0.0f;
+        AutomixCrossfadeMath::computeSmartBassSwapLowKnobs(23.5, db16, 0.75, lowA, lowB);
+        const bool beforeOk = (std::abs(lowA - 0.5f) < 1e-5f && std::abs(lowB - 0.40625f) < 1e-5f);
+        AutomixCrossfadeMath::computeSmartBassSwapLowKnobs(24.375, db16, 0.75, lowA, lowB);
+        const bool midOk = (std::abs(lowA - lowB) < 1e-5f);
+        AutomixCrossfadeMath::computeSmartBassSwapLowKnobs(25.0, db16, 0.75, lowA, lowB);
+        const bool afterOk = (std::abs(lowA - 0.40625f) < 1e-5f && std::abs(lowB - 0.5f) < 1e-5f);
+        check(beforeOk && midOk && afterOk,
+              "AutomixCrossfadeMath: Bass-Swap sweeps -15 dB <-> 0 dB cleanly across central downbeat");
+
+        // ---------------------------------------------------------------------
+        // 8. 3 curvas seleccionables de Crossfader (Smooth / Club / Cut)
+        // ---------------------------------------------------------------------
+        float sOut = 0.0f, sIn = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.50f, AutomixCrossfaderCurve::Smooth, sOut, sIn);
+        check(std::abs(sOut - 0.707106f) < 1e-3f && std::abs(sIn - 0.707106f) < 1e-3f,
+              "AutomixCrossfadeCurve::Smooth maintains constant power at center (~0.707)");
+
+        float cOut = 0.0f, cIn = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.15f, AutomixCrossfaderCurve::Cut, cOut, cIn);
+        float cOutHold = 0.0f, cInHold = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.85f, AutomixCrossfaderCurve::Cut, cOutHold, cInHold);
+        float cOutLate = 0.0f, cInLate = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(0.97f, AutomixCrossfaderCurve::Cut, cOutLate, cInLate);
+        check(std::abs(cOut - cIn) < 1e-5f && cIn >= 0.75f
+              && std::abs(cOutHold - cInHold) < 1e-5f && cOutHold >= 0.75f
+              && cInLate >= 0.96f && cOutLate < 0.25f,
+              "AutomixCrossfadeCurve::Cut hits full incoming within 15% and cuts outgoing in last 15%");
+
+        // ---------------------------------------------------------------------
+        // 9. Amortiguación continua sin Idle ni vibración +/- cerca de 0 ms
+        // ---------------------------------------------------------------------
+        const float deadNudgePos = AutomixPhaseMath::computePhaseNudge(0.0011, realInt, true);
+        const float deadNudgeNeg = AutomixPhaseMath::computePhaseNudge(-0.0011, realInt, true);
+        const float softEdgePos  = AutomixPhaseMath::computePhaseNudge(0.0015, realInt, true);
+        const float signAheadNeg = AutomixPhaseMath::computePhaseNudge(-0.025, realInt, true);
+        check(std::abs(deadNudgePos) < 1e-7f && std::abs(deadNudgeNeg) < 1e-7f
+              && softEdgePos > 0.0f && softEdgePos <= 0.032f
+              && signAheadNeg < -0.049f,
+              "AutomixPhaseMath: deadband zero-chatter and smooth proportional damping near 0 ms");
+
+        // Simular deriva continua (+0.8 ms/s) sin desconectar a Idle ni invertir signo
+        double driftErr = 0.0;
+        double maxAbsDrift = 0.0;
+        int signFlips = 0;
+        float prevN = 0.0f;
+        for (int b = 0; b < 400; ++b)
+        {
+            const float n = AutomixPhaseMath::computePhaseNudge(driftErr, realInt, true);
+            if ((prevN > 1e-5f && n < -1e-5f) || (prevN < -1e-5f && n > 1e-5f))
+                ++signFlips;
+            prevN = n;
+            driftErr += 0.0008 * dtBlock - static_cast<double>(n) * dtBlock;
+            maxAbsDrift = std::max(maxAbsDrift, std::abs(driftErr));
+        }
+        check(maxAbsDrift < 0.003 && signFlips == 0,
+              "AutomixPhaseMath: continuous lock tracks drift < 3 ms with zero sign chatter");
     }
 
     tempRoot.deleteRecursively();
