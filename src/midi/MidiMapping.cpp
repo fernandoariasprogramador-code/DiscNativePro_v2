@@ -82,6 +82,81 @@ const std::vector<const char*>& getDenonClearedActions()
     };
     return ids;
 }
+
+// Tabla específica para Pioneer DDJ-200 (2×4 pads completos en Ch 8/10, CFX/Crossfader/Master Cue/Transition FX en Ch 7)
+const std::vector<ProfileBinding>& getDdj200Table()
+{
+    static const std::vector<ProfileBinding> table = {
+        // Deck 1 (Canal 1)
+        { "deck1_play",          MidiMessageType::NoteOn,    1, 11 },
+        { "deck1_cue",           MidiMessageType::NoteOn,    1, 12 },
+        { "deck1_sync",          MidiMessageType::NoteOn,    1, 88 },
+        { "deck1_range",         MidiMessageType::NoteOn,    1, 96 },
+        { "deck1_pad_mode_next", MidiMessageType::NoteOn,    1, 88 },
+        { "deck1_tempo",         MidiMessageType::PitchBend, 1, 0 },
+        { "deck1_jog_ring",      MidiMessageType::CC,        1, 33 },
+        { "deck1_jog_platter",   MidiMessageType::CC,        1, 34 },
+        { "mixer_fader_d1",      MidiMessageType::CC,        1, 19 },
+        { "eq_high_d1",          MidiMessageType::CC,        1, 7 },
+        { "eq_mid_d1",           MidiMessageType::CC,        1, 11 },
+        { "eq_low_d1",           MidiMessageType::CC,        1, 15 },
+        { "mixer_cue_d1",        MidiMessageType::NoteOn,    1, 84 },
+        // Deck 2 (Canal 2)
+        { "deck2_play",          MidiMessageType::NoteOn,    2, 11 },
+        { "deck2_cue",           MidiMessageType::NoteOn,    2, 12 },
+        { "deck2_sync",          MidiMessageType::NoteOn,    2, 88 },
+        { "deck2_range",         MidiMessageType::NoteOn,    2, 96 },
+        { "deck2_pad_mode_next", MidiMessageType::NoteOn,    2, 88 },
+        { "deck2_tempo",         MidiMessageType::PitchBend, 2, 0 },
+        { "deck2_jog_ring",      MidiMessageType::CC,        2, 33 },
+        { "deck2_jog_platter",   MidiMessageType::CC,        2, 34 },
+        { "mixer_fader_d2",      MidiMessageType::CC,        2, 19 },
+        { "eq_high_d2",          MidiMessageType::CC,        2, 7 },
+        { "eq_mid_d2",           MidiMessageType::CC,        2, 11 },
+        { "eq_low_d2",           MidiMessageType::CC,        2, 15 },
+        { "mixer_cue_d2",        MidiMessageType::NoteOn,    2, 84 },
+        // Mixer / Global (Canal 7)
+        { "eq_filter_d1",        MidiMessageType::CC,        7, 23 },
+        { "eq_filter_d2",        MidiMessageType::CC,        7, 24 },
+        { "mixer_crossfader",    MidiMessageType::CC,        7, 31 },
+        { "mixer_cue_master",    MidiMessageType::NoteOn,    7, 99 },
+        { "mixer_transition_fx", MidiMessageType::NoteOn,    7, 118 },
+        { "mixer_phrase_sync",   MidiMessageType::NoteOn,    7, 90 },
+        // Pads 1-8 Deck 1 (Canal 8, notas 0..7)
+        { "pad_hotcue1_d1",      MidiMessageType::NoteOn,    8, 0 },
+        { "pad_hotcue2_d1",      MidiMessageType::NoteOn,    8, 1 },
+        { "pad_hotcue3_d1",      MidiMessageType::NoteOn,    8, 2 },
+        { "pad_hotcue4_d1",      MidiMessageType::NoteOn,    8, 3 },
+        { "pad_hotcue5_d1",      MidiMessageType::NoteOn,    8, 4 },
+        { "pad_hotcue6_d1",      MidiMessageType::NoteOn,    8, 5 },
+        { "pad_hotcue7_d1",      MidiMessageType::NoteOn,    8, 6 },
+        { "pad_hotcue8_d1",      MidiMessageType::NoteOn,    8, 7 },
+        // Pads 1-8 Deck 2 (Canal 10, notas 0..7)
+        { "pad_hotcue1_d2",      MidiMessageType::NoteOn,   10, 0 },
+        { "pad_hotcue2_d2",      MidiMessageType::NoteOn,   10, 1 },
+        { "pad_hotcue3_d2",      MidiMessageType::NoteOn,   10, 2 },
+        { "pad_hotcue4_d2",      MidiMessageType::NoteOn,   10, 3 },
+        { "pad_hotcue5_d2",      MidiMessageType::NoteOn,   10, 4 },
+        { "pad_hotcue6_d2",      MidiMessageType::NoteOn,   10, 5 },
+        { "pad_hotcue7_d2",      MidiMessageType::NoteOn,   10, 6 },
+        { "pad_hotcue8_d2",      MidiMessageType::NoteOn,   10, 7 }
+    };
+    return table;
+}
+
+// Acciones que la DDJ-200 no tiene como controles fijos dedicados (los pads 5-8
+// están en Ch 8/10 notas 4-7 y los modos de pad se conmutan por software/Shift+Sync)
+const std::vector<const char*>& getDdj200ClearedActions()
+{
+    static const std::vector<const char*> ids = {
+        "eq_gain_d1", "eq_gain_d2",
+        "mixer_phones_vol", "mixer_phones_mix", "mixer_master_vol",
+        "pad_jumpback_d1", "pad_jumpfwd_d1", "pad_roll_d1", "pad_slip_d1",
+        "pad_jumpback_d2", "pad_jumpfwd_d2", "pad_roll_d2", "pad_slip_d2",
+        "browser_rotate", "browser_push", "browser_load_d1", "browser_load_d2"
+    };
+    return ids;
+}
 }
 
 MidiMappingManager::MidiMappingManager()
@@ -124,6 +199,9 @@ void MidiMappingManager::initialiseDefaultDefinitions()
     add("deck1_play", "Play / Pause", "Play / Pause", MidiActionCategory::Transport, 0, MidiMessageType::NoteOn, 1, 11);
     add("deck1_cue", "Cue", "Cue", MidiActionCategory::Transport, 0, MidiMessageType::NoteOn, 1, 12);
     add("deck1_sync", "Sync Tempo", "Sync Tempo", MidiActionCategory::Transport, 0, MidiMessageType::NoteOn, 1, 88);
+    add("deck1_pad_mode_next", "Siguiente Modo Pads (Shift+Sync)", "Next Pad Mode (Shift+Sync)", MidiActionCategory::Pads, 0, MidiMessageType::None, 0, -1);
+    actions.back().requiresShift = true;
+    actions.back().factoryRequiresShift = true;
     add("deck1_range", "KeyLock / Rango Pitch", "KeyLock / Pitch Range", MidiActionCategory::Transport, 0, MidiMessageType::NoteOn, 1, 96);
     add("deck1_keyshift_up", "Key Shift +1 (Deck 1)", "Key Shift +1 (Deck 1)", MidiActionCategory::Transport, 0, MidiMessageType::NoteOn, 1, 97);
     add("deck1_keyshift_down", "Key Shift -1 (Deck 1)", "Key Shift -1 (Deck 1)", MidiActionCategory::Transport, 0, MidiMessageType::NoteOn, 1, 98);
@@ -138,6 +216,9 @@ void MidiMappingManager::initialiseDefaultDefinitions()
     add("deck2_play", "Play / Pause", "Play / Pause", MidiActionCategory::Transport, 1, MidiMessageType::NoteOn, 2, 11);
     add("deck2_cue", "Cue", "Cue", MidiActionCategory::Transport, 1, MidiMessageType::NoteOn, 2, 12);
     add("deck2_sync", "Sync Tempo", "Sync Tempo", MidiActionCategory::Transport, 1, MidiMessageType::NoteOn, 2, 88);
+    add("deck2_pad_mode_next", "Siguiente Modo Pads (Shift+Sync)", "Next Pad Mode (Shift+Sync)", MidiActionCategory::Pads, 1, MidiMessageType::None, 0, -1);
+    actions.back().requiresShift = true;
+    actions.back().factoryRequiresShift = true;
     add("deck2_range", "KeyLock / Rango Pitch", "KeyLock / Pitch Range", MidiActionCategory::Transport, 1, MidiMessageType::NoteOn, 2, 96);
     add("deck2_keyshift_up", "Key Shift +1 (Deck 2)", "Key Shift +1 (Deck 2)", MidiActionCategory::Transport, 1, MidiMessageType::NoteOn, 2, 97);
     add("deck2_keyshift_down", "Key Shift -1 (Deck 2)", "Key Shift -1 (Deck 2)", MidiActionCategory::Transport, 1, MidiMessageType::NoteOn, 2, 98);
@@ -184,6 +265,12 @@ void MidiMappingManager::initialiseDefaultDefinitions()
     add("mixer_phones_mix", "Mezcla Cue/Master Auriculares", "Headphones Cue/Master Mix", MidiActionCategory::Mixer, -1, MidiMessageType::CC, 7, 37);
     add("mixer_cue_d1", "Preescucha Auriculares (PFL 1)", "Headphone Cue (PFL 1)", MidiActionCategory::Mixer, 0, MidiMessageType::NoteOn, 1, 84);
     add("mixer_cue_d2", "Preescucha Auriculares (PFL 2)", "Headphone Cue (PFL 2)", MidiActionCategory::Mixer, 1, MidiMessageType::NoteOn, 2, 84);
+    add("mixer_cue_master", "Preescucha Auriculares Master", "Headphone Master Cue", MidiActionCategory::Mixer, -1, MidiMessageType::None, 0, -1);
+    add("mixer_transition_fx", "Transition FX ON/OFF", "Transition FX ON/OFF", MidiActionCategory::Mixer, -1, MidiMessageType::None, 0, -1);
+    add("mixer_phrase_sync", "Phrase Sync (Shift+Transition FX)", "Phrase Sync (Shift+Transition FX)", MidiActionCategory::Mixer, -1, MidiMessageType::None, 0, -1);
+    actions.back().requiresShift = true;
+    actions.back().factoryRequiresShift = true;
+    add("mixer_ai_hook", "Enganche IA Loop 4 Beats", "AI Auto-Hook 4-Beat Loop", MidiActionCategory::Mixer, -1, MidiMessageType::None, 0, -1);
 
     // -------------------------------------------------------------------------
     // 4. ECUALIZADOR Y FILTROS
@@ -223,12 +310,14 @@ void MidiMappingManager::initialiseDefaultDefinitions()
             (juce::String("Hot Cue ") + juce::String(i) + " (Deck 1)").toRawUTF8(),
             MidiActionCategory::Pads, 0, MidiMessageType::NoteOn, 8, i - 5);
         actions.back().requiresShift = true;
+        actions.back().factoryRequiresShift = true;
 
         add("pad_hotcue" + juce::String(i) + "_d2",
             (juce::String("Hot Cue ") + juce::String(i) + " (Deck 2)").toRawUTF8(),
             (juce::String("Hot Cue ") + juce::String(i) + " (Deck 2)").toRawUTF8(),
             MidiActionCategory::Pads, 1, MidiMessageType::NoteOn, 9, i - 5);
         actions.back().requiresShift = true;
+        actions.back().factoryRequiresShift = true;
     }
 
     // P15: performance (beat jump usa el size selector de la UI; roll es hold)
@@ -442,6 +531,17 @@ MidiBinding MidiMappingManager::resolveDefaultBinding(MidiControllerFamily famil
             return { MidiMessageType::CC, 7, 5 };
     }
 
+    if (family == MidiControllerFamily::PioneerDDJ200)
+    {
+        for (const auto& e : getDdj200Table())
+            if (actionId == e.actionId)
+                return MidiBinding { e.type, e.channel, e.number };
+
+        for (const auto* clearedId : getDdj200ClearedActions())
+            if (actionId == clearedId)
+                return MidiBinding {};
+    }
+
     if (family == MidiControllerFamily::DenonMC)
     {
         for (const auto& e : getDenonTable())
@@ -465,7 +565,7 @@ MidiBinding MidiMappingManager::resolveDefaultBinding(MidiControllerFamily famil
 // usuario la capture con Learn si su firmware la expone.
 MidiBinding MidiMappingManager::resolveDefaultShiftBinding(MidiControllerFamily family) const
 {
-    if (family == MidiControllerFamily::PioneerDDJ)
+    if (isPioneerFamily(family))
         return { MidiMessageType::NoteOn, 0, 63 };
 
     return {};
@@ -479,7 +579,19 @@ void MidiMappingManager::applyProfileDefaultsInternal(MidiControllerFamily famil
         const bool untouched = (a.binding == a.defaultBinding);
         a.defaultBinding = resolveDefaultBinding(family, a.id);
         if (untouched)
+        {
             a.binding = a.defaultBinding;
+            if (family == MidiControllerFamily::PioneerDDJ200
+                && a.id.startsWith("pad_hotcue")
+                && (a.id.contains("5_") || a.id.contains("6_") || a.id.contains("7_") || a.id.contains("8_")))
+            {
+                a.requiresShift = false;
+            }
+            else
+            {
+                a.requiresShift = a.factoryRequiresShift;
+            }
+        }
     }
 
     // F4: SHIFT por defecto según la familia, salvo que el usuario lo haya

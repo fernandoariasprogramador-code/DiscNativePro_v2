@@ -15,6 +15,9 @@ MidiControllerFamily MidiControllerProfile::detect(const juce::StringArray& devi
             || lower.contains("mc7000"))
             return MidiControllerFamily::DenonMC;
 
+        if (lower.contains("ddj-200") || lower.contains("ddj200"))
+            return MidiControllerFamily::PioneerDDJ200;
+
         if (lower.contains("pioneer") || lower.contains("ddj"))
             return MidiControllerFamily::PioneerDDJ;
     }
@@ -26,18 +29,20 @@ juce::String MidiControllerProfile::toString(MidiControllerFamily family)
 {
     switch (family)
     {
-        case MidiControllerFamily::PioneerDDJ: return "pioneer";
-        case MidiControllerFamily::DenonMC:    return "denon";
+        case MidiControllerFamily::PioneerDDJ:    return "pioneer";
+        case MidiControllerFamily::PioneerDDJ200: return "pioneer_ddj200";
+        case MidiControllerFamily::DenonMC:       return "denon";
         case MidiControllerFamily::Generic:
-        default:                              return "generic";
+        default:                                 return "generic";
     }
 }
 
 MidiControllerFamily MidiControllerProfile::fromString(const juce::String& text)
 {
     const auto lower = text.toLowerCase();
-    if (lower == "pioneer") return MidiControllerFamily::PioneerDDJ;
-    if (lower == "denon")   return MidiControllerFamily::DenonMC;
+    if (lower == "pioneer_ddj200") return MidiControllerFamily::PioneerDDJ200;
+    if (lower == "pioneer")        return MidiControllerFamily::PioneerDDJ;
+    if (lower == "denon")          return MidiControllerFamily::DenonMC;
     return MidiControllerFamily::Generic;
 }
 
@@ -45,10 +50,11 @@ juce::String MidiControllerProfile::getNameEs(MidiControllerFamily family)
 {
     switch (family)
     {
-        case MidiControllerFamily::PioneerDDJ: return "Pioneer DDJ";
-        case MidiControllerFamily::DenonMC:    return "Denon MC";
+        case MidiControllerFamily::PioneerDDJ:    return "Pioneer DDJ";
+        case MidiControllerFamily::PioneerDDJ200: return "Pioneer DDJ-200";
+        case MidiControllerFamily::DenonMC:       return "Denon MC";
         case MidiControllerFamily::Generic:
-        default:                              return "Genérica";
+        default:                                 return "Genérica";
     }
 }
 
@@ -56,9 +62,10 @@ juce::String MidiControllerProfile::getNameEn(MidiControllerFamily family)
 {
     switch (family)
     {
-        case MidiControllerFamily::PioneerDDJ: return "Pioneer DDJ";
-        case MidiControllerFamily::DenonMC:    return "Denon MC";
+        case MidiControllerFamily::PioneerDDJ:    return "Pioneer DDJ";
+        case MidiControllerFamily::PioneerDDJ200: return "Pioneer DDJ-200";
+        case MidiControllerFamily::DenonMC:       return "Denon MC";
         case MidiControllerFamily::Generic:
-        default:                              return "Generic";
+        default:                                 return "Generic";
     }
 }

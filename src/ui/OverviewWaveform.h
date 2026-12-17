@@ -11,6 +11,7 @@ public:
     ~OverviewWaveform() override;
 
     void setAccentColour(juce::Colour c) { accent = c; repaint(); }
+    void setVerticalMode(bool vertical) { verticalMode = vertical; repaint(); }
 
     // Progreso de video YouTube (reloj virtual de DeckComponent).
     // dur <= 0 desactiva el modo video.
@@ -34,12 +35,13 @@ public:
     void updateWaveform();
 
 private:
-    void seekToMouse(float mouseX);
+    void seekToMouse(juce::Point<float> pos);
     bool isVideoProgressActive() const { return videoModeActive && videoDur > 0.0; }
 
     DeckPlayer& deck;
     juce::Colour accent;
     int deckIdx { 0 }; // 0 = Deck 1, 1 = Deck 2 (tema de waveform propio)
+    bool verticalMode { false };
 
     std::vector<float> peaksLow;
     std::vector<float> peaksMid;

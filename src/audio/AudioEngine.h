@@ -88,6 +88,13 @@ public:
     // One-shot pitch match: deckIndex takes the current BPM of the other deck.
     // Returns false when the sync is not applicable (other deck unloaded / invalid BPM).
     bool syncDeckTo(int deckIndex);
+    // Pioneer DDJ-200 Phrase Sync (SHIFT + TRANSITION FX): BPM + fase + barra de frase.
+    bool phraseSyncDeckTo(int deckIndex);
+    // Enganche Automático IA: activa un loop de 4 tiempos sobre una base del tema entrante.
+    bool engageAiBaseLoop(int incomingDeckIndex);
+    void releaseAiBaseLoop(int incomingDeckIndex);
+    bool isAiBaseLoopEngaged(int deckIndex) const;
+
     void setCrossfader(float val);
     void applyTempoBlend(float crossfaderVal);
 
@@ -102,7 +109,15 @@ public:
 
     // Marca el cruce de zona como pendiente; el controlador por bloque lo consume
     // y decide nudge / re-anclaje. masterDeckIndex: 0 = deck1, 1 = deck2.
-    void armPhaseAlign(int masterDeckIndex);
+    void armPhaseAlign(int masterDeckIndex, bool automixWithoutTempoBlend = false);
+    void disarmPhaseAlign();
+
+    // Auto-DJ Regla 2 / 4: corte seco atómico en el mismo bloque de audio (RT-safe).
+    void armAtomicSlamCut(int outDeckIndex, int inDeckIndex,
+                          double triggerAtOutSec, double inStartSec,
+                          float targetCrossfader);
+    void cancelAtomicSlamCut();
+    bool consumeAtomicSlamCutCompleted();
 
     static double normalizeBpmTo(double bpm, double referenceBpm);
 
@@ -116,6 +131,9 @@ public:
     int getCueChannelPair() const       { return cueChannelPair.load(); }
     int getNumActiveOutputChannels() const { return currentNumOutputChannels.load(); }
     bool is4ChannelOutputAvailable() const { return currentNumOutputChannels.load() >= 4; }
+    // Salida Splitter Mono (L = Master mono, R = Cue mono) para cable splitter DDJ-200
+    void setSplitMonoOutput(bool enabled);
+    bool isSplitMonoOutput() const { return splitMonoOutput.load(); }
 
     // Pitch / Tempo Range
     void setPitchRange(float range) {
@@ -157,6 +175,8 @@ private:
     std::atomic<int> currentNumOutputChannels { 2 };
     std::atomic<int> masterChannelPair { 0 }; // Pair 0 = Ch 1-2 (Master RCA on DDJ-SB2)
     std::atomic<int> cueChannelPair { 1 };    // Pair 1 = Ch 3-4 (Headphones on DDJ-SB2)
+    std::atomic<bool> splitMonoOutput { false };
+    std::array<std::atomic<bool>, 2> aiHookActive {};
 
     std::atomic<bool> tempoBlendActive { false };
     std::atomic<bool> previewActive { false }; // P45: deck de previsualización
@@ -185,10 +205,21 @@ private:
     // (cruce del crossfader al centro) o hasta reactivar Tempo Blend. Sin esto el
     // rearme por deriva volvia a alinear y arrastraba la otra bandeja al seek.
     std::atomic<bool> phaseUserOverride { false };
+    std::atomic<bool> automixPhaseAlignActive { false };
     juce::uint32 lastUserSeek1 { 0 };
     juce::uint32 lastUserSeek2 { 0 };
 
+    // Auto-DJ Slam Cut atómico (lock-free, hilo de mensajes -> hilo de audio)
+    std::atomic<bool> slamCutArmed { false };
+    std::atomic<bool> slamCutCompleted { false };
+    std::atomic<int> slamCutOutDeck { 0 };
+    std::atomic<int> slamCutInDeck { 1 };
+    std::atomic<double> slamCutTriggerSec { 0.0 };
+    std::atomic<double> slamCutInStartSec { 0.0 };
+    std::atomic<float> slamCutTargetXf { 1.0f };
+
     void processPhaseAlign();
+    void processAtomicSlamCut();
 
     // Abre el dispositivo por defecto intentando 2 entradas + 4 salidas (mic);
     // si el dispositivo no tiene entradas, cae a solo salida. Actualiza

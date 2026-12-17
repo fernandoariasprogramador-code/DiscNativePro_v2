@@ -1,3 +1,5 @@
+#pragma once
+
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "DjButton.h"
 #include "../services/LanguageManager.h"
@@ -17,16 +19,26 @@ public:
     void languageChanged() override;
     void refreshLanguage();
 
+    enum class LayoutMode : int
+    {
+        TwoDecks = 0,
+        Waves = 1,
+        Ddj200 = 2
+    };
+
     void setRecordingState(bool recording, double elapsedSeconds = 0.0);
     bool isRecordingActive() const { return isRecording; }
     void setFxActive(bool active);
     void setSmpActive(bool active);
     void setWavesActive(bool active);
+    void setLayoutMode(LayoutMode mode);
+    LayoutMode getLayoutMode() const { return currentLayoutMode; }
 
     std::function<void()> onRecClicked;
     std::function<void()> onFxClicked;
     std::function<void()> onSmpClicked;
     std::function<void()> onWavesClicked;
+    std::function<void(LayoutMode)> onLayoutModeChanged;
     std::function<void()> onSettingsClicked;
     std::function<void()> onFullscreenClicked;
 
@@ -39,6 +51,7 @@ private:
     DjButton recButton;
     DjButton fxButton;
     DjButton smpButton;
+    DjButton ddj200Button;
 
     // Center logo (bounds del logo calculadas en resized() para que no se
     // separe del texto del título)
@@ -54,6 +67,7 @@ private:
 
     bool isRecording { false };
     bool isWavesActive { false };
+    LayoutMode currentLayoutMode { LayoutMode::TwoDecks };
     double currentRecSeconds { 0.0 };
     juce::String timeString;
     juce::String memoryString;

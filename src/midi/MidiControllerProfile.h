@@ -9,8 +9,15 @@ enum class MidiControllerFamily
 {
     Generic,
     PioneerDDJ,
+    PioneerDDJ200,
     DenonMC
 };
+
+inline bool isPioneerFamily(MidiControllerFamily family)
+{
+    return family == MidiControllerFamily::PioneerDDJ
+        || family == MidiControllerFamily::PioneerDDJ200;
+}
 
 // Valores brutos (CC / notas) de la familia Denon MC (MC3000 / MC2000).
 // Fuente: preset oficial de Mixxx "Denon MC3000.midi.xml".

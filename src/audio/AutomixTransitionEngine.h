@@ -1,0 +1,128 @@
+#pragma once
+
+#include "TrackStructureAnalyzer.h"
+#include "KeyDetector.h"
+#include <functional>
+
+class AudioEngine;
+
+struct AutomixTransitionRecipe
+{
+    juce::String type; // "", "eq_swap_16", "eq_swap_32", "slam_cut", "intro_layer"
+    bool useStems { false };
+};
+
+struct AutomixTrackInfo
+{
+    double duration { 0.0 };
+    double bpm { 0.0 };
+    double firstBeatOffset { 0.0 };
+    juce::String key;
+    bool hasVocalActivity { false };
+    TrackStructureResult structure;
+};
+
+enum class AutomixTransitionType
+{
+    EqSwap16,
+    EqSwap32,
+    IntroLayer,
+    SlamCut
+};
+
+enum class AutomixMixPointMode
+{
+    MidTrack = 0,  // Mitad del tema (~40-60%, tras el primer coro)
+    FullTrack = 1  // Tema completo (~65-85%, tras el último coro)
+};
+
+struct AutomixTransitionPlan
+{
+    AutomixTransitionType type { AutomixTransitionType::EqSwap16 };
+    double mixOutSeconds { 0.0 };      // Punto de disparo en la pista saliente A
+    double mixInSeconds { 0.0 };       // Punto de arranque en la pista entrante B
+    double transitionBeats { 16.0 };   // Duración en beats (o 2 beats pre-echo)
+    float deckAPitchPercent { 0.0f };  // Regla 4: siempre 0.0f
+    float deckBPitchPercent { 0.0f };  // Ajuste calculado para B o 0.0f si forceCut
+    bool forceCut { false };           // Regla 4: ajuste requerido excede ±10% (o rango del deck)
+    bool useEchoTail { false };        // Regla 2: remate Echo 1/2 beat en A (2 beats antes del corte)
+    bool useVocalStemDuck { false };   // Atenuar stem vocal de A durante cruce vocal
+    bool valid { false };
+};
+
+/**
+ * Máquina de estados de transición inteligente para Auto-DJ (Reglas 1–5).
+ * Se ejecuta en el hilo de mensajes (timer) y controla el audio exclusivamente
+ * a través de interfaces atómicas/lock-free de AudioEngine/DeckPlayer/DjMixer.
+ */
+class AutomixTransitionEngine
+{
+public:
+    static constexpr float kMaxAutomixPitchRangePercent = 10.0f;
+
+    explicit AutomixTransitionEngine(AudioEngine& engine);
+    ~AutomixTransitionEngine();
+
+    // Planificador determinístico puro (testeable sin hardware de audio)
+    static AutomixTransitionPlan planTransition(const AutomixTrackInfo& trackA,
+                                                const AutomixTrackInfo& trackB,
+                                                float deckBPitchRange = kMaxAutomixPitchRangePercent,
+                                                const AutomixTransitionRecipe& aiRecipe = {},
+                                                AutomixMixPointMode mixPointMode = AutomixMixPointMode::MidTrack);
+
+    // Persistencia de modo de mezcla Auto-DJ en settings.json ("automix.mixPointMode")
+    static AutomixMixPointMode getMixPointModeSetting();
+    static void setMixPointModeSetting(AutomixMixPointMode mode);
+
+    // Inicia monitoreo de A para transicionar hacia B (precargado en inDeckIdx)
+    void startMonitoring(int outDeckIdx, int inDeckIdx, const AutomixTransitionRecipe& aiRecipe = {});
+
+    // Cancela cualquier transición activa y restaura controles a neutro
+    void stop();
+
+    // Tick periódico desde el hilo de mensajes (~30 Hz)
+    void update();
+
+    bool isActive() const { return state != State::Idle; }
+    bool isTransitioning() const { return state == State::PreEchoSlamCut || state == State::Crossfading; }
+    int getOutDeckIndex() const { return outDeck; }
+    int getInDeckIndex() const { return inDeck; }
+    const AutomixTransitionPlan& getActivePlan() const { return activePlan; }
+
+    std::function<void(int newActiveDeckIdx)> onTransitionComplete;
+
+private:
+    enum class State
+    {
+        Idle,
+        MonitoringOutDeck,
+        PreEchoSlamCut,
+        Crossfading
+    };
+
+    AutomixTrackInfo buildTrackInfoForDeck(int deckIndex) const;
+    void refreshPlanForMonitoring();
+    void applyPreCueForIncomingDeck();
+    void restoreNeutralState(int deckIdx);
+    void finishTransition();
+
+    AudioEngine& audioEngine;
+    State state { State::Idle };
+    int outDeck { 0 };
+    int inDeck { 1 };
+    AutomixTransitionRecipe currentRecipe;
+    AutomixTransitionPlan activePlan;
+
+    // Estado para detectar si BPM/estructura del deck entrante llegó de forma asíncrona
+    double lastInBpmObserved { 0.0 };
+    bool lastInStructureObserved { false };
+    bool preCueApplied { false };
+
+    // Estado de la transición en curso
+    juce::uint32 transitionStartMs { 0 };
+    double transitionDurationSec { 8.0 };
+    float startCrossfader { -1.0f };
+    float targetCrossfader { 1.0f };
+    bool echoArmedOnOutDeck { false };
+    bool stemActivatedOnOutDeck { false };
+};

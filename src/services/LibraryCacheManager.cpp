@@ -135,8 +135,8 @@ bool LibraryCacheManager::getTrack(const juce::File& file, CachedTrackMetadata& 
     auto it = cache.find(path);
     if (it != cache.end())
     {
-        // Check if file has changed on disk
-        if (it->second.lastModifiedTime == modTime && it->second.fileSizeBytes == fileSize)
+        // Check if file has changed on disk (tolerancia ±2 s para compatibilidad FAT32/exFAT)
+        if (std::abs(it->second.lastModifiedTime - modTime) <= 2000 && it->second.fileSizeBytes == fileSize)
         {
             outMeta = it->second;
             return true;
@@ -179,6 +179,17 @@ void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMe
                 updated.autoCues = existing->second.autoCues;
                 updated.autoCuesVersion = existing->second.autoCuesVersion;
                 updated.magicOn = existing->second.magicOn;
+            }
+            if (updated.analysisVersion == 0)
+            {
+                updated.analysisVersion = existing->second.analysisVersion;
+                updated.introType = existing->second.introType;
+                updated.mixInSeconds = existing->second.mixInSeconds;
+                updated.mixOutSeconds = existing->second.mixOutSeconds;
+                updated.mixOutMidSeconds = existing->second.mixOutMidSeconds;
+                updated.mixOutFullSeconds = existing->second.mixOutFullSeconds;
+                updated.noMixZones = existing->second.noMixZones;
+                updated.energyProfile = existing->second.energyProfile;
             }
         }
         cache[path] = std::move(updated);
@@ -465,6 +476,40 @@ void LibraryCacheManager::updateAutoCues(const juce::File& file, const std::arra
     requestSave(); // A3
 }
 
+void LibraryCacheManager::updateTrackStructureAnalysis(const juce::File& file, const TrackStructureResult& result, double duration)
+{
+    if (!result.valid || result.analysisVersion <= 0)
+        return;
+
+    const auto path = file.getFullPathName();
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(path);
+        if (it == cache.end())
+        {
+            CachedTrackMetadata meta;
+            meta.title = file.getFileNameWithoutExtension();
+            meta.duration = duration;
+            meta.lastModifiedTime = file.getLastModificationTime().toMilliseconds();
+            meta.fileSizeBytes = file.getSize();
+            it = cache.emplace(path, std::move(meta)).first;
+        }
+        if (duration > 0.0 && it->second.duration <= 0.0)
+            it->second.duration = duration;
+        it->second.analysisVersion = result.analysisVersion;
+        it->second.introType = result.introType;
+        it->second.mixInSeconds = result.mixInSeconds;
+        it->second.mixOutSeconds = result.mixOutSeconds;
+        it->second.mixOutMidSeconds = result.mixOutMidSeconds;
+        it->second.mixOutFullSeconds = result.mixOutFullSeconds;
+        it->second.noMixZones = result.noMixZones;
+        it->second.energyProfile = result.energyProfile;
+        isDirty = true;
+    }
+
+    requestSave();
+}
+
 void LibraryCacheManager::loadCache()
 {
     auto file = getCacheFile();
@@ -495,31 +540,34 @@ void LibraryCacheManager::loadCache()
             auto* itemObj = val.getDynamicObject();
             if (itemObj != nullptr)
             {
-                CachedTrackMetadata meta;
-                meta.title = itemObj->getProperty("title").toString();
-                meta.artist = itemObj->getProperty("artist").toString();
-                meta.album = itemObj->getProperty("album").toString();
-                meta.duration = static_cast<double>(itemObj->getProperty("duration"));
-                meta.bpm = static_cast<double>(itemObj->getProperty("bpm"));
-                meta.key = itemObj->getProperty("key").toString();
-                meta.rating = juce::jlimit(0, 5, static_cast<int>(itemObj->getProperty("rating")));
-                meta.lastModifiedTime = static_cast<juce::int64>(itemObj->getProperty("modTime"));
-                meta.fileSizeBytes = static_cast<juce::int64>(itemObj->getProperty("size"));
-                meta.gridBpm = static_cast<double>(itemObj->getProperty("gridBpm"));
-                meta.gridFirstBeatOffset = static_cast<double>(itemObj->getProperty("gridOffset"));
-                if (auto* hcArr = itemObj->getProperty("hotCues").getArray())
-                {
-                    // F1: las cachés viejas de 4 cues cargan y completan con 0.
-                    for (int i = 0; i < 8 && i < (int)hcArr->size(); ++i)
-                        meta.hotCues[static_cast<size_t>(i)] = static_cast<double>((*hcArr)[i]);
-                }
-                meta.stemsStatus = itemObj->getProperty("stemsStatus").toString();
-                meta.stemsDir = normalizeStemsDir(itemObj->getProperty("stemsDir").toString());
                 const auto finiteNumber = [](const juce::var& value)
                 {
                     return (value.isInt() || value.isInt64() || value.isDouble())
                         && std::isfinite(static_cast<double>(value));
                 };
+                CachedTrackMetadata meta;
+                meta.title = itemObj->getProperty("title").toString();
+                meta.artist = itemObj->getProperty("artist").toString();
+                meta.album = itemObj->getProperty("album").toString();
+                meta.duration = finiteNumber(itemObj->getProperty("duration")) ? static_cast<double>(itemObj->getProperty("duration")) : 0.0;
+                meta.bpm = finiteNumber(itemObj->getProperty("bpm")) ? static_cast<double>(itemObj->getProperty("bpm")) : 0.0;
+                meta.key = itemObj->getProperty("key").toString();
+                meta.rating = juce::jlimit(0, 5, static_cast<int>(itemObj->getProperty("rating")));
+                meta.lastModifiedTime = static_cast<juce::int64>(itemObj->getProperty("modTime"));
+                meta.fileSizeBytes = static_cast<juce::int64>(itemObj->getProperty("size"));
+                meta.gridBpm = finiteNumber(itemObj->getProperty("gridBpm")) ? static_cast<double>(itemObj->getProperty("gridBpm")) : 0.0;
+                meta.gridFirstBeatOffset = finiteNumber(itemObj->getProperty("gridOffset")) ? static_cast<double>(itemObj->getProperty("gridOffset")) : 0.0;
+                if (auto* hcArr = itemObj->getProperty("hotCues").getArray())
+                {
+                    // F1: las cachés viejas de 4 cues cargan y completan con 0.
+                    for (int i = 0; i < 8 && i < (int)hcArr->size(); ++i)
+                    {
+                        const double hc = finiteNumber((*hcArr)[i]) ? static_cast<double>((*hcArr)[i]) : 0.0;
+                        meta.hotCues[static_cast<size_t>(i)] = hc;
+                    }
+                }
+                meta.stemsStatus = itemObj->getProperty("stemsStatus").toString();
+                meta.stemsDir = normalizeStemsDir(itemObj->getProperty("stemsDir").toString());
                 const auto& version = itemObj->getProperty("sectionsVersion");
                 const auto& sectionsBpm = itemObj->getProperty("sectionsBpm");
                 const auto& sectionsOffset = itemObj->getProperty("sectionsOffset");
@@ -665,6 +713,87 @@ void LibraryCacheManager::loadCache()
                 if (magic.isBool())
                     meta.magicOn = static_cast<bool>(magic);
 
+                // Auto-DJ: análisis estructural validado defensivamente
+                const auto& analysisVer = itemObj->getProperty("analysisVersion");
+                if ((analysisVer.isInt() || analysisVer.isInt64())
+                    && static_cast<juce::int64>(analysisVer) == TrackStructureAnalyzer::version)
+                {
+                    const auto introStr = itemObj->getProperty("introType").toString();
+                    const auto& mixInVar = itemObj->getProperty("mixInSeconds");
+                    const auto& mixOutVar = itemObj->getProperty("mixOutSeconds");
+                    if (isValidIntroType(introStr) && finiteNumber(mixInVar) && finiteNumber(mixOutVar))
+                    {
+                        TrackStructureResult st;
+                        st.analysisVersion = TrackStructureAnalyzer::version;
+                        st.introType = introStr;
+                        st.mixInSeconds = static_cast<double>(mixInVar);
+                        st.mixOutSeconds = static_cast<double>(mixOutVar);
+                        const auto& mixOutMidVar = itemObj->getProperty("mixOutMidSeconds");
+                        const auto& mixOutFullVar = itemObj->getProperty("mixOutFullSeconds");
+                        st.mixOutMidSeconds = finiteNumber(mixOutMidVar) ? static_cast<double>(mixOutMidVar) : st.mixOutSeconds;
+                        st.mixOutFullSeconds = finiteNumber(mixOutFullVar) ? static_cast<double>(mixOutFullVar) : st.mixOutSeconds;
+
+                        bool zonesOk = true;
+                        if (auto* nmArr = itemObj->getProperty("noMixZones").getArray())
+                        {
+                            for (const auto& zv : *nmArr)
+                            {
+                                auto* zo = zv.getDynamicObject();
+                                if (zo == nullptr || !finiteNumber(zo->getProperty("start")) || !finiteNumber(zo->getProperty("end")))
+                                {
+                                    zonesOk = false;
+                                    break;
+                                }
+                                NoMixZone z { static_cast<double>(zo->getProperty("start")),
+                                              static_cast<double>(zo->getProperty("end")) };
+                                if (z.start < 0.0 || z.start >= z.end)
+                                {
+                                    zonesOk = false;
+                                    break;
+                                }
+                                st.noMixZones.push_back(z);
+                            }
+                        }
+
+                        bool energyOk = true;
+                        if (auto* epArr = itemObj->getProperty("energyProfile").getArray())
+                        {
+                            if (epArr->size() <= 4096)
+                            {
+                                st.energyProfile.reserve(static_cast<size_t>(epArr->size()));
+                                for (const auto& ev : *epArr)
+                                {
+                                    if (!finiteNumber(ev))
+                                    {
+                                        energyOk = false;
+                                        break;
+                                    }
+                                    const double eVal = static_cast<double>(ev);
+                                    if (eVal < 0.0 || eVal > 1.0)
+                                    {
+                                        energyOk = false;
+                                        break;
+                                    }
+                                    st.energyProfile.push_back(static_cast<float>(eVal));
+                                }
+                            }
+                        }
+
+                        st.valid = zonesOk && energyOk;
+                        if (isValidTrackStructure(st, meta.duration))
+                        {
+                            meta.analysisVersion = st.analysisVersion;
+                            meta.introType = st.introType;
+                            meta.mixInSeconds = st.mixInSeconds;
+                            meta.mixOutSeconds = st.mixOutSeconds;
+                            meta.mixOutMidSeconds = st.mixOutMidSeconds;
+                            meta.mixOutFullSeconds = st.mixOutFullSeconds;
+                            meta.noMixZones = std::move(st.noMixZones);
+                            meta.energyProfile = std::move(st.energyProfile);
+                        }
+                    }
+                }
+
                 cache[path] = meta;
             }
         }
@@ -750,6 +879,31 @@ void LibraryCacheManager::saveCache()
             itemObj->setProperty("autoCuesVersion", meta.autoCuesVersion);
         }
         itemObj->setProperty("magicOn", meta.magicOn);
+
+        if (meta.analysisVersion > 0)
+        {
+            itemObj->setProperty("analysisVersion", meta.analysisVersion);
+            itemObj->setProperty("introType", meta.introType);
+            itemObj->setProperty("mixInSeconds", meta.mixInSeconds);
+            itemObj->setProperty("mixOutSeconds", meta.mixOutSeconds);
+            itemObj->setProperty("mixOutMidSeconds", meta.mixOutMidSeconds);
+            itemObj->setProperty("mixOutFullSeconds", meta.mixOutFullSeconds);
+
+            juce::Array<juce::var> nmArr;
+            for (const auto& z : meta.noMixZones)
+            {
+                auto zo = std::make_unique<juce::DynamicObject>();
+                zo->setProperty("start", z.start);
+                zo->setProperty("end", z.end);
+                nmArr.add(juce::var(zo.release()));
+            }
+            itemObj->setProperty("noMixZones", nmArr);
+
+            juce::Array<juce::var> epArr;
+            for (float e : meta.energyProfile)
+                epArr.add(e);
+            itemObj->setProperty("energyProfile", epArr);
+        }
 
         rootObj->setProperty(path, juce::var(itemObj.release()));
     }

@@ -113,6 +113,8 @@ target_sources(DiscNativePro
         src/audio/TrackSection.h
         src/audio/SectionAnalyzer.h
         src/audio/SectionAnalyzer.cpp
+        src/audio/TrackStructureAnalyzer.h
+        src/audio/TrackStructureAnalyzer.cpp
         src/audio/DynamicBeatgrid.h
         src/audio/KeyDetector.h
         src/audio/KeyDetector.cpp
@@ -124,6 +126,9 @@ target_sources(DiscNativePro
         src/audio/SamplerBank.cpp
         src/audio/AudioEngine.h
         src/audio/AudioEngine.cpp
+        src/audio/AutomixTransitionEngine.h
+        src/audio/AutomixTransitionEngine.cpp
+        src/audio/AutomixTransitionPlan.cpp
         src/audio/AudioRecorder.h
         src/audio/AudioRecorder.cpp
         src/audio/BroadcastService.h
@@ -170,8 +175,13 @@ target_sources(DiscNativePro
         src/services/InstallContext.cpp
         src/services/UsbDriveScanner.h
         src/services/UsbDriveScanner.cpp
+        src/services/CachedTrackMetadata.h
         src/services/LibraryCacheManager.h
         src/services/LibraryCacheManager.cpp
+        src/services/PortableCacheManager.h
+        src/services/PortableCacheManager.cpp
+        src/services/FolderCacheStore.h
+        src/services/FolderCacheStore.cpp
         src/services/PlaylistStore.h
         src/services/PlaylistStore.cpp
         src/services/StemSeparationService.h
@@ -189,6 +199,8 @@ target_sources(DiscNativePro
         src/services/QrCodeDjService.cpp
         src/ui/TopBarComponent.h
         src/ui/TopBarComponent.cpp
+        src/ui/Ddj200ConsoleComponent.h
+        src/ui/Ddj200ConsoleComponent.cpp
         src/ui/BpmFormat.h
         src/ui/DjKnob.h
         src/ui/VuMeter.h
@@ -635,4 +647,32 @@ if(UNIX AND NOT APPLE)
     set(CPACK_DEBIAN_PACKAGE_DEPENDS "libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, libasound2, libjack-jackd2-0 | libjack0, libfreetype6, libcurl4, libx11-6, libxcomposite1, libxcursor1, libxext6, libxinerama1, libxrandr2, libxrender1, libglu1-mesa, libgl1")
     set(CPACK_DEBIAN_FILE_NAME "DEB-DEFAULT")
     include(CPack)
+endif()
+
+# -----------------------------------------------------------------------------
+# Headless Auto-DJ & Portable Cache verification harness
+# -----------------------------------------------------------------------------
+option(DISCNATIVEPRO_BUILD_TESTS "Build headless Auto-DJ & PortableCache test harness" ON)
+if(DISCNATIVEPRO_BUILD_TESTS)
+    juce_add_console_app(autodj_test PRODUCT_NAME "autodj_test")
+    target_sources(autodj_test PRIVATE
+        tools/autodj_test/autodj_test.cpp
+        tools/autodj_test/compilationtime.cpp
+        src/audio/TrackStructureAnalyzer.cpp
+        src/audio/SectionAnalyzer.cpp
+        src/audio/KeyDetector.cpp
+        src/audio/AutomixTransitionPlan.cpp
+        src/services/PortableCacheManager.cpp
+    )
+    target_include_directories(autodj_test PRIVATE src)
+    target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0)
+    target_link_libraries(autodj_test PRIVATE
+        juce::juce_audio_basics
+        juce::juce_audio_formats
+        juce::juce_core
+        juce::juce_dsp
+        juce::juce_graphics
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+    )
 endif()

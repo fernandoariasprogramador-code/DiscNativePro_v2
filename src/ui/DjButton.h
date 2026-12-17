@@ -8,7 +8,7 @@ class DjButton : public juce::Button
 {
 public:
     DjButton(const juce::String& buttonName = {})
-        : Button(buttonName)
+        : Button(buttonName), buttonText(buttonName)
     {
     }
 

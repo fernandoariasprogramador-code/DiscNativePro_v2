@@ -1,4 +1,6 @@
 #include "AsyncFolderScanner.h"
+#include "PortableCacheManager.h"
+#include "FolderCacheStore.h"
 #include "../ui/DeckComponent.h"
 #include "../audio/KeyDetector.h"
 
@@ -59,11 +61,18 @@ void AsyncFolderScanner::run()
     if (!rootToScan.isDirectory() || threadShouldExit() || cancelRequested.load())
         return;
 
+    // Solo precargar caché portable si rootToScan pertenece a un volumen externo/USB
+    const juce::File externalRoot = PortableCacheManager::getInstance().resolveExternalVolumeRoot(rootToScan);
+    if (externalRoot.isDirectory())
+        PortableCacheManager::getInstance().preloadVolume(externalRoot);
+
     scanDirectoryRecursive(rootToScan, rootToScan, rootBaseTag, scanId);
 
     if (!threadShouldExit() && !cancelRequested.load() && scanId == currentScanId.load())
     {
         flushBatch(scanId, true);
+        if (externalRoot.isDirectory())
+            PortableCacheManager::getInstance().flushVolume(externalRoot);
         LibraryCacheManager::getInstance().saveCache();
     }
 }
@@ -140,9 +149,10 @@ bool AsyncFolderScanner::processAudioFile(const juce::File& file, const juce::Fi
 
     // Folder tag formatting relative to root
     auto parentDir = file.getParentDirectory();
+    const juce::String effectiveRootTag = baseFolderTag.isNotEmpty() ? baseFolderTag : rootDir.getFullPathName();
     if (parentDir == rootDir)
     {
-        outItem.folder = baseFolderTag;
+        outItem.folder = effectiveRootTag;
     }
     else
     {
@@ -153,24 +163,87 @@ bool AsyncFolderScanner::processAudioFile(const juce::File& file, const juce::Fi
         subParts.removeEmptyStrings();
 
         if (!subParts.isEmpty())
-            outItem.folder = baseFolderTag + " / " + subParts.joinIntoString(" / ");
+            outItem.folder = baseFolderTag.isNotEmpty()
+                                 ? (baseFolderTag + " / " + subParts.joinIntoString(" / "))
+                                 : subParts.joinIntoString(" / ");
         else
-            outItem.folder = baseFolderTag;
+            outItem.folder = effectiveRootTag;
     }
 
-    // 1. Check persistent cache first (instant hit)
+    // 1. Prioridad de caché: PortableCacheManager solo si es volumen externo/USB
+    //    → LibraryCacheManager local → fallback de lectura .discnative_cache.json legado.
+    const juce::File externalRoot = PortableCacheManager::getInstance().resolveExternalVolumeRoot(rootDir);
     CachedTrackMetadata cachedMeta;
-    if (LibraryCacheManager::getInstance().getTrack(file, cachedMeta))
+    bool cacheHit = externalRoot.isDirectory()
+                        ? PortableCacheManager::getInstance().getTrack(file, cachedMeta, externalRoot)
+                        : false;
+    if (!cacheHit)
+        cacheHit = LibraryCacheManager::getInstance().getTrack(file, cachedMeta);
+    if (!cacheHit || cachedMeta.bpm <= 0.0 || cachedMeta.key.isEmpty() || cachedMeta.key == "--" || cachedMeta.sections.empty())
     {
-        outItem.title = cachedMeta.title;
-        outItem.artist = cachedMeta.artist;
-        outItem.album = cachedMeta.album;
+        CachedTrackMetadata folderMeta;
+        if (FolderCacheStore::readEntry(file, folderMeta))
+        {
+            if (!cacheHit)
+            {
+                cachedMeta = folderMeta;
+                if (cachedMeta.title.isEmpty())
+                    cachedMeta.title = file.getFileNameWithoutExtension().replaceCharacter('_', ' ');
+                if (cachedMeta.artist.isEmpty())
+                    cachedMeta.artist = "Artista Local";
+                if (cachedMeta.album.isEmpty())
+                    cachedMeta.album = parentDir.getFileName();
+            }
+            else
+            {
+                if (cachedMeta.bpm <= 0.0 && folderMeta.bpm > 0.0)
+                    cachedMeta.bpm = folderMeta.bpm;
+                if ((cachedMeta.key.isEmpty() || cachedMeta.key == "--") && folderMeta.key.isNotEmpty())
+                    cachedMeta.key = folderMeta.key;
+                if (cachedMeta.gridFirstBeatOffset <= 0.0 && folderMeta.gridFirstBeatOffset > 0.0)
+                    cachedMeta.gridFirstBeatOffset = folderMeta.gridFirstBeatOffset;
+                if (cachedMeta.sections.empty() && !folderMeta.sections.empty())
+                {
+                    cachedMeta.sections = folderMeta.sections;
+                    cachedMeta.structureSignature = folderMeta.structureSignature;
+                    cachedMeta.sectionsVersion = folderMeta.sectionsVersion;
+                    cachedMeta.sectionsBpm = folderMeta.sectionsBpm;
+                    cachedMeta.sectionsOffset = folderMeta.sectionsOffset;
+                }
+            }
+            // Promover al caché portable (solo si es volumen externo escribible) y al local
+            if (!externalRoot.isDirectory()
+                || !PortableCacheManager::getInstance().storeTrack(file, cachedMeta, false, externalRoot))
+            {
+                LibraryCacheManager::getInstance().storeTrack(file, cachedMeta, false);
+            }
+            cacheHit = true;
+        }
+    }
+
+    if (cacheHit)
+    {
+        outItem.title = cachedMeta.title.isNotEmpty() ? cachedMeta.title : file.getFileNameWithoutExtension().replaceCharacter('_', ' ');
+        outItem.artist = cachedMeta.artist.isNotEmpty() ? cachedMeta.artist : juce::String("Artista Local");
+        outItem.album = cachedMeta.album.isNotEmpty() ? cachedMeta.album : parentDir.getFileName();
         outItem.duration = cachedMeta.duration;
         outItem.bpm = cachedMeta.bpm;
-        outItem.key = cachedMeta.key;
+        outItem.key = cachedMeta.key.isNotEmpty() ? cachedMeta.key : juce::String("--");
+        outItem.rating = cachedMeta.rating;
         // F8: secciones/firma para el orden e icono de estructura.
         outItem.structureSignature = cachedMeta.structureSignature;
         outItem.sections = cachedMeta.sections;
+        // Auto-DJ: análisis estructural portable si existe
+        outItem.analysisVersion = cachedMeta.analysisVersion;
+        outItem.introType = cachedMeta.introType;
+        outItem.mixInSeconds = cachedMeta.mixInSeconds;
+        outItem.mixOutSeconds = cachedMeta.mixOutSeconds;
+        outItem.mixOutMidSeconds = cachedMeta.mixOutMidSeconds;
+        outItem.mixOutFullSeconds = cachedMeta.mixOutFullSeconds;
+        outItem.noMixZones = cachedMeta.noMixZones;
+        outItem.energyProfile = cachedMeta.energyProfile;
+        // Asegurar copia en memoria local para accesos desde DeckPlayer / Smart Automix
+        LibraryCacheManager::getInstance().storeTrack(file, cachedMeta, false);
         return true;
     }
 
@@ -254,6 +327,8 @@ bool AsyncFolderScanner::processAudioFile(const juce::File& file, const juce::Fi
     toCache.lastModifiedTime = file.getLastModificationTime().toMilliseconds();
     toCache.fileSizeBytes = file.getSize();
 
+    if (externalRoot.isDirectory())
+        PortableCacheManager::getInstance().storeTrack(file, toCache, false, externalRoot);
     LibraryCacheManager::getInstance().storeTrack(file, toCache, false);
 
     return true;

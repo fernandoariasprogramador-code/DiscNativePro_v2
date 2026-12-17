@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 #include "TrackSection.h"
+#include "TrackStructureAnalyzer.h"
 #include "KeyDetector.h"
 
 class StretchAdapter; // PIMPL: signalsmith-stretch (pesado) no contamina los TUs que incluyen esto
@@ -222,6 +223,7 @@ public:
     // BPM & Beatgrid
     double getBpm() const         { return currentBpm.load(); }
     double getOriginalBpm() const { return originalBpm.load(); }
+    double getBeatIntervalSeconds() const { return beatInterval(); }
     void seekRelative(double deltaSeconds, bool userInitiated = true);
 
     // P16: editor de beat grid. El override gana al publish (async) del
@@ -247,6 +249,10 @@ public:
     const TrackSection* getCurrentSection() const;
     const TrackSection* getNextSection() const;
     int getSectionBarsRemaining(double seconds) const;
+
+    // Auto-DJ: análisis estructural (introType, mixInSeconds, mixOutSeconds, noMixZones).
+    const TrackStructureResult& getTrackStructure() const { return trackStructure; }
+    bool hasTrackStructure() const { return structureReady.load(); }
 
     // F7: pre-triggering. Cola SPSC de 8 acciones: se encola desde el hilo de
     // mensajes y solo se ejecuta en el hilo de audio al cruzar `targetSec`
@@ -432,6 +438,8 @@ private:
     std::atomic<bool> sectionsReady { false };
     juce::uint32 sectionRevision { 0 };
     double sectionsBpm { 0.0 };
+    TrackStructureResult trackStructure;
+    std::atomic<bool> structureReady { false };
 
     // F2: tramos de tonalidad. dominantKeySection es el índice del tramo que más
     // tiempo cubre; es la referencia contra la que se decide si hay modulación.

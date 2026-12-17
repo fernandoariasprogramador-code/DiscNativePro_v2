@@ -7,11 +7,88 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <thread>
 
 namespace
 {
 std::atomic<int> gSessionEnergyIntent { static_cast<int>(AIEnergyIntent::Auto) };
+std::mutex gFetchedModelsMutex;
+std::map<AIProvider, juce::StringArray> gFetchedModelsCache;
+
+bool isGeminiChatModelCandidate(const juce::String& id)
+{
+    const auto lower = id.toLowerCase();
+    if (!(lower.startsWith("gemini-") || lower.startsWith("gemma-")))
+        return false;
+    if (lower.contains("embedding") || lower.contains("imagen") || lower.contains("veo")
+        || lower.contains("lyria") || lower.contains("tts") || lower.contains("audio")
+        || lower.contains("robotics") || lower.contains("computer-use") || lower.contains("aqa"))
+        return false;
+    return true;
+}
+
+int scoreGeminiModelPriority(const juce::String& id)
+{
+    const auto lower = id.toLowerCase();
+    int score = 0;
+    if (lower.startsWith("gemini-")) score += 100;
+    if (lower.contains("flash-lite")) score += 60;
+    else if (lower.contains("flash")) score += 45;
+    else if (lower.contains("pro")) score += 25;
+
+    if (lower.contains("3.5")) score += 40;
+    else if (lower.contains("3.0") || lower.startsWith("gemini-3")) score += 35;
+    else if (lower.contains("2.5")) score += 25;
+    else if (lower.contains("2.0")) score += 10;
+
+    if (lower.contains("preview") || lower.contains("-exp")) score -= 12;
+    if (lower.contains("latest")) score += 5;
+    return score;
+}
+
+juce::String pickBestResolvedModel(AIProvider provider,
+                                   const juce::String& requested,
+                                   const juce::StringArray& fetched)
+{
+    juce::String cleanReq = requested.trim();
+    if (cleanReq.startsWithIgnoreCase("models/"))
+        cleanReq = cleanReq.substring(7);
+
+    if (!fetched.isEmpty())
+    {
+        for (const auto& m : fetched)
+        {
+            if (m.equalsIgnoreCase(cleanReq))
+                return m;
+        }
+        return fetched[0];
+    }
+    return cleanReq.isNotEmpty() ? cleanReq : AIService::getDefaultModel(provider);
+}
+
+bool executeGetJsonRequest(const juce::String& url,
+                           const juce::String& headers,
+                           int timeoutMs,
+                           juce::String& outRawResponse,
+                           int& outStatusCode)
+{
+    outRawResponse = {};
+    outStatusCode = 0;
+    auto request = juce::URL::createWithoutParsing(url);
+    auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
+                       .withHttpRequestCmd("GET")
+                       .withExtraHeaders(headers)
+                       .withConnectionTimeoutMs(timeoutMs)
+                       .withNumRedirectsToFollow(3)
+                       .withStatusCode(&outStatusCode);
+    auto stream = request.createInputStream(options);
+    if (stream == nullptr)
+        return false;
+    outRawResponse = stream->readEntireStreamAsString();
+    return outRawResponse.isNotEmpty();
+}
 
 bool isGenericArtistPlaceholder(const juce::String& normalizedArtist)
 {
@@ -222,22 +299,29 @@ juce::String AIService::getDefaultModel(AIProvider provider)
 {
     switch (provider)
     {
-        case AIProvider::Gemini:     return "gemini-2.5-flash";
+        case AIProvider::Gemini:     return "gemini-3.5-flash-lite";
         case AIProvider::OpenAI:     return "gpt-4.1-mini";
         case AIProvider::Claude:     return "claude-haiku-4-5";
         case AIProvider::DeepSeek:   return "deepseek-chat";
         case AIProvider::OpenRouter: return "google/gemini-2.5-flash";
         case AIProvider::Local:      return "llama3.2";
     }
-    return "gemini-2.5-flash";
+    return "gemini-3.5-flash-lite";
 }
 
 juce::StringArray AIService::getAvailableModels(AIProvider provider)
 {
+    {
+        std::lock_guard<std::mutex> lock(gFetchedModelsMutex);
+        auto it = gFetchedModelsCache.find(provider);
+        if (it != gFetchedModelsCache.end() && !it->second.isEmpty())
+            return it->second;
+    }
+
     switch (provider)
     {
         case AIProvider::Gemini:
-            return { "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro" };
+            return { "gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-2.5-flash" };
         case AIProvider::OpenAI:
             return { "gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o" };
         case AIProvider::Claude:
@@ -251,6 +335,188 @@ juce::StringArray AIService::getAvailableModels(AIProvider provider)
             return { "llama3.2", "qwen2.5", "mistral", "gemma3", "deepseek-r1:8b" };
     }
     return { getDefaultModel(provider) };
+}
+
+juce::StringArray AIService::fetchModelsSync(AIProvider provider,
+                                             const juce::String& apiKey,
+                                             const juce::String& localEndpoint,
+                                             juce::String& outError)
+{
+    outError = {};
+    const juce::String cleanKey = apiKey.trim();
+    const juce::String cleanLocal = localEndpoint.trim().isNotEmpty() ? localEndpoint.trim() : getDefaultLocalEndpoint();
+
+    if (provider != AIProvider::Local && cleanKey.isEmpty())
+        return {};
+
+    juce::String url;
+    juce::String headers;
+
+    if (provider == AIProvider::Gemini)
+    {
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
+        headers = "x-goog-api-key: " + cleanKey;
+    }
+    else if (provider == AIProvider::OpenAI)
+    {
+        url = "https://api.openai.com/v1/models";
+        headers = "Authorization: Bearer " + cleanKey;
+    }
+    else if (provider == AIProvider::DeepSeek)
+    {
+        url = "https://api.deepseek.com/models";
+        headers = "Authorization: Bearer " + cleanKey;
+    }
+    else if (provider == AIProvider::Claude)
+    {
+        url = "https://api.anthropic.com/v1/models";
+        headers = "x-api-key: " + cleanKey + "\r\nanthropic-version: 2023-06-01";
+    }
+    else if (provider == AIProvider::OpenRouter)
+    {
+        url = "https://openrouter.ai/api/v1/models";
+        headers = "Authorization: Bearer " + cleanKey
+                + "\r\nHTTP-Referer: https://discnativepro.app"
+                + "\r\nX-Title: DiscNativePro";
+    }
+    else // Local (Ollama / LM Studio)
+    {
+        if (cleanLocal.endsWithIgnoreCase("/v1/chat/completions"))
+            url = cleanLocal.dropLastCharacters(static_cast<int>(juce::String("/chat/completions").length())) + "/models";
+        else if (cleanLocal.endsWithIgnoreCase("/chat/completions"))
+            url = cleanLocal.dropLastCharacters(static_cast<int>(juce::String("/chat/completions").length())) + "/models";
+        else
+            url = cleanLocal.trimCharactersAtEnd("/") + "/v1/models";
+
+        if (cleanKey.isNotEmpty())
+            headers = "Authorization: Bearer " + cleanKey;
+    }
+
+    juce::String raw;
+    int statusCode = 0;
+    const int timeoutMs = (provider == AIProvider::Local) ? 5000 : 10000;
+    executeGetJsonRequest(url, headers, timeoutMs, raw, statusCode);
+
+    if (statusCode == 401 || statusCode == 403)
+    {
+        outError = LanguageManager::trUtf8("Clave API rechazada (HTTP ", "API key rejected (HTTP ")
+                 + juce::String(statusCode) + ").";
+        return {};
+    }
+
+    juce::StringArray models;
+    auto parsed = juce::JSON::parse(raw);
+
+    if (provider == AIProvider::Gemini && parsed.isObject() && parsed["models"].isArray())
+    {
+        std::vector<juce::String> candidates;
+        if (auto* arr = parsed["models"].getArray())
+        {
+            for (const auto& entry : *arr)
+            {
+                if (!entry.isObject())
+                    continue;
+
+                bool supportsGenerate = false;
+                if (auto* methods = entry["supportedGenerationMethods"].getArray())
+                {
+                    for (const auto& m : *methods)
+                    {
+                        if (m.toString() == "generateContent")
+                        {
+                            supportsGenerate = true;
+                            break;
+                        }
+                    }
+                }
+                if (!supportsGenerate)
+                    continue;
+
+                juce::String name = entry["name"].toString().trim();
+                if (name.startsWithIgnoreCase("models/"))
+                    name = name.substring(7);
+                if (name.isNotEmpty() && isGeminiChatModelCandidate(name))
+                    candidates.push_back(name);
+            }
+        }
+
+        std::sort(candidates.begin(), candidates.end(), [](const juce::String& a, const juce::String& b) {
+            const int sa = scoreGeminiModelPriority(a);
+            const int sb = scoreGeminiModelPriority(b);
+            if (sa != sb)
+                return sa > sb;
+            return a.compareNatural(b) > 0;
+        });
+
+        for (const auto& c : candidates)
+            models.addIfNotAlreadyThere(c);
+    }
+    else if (parsed.isObject() && parsed["data"].isArray())
+    {
+        if (auto* arr = parsed["data"].getArray())
+        {
+            for (const auto& entry : *arr)
+            {
+                if (!entry.isObject())
+                    continue;
+                const juce::String id = entry["id"].toString().trim();
+                if (id.isEmpty())
+                    continue;
+
+                if (provider == AIProvider::OpenAI)
+                {
+                    const auto low = id.toLowerCase();
+                    if (!(low.startsWith("gpt-") || low.startsWith("o1") || low.startsWith("o3")
+                          || low.startsWith("o4") || low.startsWith("chatgpt-")))
+                        continue;
+                    if (low.contains("realtime") || low.contains("audio") || low.contains("transcribe")
+                        || low.contains("tts") || low.contains("image") || low.contains("search"))
+                        continue;
+                }
+
+                models.addIfNotAlreadyThere(id);
+                if (provider == AIProvider::OpenRouter && models.size() >= 80)
+                    break;
+            }
+        }
+        if (provider == AIProvider::OpenAI || provider == AIProvider::DeepSeek)
+            models.sort(true);
+    }
+
+    // Fallback a /api/tags nativo de Ollama si /v1/models no devolvió modelos locales
+    if (provider == AIProvider::Local && models.isEmpty())
+    {
+        const int slashV1 = cleanLocal.indexOfIgnoreCase("/v1/");
+        if (slashV1 > 0)
+        {
+            const juce::String tagsUrl = cleanLocal.substring(0, slashV1) + "/api/tags";
+            juce::String tagsRaw;
+            int tagsStatus = 0;
+            if (executeGetJsonRequest(tagsUrl, {}, 4000, tagsRaw, tagsStatus))
+            {
+                auto tagsJson = juce::JSON::parse(tagsRaw);
+                if (tagsJson.isObject() && tagsJson["models"].isArray())
+                {
+                    if (auto* arr = tagsJson["models"].getArray())
+                    {
+                        for (const auto& entry : *arr)
+                        {
+                            const juce::String name = entry["name"].toString().trim();
+                            if (name.isNotEmpty())
+                                models.addIfNotAlreadyThere(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!models.isEmpty())
+    {
+        std::lock_guard<std::mutex> lock(gFetchedModelsMutex);
+        gFetchedModelsCache[provider] = models;
+    }
+    return models;
 }
 
 juce::String AIService::getModel(AIProvider provider)
@@ -583,6 +849,9 @@ juce::String AIService::buildPrompt(const CurrentTrackContext& context)
                 prompt << " [Key: " << c.key << "]";
             if (c.folder.isNotEmpty() && c.folder != "Todas las Pistas")
                 prompt << " {Carpeta: " << c.folder << "}";
+            if (c.introType.isNotEmpty())
+                prompt << " [Intro: " << c.introType << ", mixIn=" << juce::String(c.mixInSeconds, 1)
+                       << "s, mixOut=" << juce::String(c.mixOutSeconds, 1) << "s]";
             prompt << "\n";
         }
         prompt << "\n";
@@ -596,6 +865,7 @@ juce::String AIService::buildPrompt(const CurrentTrackContext& context)
         prompt << juce::String::fromUTF8("   REGLA DE HALF-TIME / DOUBLE-TIME: Considera plenamente compatibles los tempos a mitad o doble (ej. 70-75 BPM de Trap/Dubstep/Reggaeton equivale y mezcla perfecto con 140-150 BPM). En un set con energía ascendente, ubica los temas de half-time en su tempo efectivo doble (~140-150 BPM) según su impacto y drop, NUNCA los envíes al inicio de la sesión como si fueran canciones lentas.\n");
         prompt << juce::String::fromUTF8("3. Respeta estrictamente la intención energética indicada arriba.\n");
         prompt << juce::String::fromUTF8("En el JSON de respuesta, pon en 'title' y 'artist' EXACTAMENTE los mismos nombres que aparecen en la lista numerada de arriba.\n");
+        prompt << juce::String::fromUTF8("Opcionalmente incluye en cada objeto \"transitionType\" (\"eq_swap_16\", \"eq_swap_32\", \"slam_cut\" o \"intro_layer\") y \"useStems\" (true/false) para sugerir la receta de mezcla de entrada.\n");
         prompt << juce::String::fromUTF8("PROHIBIDO recomendar canciones que no estén en la lista de disponibles.\n");
     }
     else
@@ -831,6 +1101,11 @@ std::vector<AIRecommendation> AIService::parseResponse(AIProvider provider, cons
         rec.energy = juce::jlimit(0, 10, (int)it["energy"]);
         rec.known = it.hasProperty("known") ? (bool)it["known"] : true;
 
+        auto tt = it["transitionType"].toString().toLowerCase().trim();
+        if (tt == "eq_swap_16" || tt == "eq_swap_32" || tt == "slam_cut" || tt == "intro_layer")
+            rec.transitionType = tt;
+        rec.useStems = it.hasProperty("useStems") ? (bool)it["useStems"] : false;
+
         if (rec.title.isNotEmpty())
             list.push_back(rec);
     }
@@ -994,7 +1269,7 @@ void AIService::testConnectionAsync(
     const juce::String& apiKey,
     const juce::String& model,
     const juce::String& localEndpoint,
-    std::function<void(bool, const juce::String&)> onComplete)
+    std::function<void(bool, const juce::String&, const juce::StringArray&, const juce::String&)> onComplete)
 {
     auto cleanKey = apiKey.trim();
     auto cleanEndpoint = localEndpoint.trim().isNotEmpty() ? localEndpoint.trim() : getDefaultLocalEndpoint();
@@ -1004,45 +1279,83 @@ void AIService::testConnectionAsync(
 
     if (provider != AIProvider::Local && cleanKey.isEmpty())
     {
-        juce::MessageManager::callAsync([onComplete]() {
+        juce::MessageManager::callAsync([onComplete, cleanModel]() {
             if (onComplete)
-                onComplete(false, LanguageManager::trUtf8("Ingresa una clave API primero.", "Enter an API key first."));
+                onComplete(false,
+                           LanguageManager::trUtf8("Ingresa una clave API primero.", "Enter an API key first."),
+                           {},
+                           cleanModel);
         });
         return;
     }
 
     std::thread([provider, cleanKey, cleanModel, cleanEndpoint, onComplete]() {
         const auto t0 = juce::Time::getMillisecondCounter();
-        juce::String rawResponse;
-        juce::String errorMsg;
-        int statusCode = 0;
+
+        // 1. Consultar modelos disponibles con esa API Key / servidor antes de probar chat
+        juce::String listError;
+        juce::StringArray fetchedModels = fetchModelsSync(provider, cleanKey, cleanEndpoint, listError);
+        if (listError.isNotEmpty() && fetchedModels.isEmpty())
+        {
+            juce::MessageManager::callAsync([onComplete, listError, cleanModel]() {
+                if (onComplete)
+                    onComplete(false, listError, {}, cleanModel);
+            });
+            return;
+        }
+
+        juce::String resolvedModel = pickBestResolvedModel(provider, cleanModel, fetchedModels);
+        if (resolvedModel.startsWithIgnoreCase("models/"))
+            resolvedModel = resolvedModel.substring(7);
 
         const juce::String testPrompt = "Respond ONLY with JSON: {\"ok\": true}";
-        const bool gotResponse = executeChatRequest(provider, cleanKey, cleanModel, cleanEndpoint,
-                                                    testPrompt, 32, rawResponse, errorMsg, statusCode);
 
-        bool ok = false;
-        if (gotResponse)
-        {
+        auto runCheck = [&](const juce::String& targetModel, juce::String& outErr, int& outCode) -> bool {
+            juce::String rawResponse;
+            const bool gotResponse = executeChatRequest(provider, cleanKey, targetModel, cleanEndpoint,
+                                                        testPrompt, 32, rawResponse, outErr, outCode);
+            if (!gotResponse)
+                return false;
+
             auto parsed = juce::JSON::parse(rawResponse);
             const bool hasApiErr = parsed.isObject()
                 && (parsed.hasProperty("error") || parsed["type"].toString() == "error");
 
-            if (hasApiErr || statusCode >= 400)
+            if (hasApiErr || outCode >= 400)
             {
                 juce::String apiErr;
                 parseResponse(provider, rawResponse, apiErr);
                 if (apiErr.isEmpty())
-                    apiErr = "HTTP " + juce::String(statusCode);
-                errorMsg = (statusCode >= 400 ? ("HTTP " + juce::String(statusCode) + ": ") : juce::String()) + apiErr;
+                    apiErr = "HTTP " + juce::String(outCode);
+                outErr = (outCode >= 400 ? ("HTTP " + juce::String(outCode) + ": ") : juce::String()) + apiErr;
+                return false;
             }
-            else if (parsed.isObject())
+            if (parsed.isObject())
+                return true;
+
+            outErr = LanguageManager::trUtf8("Respuesta inesperada del servidor.", "Unexpected server response.");
+            return false;
+        };
+
+        juce::String errorMsg;
+        int statusCode = 0;
+        bool ok = runCheck(resolvedModel, errorMsg, statusCode);
+
+        // Si el modelo seleccionado previamente devolvió 404/no disponible pero tenemos modelos en vivo,
+        // reintentar automáticamente con el primer candidato vigente de la lista obtenida.
+        if (!ok && statusCode == 404 && !fetchedModels.isEmpty() && !resolvedModel.equalsIgnoreCase(fetchedModels[0]))
+        {
+            const juce::String fallbackModel = fetchedModels[0];
+            juce::String retryErr;
+            int retryCode = 0;
+            if (runCheck(fallbackModel, retryErr, retryCode))
             {
+                resolvedModel = fallbackModel;
                 ok = true;
             }
             else
             {
-                errorMsg = LanguageManager::trUtf8("Respuesta inesperada del servidor.", "Unexpected server response.");
+                errorMsg = retryErr;
             }
         }
 
@@ -1051,16 +1364,20 @@ void AIService::testConnectionAsync(
         if (ok)
         {
             finalMsg = LanguageManager::trUtf8("Conexión exitosa (", "Connection successful (")
-                     + cleanModel + " · " + juce::String(elapsedMs) + " ms)";
+                     + resolvedModel + " · " + juce::String(elapsedMs) + " ms";
+            if (!fetchedModels.isEmpty())
+                finalMsg += " · " + juce::String(fetchedModels.size())
+                         + LanguageManager::trUtf8(" modelos cargados", " models loaded");
+            finalMsg += ")";
         }
         else
         {
             finalMsg = errorMsg;
         }
 
-        juce::MessageManager::callAsync([onComplete, ok, finalMsg]() {
+        juce::MessageManager::callAsync([onComplete, ok, finalMsg, fetchedModels, resolvedModel]() {
             if (onComplete)
-                onComplete(ok, finalMsg);
+                onComplete(ok, finalMsg, fetchedModels, resolvedModel);
         });
     }).detach();
 }

@@ -2,9 +2,11 @@
 #include "BeatDetector.h"
 #include "KeyDetector.h"
 #include "SectionAnalyzer.h"
+#include "TrackStructureAnalyzer.h"
 #include "StretchAdapter.h"
 #include "AudioEngine.h" // getSettingsFile (persistencia del modo de stems)
 #include "../services/LibraryCacheManager.h"
+#include "../services/PortableCacheManager.h"
 #include "../services/StemSeparationService.h"
 #include "../services/TwoStemEngine.h"
 #include <juce_events/juce_events.h>
@@ -251,6 +253,8 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         sectionsBpm = 0.0;
         ++sectionRevision;
         analysis->sectionGeneration.fetch_add(1);
+        structureReady.store(false);
+        trackStructure = TrackStructureResult{};
 
         // F2: los tramos de tonalidad tampoco se heredan de la pista anterior.
         keySectionsReady.store(false);
@@ -281,7 +285,10 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         }
         // P27: reaplicar hotcues persistidos por pista (0 = vacío).
         CachedTrackMetadata meta;
-        if (LibraryCacheManager::getInstance().getTrack(audioFile, meta))
+        bool haveCachedMeta = PortableCacheManager::getInstance().getTrack(audioFile, meta);
+        if (!haveCachedMeta)
+            haveCachedMeta = LibraryCacheManager::getInstance().getTrack(audioFile, meta);
+        if (haveCachedMeta)
         {
             if (meta.sectionsVersion == SectionAnalyzer::version && validTrackSections(meta.sections, duration))
             {
@@ -325,6 +332,25 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
                 autoCuesReady.store(any);
             }
             magicOn.store(meta.magicOn);
+
+            if (meta.analysisVersion == TrackStructureAnalyzer::version)
+            {
+                TrackStructureResult restored;
+                restored.analysisVersion = meta.analysisVersion;
+                restored.introType = meta.introType;
+                restored.mixInSeconds = meta.mixInSeconds;
+                restored.mixOutSeconds = meta.mixOutSeconds;
+                restored.mixOutMidSeconds = meta.mixOutMidSeconds > 0.0 ? meta.mixOutMidSeconds : meta.mixOutSeconds;
+                restored.mixOutFullSeconds = meta.mixOutFullSeconds > 0.0 ? meta.mixOutFullSeconds : meta.mixOutSeconds;
+                restored.noMixZones = meta.noMixZones;
+                restored.energyProfile = meta.energyProfile;
+                restored.valid = true;
+                if (isValidTrackStructure(restored, duration))
+                {
+                    trackStructure = std::move(restored);
+                    structureReady.store(true);
+                }
+            }
         }
         // F6: con secciones ya restauradas de caché el preset se calcula aquí
         // mismo (sin esperar al análisis asíncrono).
@@ -549,42 +575,95 @@ void DeckPlayer::startSectionAnalysis(std::shared_ptr<juce::AudioFormatReader> r
     ++sectionRevision;
 
     CachedTrackMetadata meta;
-    if (LibraryCacheManager::getInstance().getTrack(file, meta)
+    bool haveMeta = PortableCacheManager::getInstance().getTrack(file, meta);
+    if (!haveMeta)
+        haveMeta = LibraryCacheManager::getInstance().getTrack(file, meta);
+    const bool needSections = !(haveMeta
         && meta.sectionsVersion == SectionAnalyzer::version
         && std::abs(meta.sectionsBpm - bpm) < 1e-6 && std::abs(meta.sectionsOffset - offset) < 1e-6
-        && validTrackSections(meta.sections, getLengthInSeconds()))
+        && validTrackSections(meta.sections, getLengthInSeconds()));
+
+    if (!needSections)
     {
         sections = std::move(meta.sections);
         sectionsBpm = bpm;
         sectionsReady.store(true);
         recomputeAutoCues();
-        return;
     }
+
+    bool needStructure = true;
+    if (haveMeta && meta.analysisVersion == TrackStructureAnalyzer::version)
+    {
+        TrackStructureResult restored;
+        restored.analysisVersion = meta.analysisVersion;
+        restored.introType = meta.introType;
+        restored.mixInSeconds = meta.mixInSeconds;
+        restored.mixOutSeconds = meta.mixOutSeconds;
+        restored.mixOutMidSeconds = meta.mixOutMidSeconds > 0.0 ? meta.mixOutMidSeconds : meta.mixOutSeconds;
+        restored.mixOutFullSeconds = meta.mixOutFullSeconds > 0.0 ? meta.mixOutFullSeconds : meta.mixOutSeconds;
+        restored.noMixZones = meta.noMixZones;
+        restored.energyProfile = meta.energyProfile;
+        restored.valid = true;
+        if (isValidTrackStructure(restored, getLengthInSeconds()))
+        {
+            trackStructure = std::move(restored);
+            structureReady.store(true);
+            needStructure = false;
+        }
+    }
+
+    if (!needSections && !needStructure)
+        return;
+
     if (reader == nullptr) reader.reset(formatManager.createReaderFor(file));
     if (reader == nullptr) return;
     const auto modTime = file.getLastModificationTime().toMilliseconds();
     const auto fileSize = file.getSize();
-    analysisPool().addJob([this, shared, generation, sectionGeneration, reader, bpm, offset, file, modTime, fileSize]
+    analysisPool().addJob([this, shared, generation, sectionGeneration, reader, bpm, offset, file, modTime, fileSize, needSections, needStructure]
     {
         auto cancelled = [shared, generation, sectionGeneration]
         {
             return !shared->alive.load() || shared->generation.load() != generation
                 || shared->sectionGeneration.load() != sectionGeneration;
         };
-        auto result = SectionAnalyzer::analyze(reader.get(), bpm, offset, cancelled);
-        if (cancelled() || result.empty()) return;
+        std::vector<TrackSection> secResult;
+        if (needSections)
+        {
+            secResult = SectionAnalyzer::analyze(reader.get(), bpm, offset, cancelled);
+            if (cancelled()) return;
+        }
+        TrackStructureResult structResult;
+        if (needStructure)
+        {
+            structResult = TrackStructureAnalyzer::analyze(reader.get(), bpm, offset, cancelled);
+            if (cancelled()) return;
+        }
+        if (secResult.empty() && !structResult.valid)
+            return;
         publishIfCurrent(shared, generation,
-                         [this, shared, sectionGeneration, analysedSections = std::move(result), bpm, file, offset, modTime, fileSize]() mutable
+                         [this, shared, sectionGeneration, analysedSections = std::move(secResult),
+                          analysedStructure = std::move(structResult), bpm, file, offset, modTime, fileSize,
+                          needSections, needStructure]() mutable
         {
             if (shared->sectionGeneration.load() != sectionGeneration
                 || file.getLastModificationTime().toMilliseconds() != modTime || file.getSize() != fileSize)
                 return;
-            sections = std::move(analysedSections);
-            sectionsBpm = bpm;
-            sectionsReady.store(true);
-            ++sectionRevision;
-            LibraryCacheManager::getInstance().updateSections(file, sections, bpm, offset);
-            recomputeAutoCues();
+            if (needSections && !analysedSections.empty())
+            {
+                sections = std::move(analysedSections);
+                sectionsBpm = bpm;
+                sectionsReady.store(true);
+                ++sectionRevision;
+                LibraryCacheManager::getInstance().updateSections(file, sections, bpm, offset);
+                recomputeAutoCues();
+            }
+            if (needStructure && analysedStructure.valid)
+            {
+                trackStructure = std::move(analysedStructure);
+                structureReady.store(true);
+                LibraryCacheManager::getInstance().updateTrackStructureAnalysis(file, trackStructure, getLengthInSeconds());
+                PortableCacheManager::getInstance().updateTrackStructure(file, trackStructure, getLengthInSeconds());
+            }
         });
     });
 }

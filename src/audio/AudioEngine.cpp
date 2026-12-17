@@ -86,6 +86,7 @@ namespace
     constexpr const char* micGainProperty = "mic.gainDb";
     constexpr const char* micDuckDepthProperty = "mic.duckDepthDb";
     constexpr const char* masterCeilingProperty = "master.ceilingDb";
+    constexpr const char* splitMonoProperty = "audio.splitMono";
 
     // Merge sobre el settings.json existente: se respetan las demas claves
     // (p. ej. recordingDirectory) y solo se toca la propiedad propia.
@@ -179,6 +180,9 @@ AudioEngine::AudioEngine()
     // Limiter master: techo restaurado (default -0.3 dBFS).
     masterLimiter.ceilingDb.store(juce::jlimit(-12.0f, 0.0f,
                                                readFloatSetting(masterCeilingProperty, -0.3f)));
+
+    // Salida Splitter Mono (L = Master, R = Cue) para Pioneer DDJ-200
+    splitMonoOutput.store(readBoolSetting(splitMonoProperty, false));
 }
 
 AudioEngine::~AudioEngine()
@@ -469,8 +473,11 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     deck2Buffer.clear(0, numSamples);
     cueBuffer.clear(0, numSamples);
 
-    // 0. Controlador de fase (P3-bis): una sola evaluacion por bloque, sin allocs.
-    //    Escribe pitchBend (aditivo) o publica un seek; los decks ya lo consumen abajo.
+    // 0. Auto-DJ Slam Cut atómico (mismo bloque: pausa A, arranca B y conmuta crossfader)
+    processAtomicSlamCut();
+
+    // 0b. Controlador de fase (P3-bis): una sola evaluacion por bloque, sin allocs.
+    //     Escribe pitchBend (aditivo) o publica un seek; los decks ya lo consumen abajo.
     processPhaseAlign();
 
     const auto samplerTiming = [](const DeckPlayer& deck) {
@@ -555,7 +562,25 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     int masterPair = masterChannelPair.load(); // 0 = Ch 1-2, 1 = Ch 3-4
     int cuePair = cueChannelPair.load();       // 0 = Ch 1-2, 1 = Ch 3-4
 
-    if (numOutputChannels >= 4)
+    if (splitMonoOutput.load(std::memory_order_relaxed) && numOutputChannels >= 2)
+    {
+        // Cable Splitter Mono (DDJ-200): L = Master mono, R = Headphones Cue mono
+        const auto* mL = masterBuffer.getReadPointer(0);
+        const auto* mR = masterBuffer.getNumChannels() > 1 ? masterBuffer.getReadPointer(1) : mL;
+        const auto* cL = cueBuffer.getReadPointer(0);
+        const auto* cR = cueBuffer.getNumChannels() > 1 ? cueBuffer.getReadPointer(1) : cL;
+
+        auto* outL = outputChannelData[0];
+        auto* outR = outputChannelData[1];
+        for (int i = 0; i < numSamples; ++i)
+        {
+            outL[i] = (mL[i] + mR[i]) * 0.5f;
+            outR[i] = (cL[i] + cR[i]) * 0.5f;
+        }
+        for (int ch = 2; ch < numOutputChannels; ++ch)
+            std::memset(outputChannelData[ch], 0, sizeof(float) * (size_t)numSamples);
+    }
+    else if (numOutputChannels >= 4)
     {
         for (int ch = 0; ch < numOutputChannels; ++ch)
         {
@@ -608,12 +633,23 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
         previewBuffer.clear(0, numSamples);
         juce::AudioSourceChannelInfo pvInfo(&previewBuffer, 0, numSamples);
         previewDeck.getNextAudioBlock(pvInfo);
-        for (int ch = 0; ch < 2; ++ch)
+        if (splitMonoOutput.load(std::memory_order_relaxed) && numOutputChannels >= 1)
         {
-            if (masterPair * 2 + ch < numOutputChannels)
-                juce::FloatVectorOperations::add(outputChannelData[masterPair * 2 + ch],
-                                                 previewBuffer.getReadPointer(ch),
-                                                 numSamples);
+            const auto* pL = previewBuffer.getReadPointer(0);
+            const auto* pR = previewBuffer.getNumChannels() > 1 ? previewBuffer.getReadPointer(1) : pL;
+            auto* outL = outputChannelData[0];
+            for (int i = 0; i < numSamples; ++i)
+                outL[i] += (pL[i] + pR[i]) * 0.5f;
+        }
+        else
+        {
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                if (masterPair * 2 + ch < numOutputChannels)
+                    juce::FloatVectorOperations::add(outputChannelData[masterPair * 2 + ch],
+                                                     previewBuffer.getReadPointer(ch),
+                                                     numSamples);
+            }
         }
     }
 }
@@ -672,6 +708,12 @@ void AudioEngine::setMasterCeilingDb(float db)
     writeFloatSetting(masterCeilingProperty, masterLimiter.ceilingDb.load());
 }
 
+void AudioEngine::setSplitMonoOutput(bool enabled)
+{
+    splitMonoOutput.store(enabled);
+    writeBoolSetting(splitMonoProperty, enabled);
+}
+
 double AudioEngine::normalizeBpmTo(double bpm, double referenceBpm)
 {
     if (bpm <= 0.0 || referenceBpm <= 0.0)
@@ -703,6 +745,172 @@ bool AudioEngine::syncDeckTo(int deckIndex)
     double otherBpm = normalizeBpmTo(other.getBpm(), self.getOriginalBpm());
     self.setPitchPercent((float)(((otherBpm / self.getOriginalBpm()) - 1.0) * 100.0));
     return true;
+}
+
+bool AudioEngine::phraseSyncDeckTo(int deckIndex)
+{
+    const int otherIndex = (deckIndex == 0) ? 1 : 0;
+    auto& self  = getDeck(deckIndex);
+    auto& other = getDeck(otherIndex);
+
+    if (!self.isLoaded() || !other.isLoaded())
+        return false;
+
+    const bool synced = syncDeckTo(deckIndex);
+    armPhaseAlign(otherIndex);
+
+    const double selfInterval = self.getBeatIntervalSeconds();
+    const double otherInterval = other.getBeatIntervalSeconds();
+    if (selfInterval > 0.0 && otherInterval > 0.0)
+    {
+        // Alinear a la barra de 4 tiempos de la sección actual del deck maestro
+        double otherPhraseOrigin = other.getFirstBeatOffset();
+        if (const auto* otherSec = other.getCurrentSection())
+            otherPhraseOrigin = otherSec->startSec;
+
+        const double otherBeatsInPhrase = juce::jmax(0.0, (other.getPosition() - otherPhraseOrigin) / otherInterval);
+        const double barOffsetBeats = std::fmod(otherBeatsInPhrase, 4.0);
+
+        double selfPhraseOrigin = self.getFirstBeatOffset();
+        if (const auto* selfSec = self.getCurrentSection())
+            selfPhraseOrigin = selfSec->startSec;
+        else if (self.hasSections() && !self.getSections().empty())
+            selfPhraseOrigin = self.getSections().front().startSec;
+
+        const double curBeats = juce::jmax(0.0, (self.getPosition() - selfPhraseOrigin) / selfInterval);
+        const double currentBarStart = std::floor(curBeats / 4.0) * 4.0;
+        const double targetSec = juce::jlimit(0.0, juce::jmax(0.0, self.getLengthInSeconds() - 0.1),
+                                              selfPhraseOrigin + (currentBarStart + barOffsetBeats) * selfInterval);
+
+        if (std::abs(targetSec - self.getPosition()) > 0.05)
+            self.setPosition(targetSec, false);
+    }
+
+    return synced;
+}
+
+bool AudioEngine::engageAiBaseLoop(int incomingDeckIndex)
+{
+    if (incomingDeckIndex < 0 || incomingDeckIndex > 1)
+        return false;
+
+    auto& deck = getDeck(incomingDeckIndex);
+    if (!deck.isLoaded())
+        return false;
+
+    const double dur = deck.getLengthInSeconds();
+    const double interval = deck.getBeatIntervalSeconds();
+    const double loopLen = 4.0 * interval;
+    if (dur <= loopLen || interval <= 0.0)
+        return false;
+
+    const double firstBeat = deck.getFirstBeatOffset();
+    const auto& sections = deck.getSections();
+    const auto& vocal = deck.getVocalActivity();
+
+    auto meanVocalInRange = [&](double startSec, double endSec) -> float
+    {
+        if (vocal.empty() || dur <= 0.0)
+            return 0.0f;
+        const int n = static_cast<int>(vocal.size());
+        const int i0 = juce::jlimit(0, n - 1, static_cast<int>((startSec / dur) * n));
+        const int i1 = juce::jlimit(i0, n - 1, static_cast<int>((endSec / dur) * n));
+        float sum = 0.0f;
+        int count = 0;
+        for (int i = i0; i <= i1; ++i)
+        {
+            sum += vocal[static_cast<size_t>(i)];
+            ++count;
+        }
+        return count > 0 ? (sum / static_cast<float>(count)) : 0.0f;
+    };
+
+    double bestStart = juce::jlimit(0.0, dur - loopLen,
+                                    firstBeat + juce::jmax(0.0, std::round((deck.getPosition() - firstBeat) / interval)) * interval);
+
+    if (!sections.empty())
+    {
+        double bestScore = -1e9;
+        for (const auto& sec : sections)
+        {
+            if (sec.endSec - sec.startSec < loopLen)
+                continue;
+
+            // Priorizar bases rítmicas/instrumentales para enganche limpio
+            double typeScore = 0.0;
+            switch (sec.type)
+            {
+                case SectionType::Groove:  typeScore = 4.0; break;
+                case SectionType::Intro:   typeScore = 3.8; break;
+                case SectionType::Drop:    typeScore = 3.2; break;
+                case SectionType::Outro:   typeScore = 2.6; break;
+                case SectionType::Bridge:  typeScore = 2.2; break;
+                case SectionType::Buildup: typeScore = 1.6; break;
+                case SectionType::Verse:   typeScore = 0.8; break;
+                case SectionType::Chorus:  typeScore = 0.5; break;
+            }
+
+            // Buscar ventana de 4 beats dentro de la sección con menor actividad vocal
+            const double secEndLimit = juce::jmin(sec.endSec - loopLen, dur - loopLen);
+            const double step = 4.0 * interval;
+            for (double t = sec.startSec; t <= secEndLimit + 1e-4; t += step)
+            {
+                const double snapped = juce::jlimit(0.0, dur - loopLen,
+                    firstBeat + std::round((t - firstBeat) / interval) * interval);
+                const float vocalEnergy = meanVocalInRange(snapped, snapped + loopLen);
+                // Ligera preferencia por zonas iniciales/medias (no muy al final del tema)
+                const double earlyBonus = (sec.type == SectionType::Outro) ? 0.0 : (1.0 - snapped / dur) * 0.5;
+                const double score = typeScore - static_cast<double>(vocalEnergy) * 3.5 + earlyBonus;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestStart = snapped;
+                }
+            }
+        }
+    }
+    else if (!vocal.empty())
+    {
+        // Sin secciones detectadas, escanear en bloques de 4 beats buscando baja energía vocal
+        float minVocal = 1e9f;
+        const double step = 4.0 * interval;
+        for (double t = firstBeat; t <= dur - loopLen; t += step)
+        {
+            const float v = meanVocalInRange(t, t + loopLen);
+            if (v < minVocal)
+            {
+                minVocal = v;
+                bestStart = t;
+            }
+        }
+    }
+
+    deck.setLoop(bestStart, loopLen, true);
+    const double curPos = deck.getPosition();
+    if (curPos < bestStart || curPos >= bestStart + loopLen)
+        deck.setPosition(bestStart, false);
+
+    if (!deck.isPlaying())
+        deck.play();
+
+    aiHookActive[static_cast<size_t>(incomingDeckIndex)].store(true);
+    return true;
+}
+
+void AudioEngine::releaseAiBaseLoop(int incomingDeckIndex)
+{
+    if (incomingDeckIndex < 0 || incomingDeckIndex > 1)
+        return;
+
+    aiHookActive[static_cast<size_t>(incomingDeckIndex)].store(false);
+    getDeck(incomingDeckIndex).exitLoop();
+}
+
+bool AudioEngine::isAiBaseLoopEngaged(int deckIndex) const
+{
+    if (deckIndex < 0 || deckIndex > 1)
+        return false;
+    return aiHookActive[static_cast<size_t>(deckIndex)].load() && (deckIndex == 0 ? deck1.isLooping() : deck2.isLooping());
 }
 
 void AudioEngine::setCrossfader(float val)
@@ -793,7 +1001,7 @@ double AudioEngine::quantizedSeekDelta(double errorSec, double interval)
     return delta;
 }
 
-void AudioEngine::armPhaseAlign(int masterDeckIndex)
+void AudioEngine::armPhaseAlign(int masterDeckIndex, bool automixWithoutTempoBlend)
 {
     phaseAlignMasterIndexVal = masterDeckIndex == 0 ? 0 : 1;
     phaseAlignState = PhaseAlignState::Settle;
@@ -802,12 +1010,91 @@ void AudioEngine::armPhaseAlign(int masterDeckIndex)
     phaseAlignArmedFlag = true;
     phaseNudgeActiveFlag = false;
     phaseAppliedNudgeVal = 0.0f;
+    automixPhaseAlignActive.store(automixWithoutTempoBlend, std::memory_order_release);
     phaseUserOverride.store(false); // el cruce al centro vuelve a ceder el mando
+}
+
+void AudioEngine::disarmPhaseAlign()
+{
+    automixPhaseAlignActive.store(false, std::memory_order_release);
+    phaseAlignArmedFlag = false;
+    phaseAlignState = PhaseAlignState::Idle;
+    phaseNudgeActiveFlag = false;
+    phaseAppliedNudgeVal = 0.0f;
+    deck1.setPitchBend(0.0f);
+    deck2.setPitchBend(0.0f);
+}
+
+void AudioEngine::armAtomicSlamCut(int outDeckIndex, int inDeckIndex,
+                                   double triggerAtOutSec, double inStartSec,
+                                   float targetCrossfader)
+{
+    slamCutArmed.store(false, std::memory_order_release);
+    slamCutCompleted.store(false, std::memory_order_release);
+    slamCutOutDeck.store(juce::jlimit(0, 1, outDeckIndex), std::memory_order_relaxed);
+    slamCutInDeck.store(juce::jlimit(0, 1, inDeckIndex), std::memory_order_relaxed);
+    slamCutTriggerSec.store(triggerAtOutSec, std::memory_order_relaxed);
+    slamCutInStartSec.store(inStartSec, std::memory_order_relaxed);
+    slamCutTargetXf.store(juce::jlimit(-1.0f, 1.0f, targetCrossfader), std::memory_order_relaxed);
+    slamCutArmed.store(true, std::memory_order_release);
+}
+
+void AudioEngine::cancelAtomicSlamCut()
+{
+    slamCutArmed.store(false, std::memory_order_release);
+    slamCutCompleted.store(false, std::memory_order_release);
+}
+
+bool AudioEngine::consumeAtomicSlamCutCompleted()
+{
+    return slamCutCompleted.exchange(false, std::memory_order_acq_rel);
+}
+
+void AudioEngine::processAtomicSlamCut()
+{
+    if (!slamCutArmed.load(std::memory_order_acquire))
+        return;
+
+    const int outIdx = slamCutOutDeck.load(std::memory_order_relaxed);
+    const int inIdx = slamCutInDeck.load(std::memory_order_relaxed);
+    if (outIdx == inIdx)
+    {
+        slamCutArmed.store(false, std::memory_order_release);
+        return;
+    }
+
+    auto& outDeck = getDeck(outIdx);
+    auto& inDeck = getDeck(inIdx);
+    const double triggerSec = slamCutTriggerSec.load(std::memory_order_relaxed);
+    const double outPos = outDeck.getPosition();
+    const bool outEnded = outDeck.isLoaded() && !outDeck.isPlaying()
+                          && outPos >= juce::jmax(0.0, outDeck.getLengthInSeconds() - 0.15);
+    const bool reached = (outDeck.isLoaded() && outDeck.isPlaying() && outPos >= triggerSec - 0.005)
+                         || outEnded;
+
+    if (!reached)
+        return;
+
+    slamCutArmed.store(false, std::memory_order_release);
+    outDeck.pause();
+
+    const double inStart = slamCutInStartSec.load(std::memory_order_relaxed);
+    if (inDeck.isLoaded())
+    {
+        if (inStart >= 0.0 && std::abs(inDeck.getPosition() - inStart) > 0.02)
+            inDeck.setPosition(inStart, false);
+        inDeck.play();
+    }
+
+    const float xf = slamCutTargetXf.load(std::memory_order_relaxed);
+    djMixer.setCrossfader(xf);
+    currentCrossfaderVal.store(xf, std::memory_order_release);
+    slamCutCompleted.store(true, std::memory_order_release);
 }
 
 void AudioEngine::processPhaseAlign()
 {
-    if (!tempoBlendActive.load()) return;
+    if (!tempoBlendActive.load() && !automixPhaseAlignActive.load(std::memory_order_acquire)) return;
     if (!deck1.isLoaded() || !deck2.isLoaded()) return;
 
     // P3 sobre P5: el BPM y el offset llegan del worker de analisis. Hasta que

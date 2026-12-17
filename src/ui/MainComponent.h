@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../audio/AudioEngine.h"
+#include "../audio/AutomixTransitionEngine.h"
 #include "../midi/MidiManager.h"
 #include "TopBarComponent.h"
 #include "DeckComponent.h"
@@ -9,6 +10,7 @@
 #include "FxPanelComponent.h"
 #include "SamplerPanelComponent.h"
 #include "ScrollingWaveform.h"
+#include "Ddj200ConsoleComponent.h"
 #include "../services/UpdateService.h"
 #include "../services/QrCodeDjService.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -46,11 +48,38 @@ private:
     MixerComponent mixer;
     LibraryComponent library;
     ScrollingWaveform precisionWaves; // P48: vista ONDA (oculta por defecto)
+    Ddj200ConsoleComponent ddj200Console; // Modo visual y funcional Pioneer DDJ-200
+    class Ddj200SplitterBar : public juce::Component
+    {
+    public:
+        Ddj200SplitterBar();
+        void paint(juce::Graphics& g) override;
+        void mouseEnter(const juce::MouseEvent&) override { hover = true; repaint(); }
+        void mouseExit(const juce::MouseEvent&) override { hover = false; repaint(); }
+        void mouseDown(const juce::MouseEvent& e) override { if (onMouseDown) onMouseDown(e); }
+        void mouseDrag(const juce::MouseEvent& e) override { if (onMouseDrag) onMouseDrag(e); }
+        void mouseUp(const juce::MouseEvent& e) override { if (onMouseUp) onMouseUp(e); }
+        void mouseDoubleClick(const juce::MouseEvent&) override { if (onReset) onReset(); }
+
+        std::function<void(const juce::MouseEvent&)> onMouseDown, onMouseDrag, onMouseUp;
+        std::function<void()> onReset;
+    private:
+        bool hover { false };
+    };
+    Ddj200SplitterBar ddj200Splitter;
+    float ddj200SplitRatio { 0.45f }; // proporción de altura asignada a la consola DDJ-200
+    float ddj200DragStartRatio { 0.45f };
+    int ddj200DragStartY { 0 };
+    void saveDdj200SplitRatio();
     int wavesHeight { 0 }; // P76: alto de la franja ONDA, calculado una vez en resized()
 
     bool isFxPanelVisible { true };
     bool isSamplerPanelVisible { false };
     bool isWavesViewVisible { false };
+    TopBarComponent::LayoutMode currentLayoutMode { TopBarComponent::LayoutMode::TwoDecks };
+
+    void setLayoutMode(TopBarComponent::LayoutMode mode, bool persist = true);
+    void loadLayoutModeFromSettings();
 
     // P82: instantánea del dispositivo de audio antes de seguir a una controladora.
     juce::String audioDeviceBeforeController;
@@ -63,14 +92,13 @@ private:
     std::unique_ptr<juce::TooltipWindow> tooltipWindow;
 
     // Automix orchestration state
+    std::unique_ptr<AutomixTransitionEngine> automixEngine;
     std::vector<TrackItem> automixPlaylist;
+    std::vector<AutomixTransitionRecipe> automixRecipes;
     int automixCurrentIndex { -1 };
     bool automixActive { false };
     int automixActiveDeck { 0 };
-    bool automixTransitioning { false };
     bool smartAutomixBusy { false };
-    float automixCrossfaderTarget { 0.0f };
-    float automixCrossfaderStep { 0.0f };
 
     // Session playback history (to prevent repeating recently played tracks in AI Match / AutoMix)
     struct SessionTrackEntry
@@ -92,9 +120,10 @@ private:
 
     void toggleSamplerPanel(); // P78: alterna el panel de samplers (top bar + MIDI)
     void updateAudioOutputForController(); // P82: salida de audio según controladora MIDI conectada
-    void startAutomix(const std::vector<TrackItem>& tracks);
+    void startAutomix(const std::vector<TrackItem>& tracks,
+                      const std::vector<AutomixTransitionRecipe>& recipes = {});
     void stopAutomix();
-    void automixAdvance();
+    void onAutomixTransitionDone(int newActiveDeckIdx);
     void startSmartAutomix();
     void openSettings(int targetTab = 0);
     void openGridEditor(int deckIndex);

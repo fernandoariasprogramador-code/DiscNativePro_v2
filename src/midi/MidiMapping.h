@@ -97,6 +97,7 @@ struct MidiActionDefinition
     MidiBinding factoryBinding;   // default de fábrica (tabla Pioneer DDJ), inmutable
     // F4: la acción solo dispara mientras SHIFT está pulsado (capa shifted).
     bool requiresShift { false };
+    bool factoryRequiresShift { false };
 };
 
 // Dos acciones entran en conflicto si escuchan el mismo mensaje MIDI:

@@ -217,6 +217,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     const float width = area.getWidth();
     const float height = area.getHeight();
     const float centerX = std::floor(area.getCentreX());
+    const float centerY = area.getCentreY();
     const float baselineY = invert ? area.getY() : area.getBottom();
     const double currentPos = player.getPosition();
 
@@ -261,6 +262,12 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         g.drawVerticalLine((int)x, area.getY(), area.getBottom());
     }
 
+    if (centeredMirrorMode)
+    {
+        g.setColour(juce::Colours::white.withAlpha(0.08f));
+        g.drawHorizontalLine(static_cast<int>(centerY), area.getX(), area.getRight());
+    }
+
     // 2. Barras 3 bandas con indice fraccional + interpolacion (anti-peine,
     // patron VerticalWaveform). Orden: graves -> medios -> agudos.
     const float stepPixels = 2.0f;
@@ -280,16 +287,35 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         const float midV  = mid[i0]  + fr * (mid[i1]  - mid[i0]);
         const float highV = high[i0] + fr * (high[i1] - high[i0]);
 
-        const float dir = invert ? 1.0f : -1.0f;
+        if (centeredMirrorMode)
+        {
+            const float maxHalf = height * 0.44f;
+            const float hLow  = juce::jmax(1.5f, lowV * maxHalf * 0.96f);
+            const float hMid  = juce::jmax(1.0f, midV * maxHalf * 0.80f);
+            const float hHigh = juce::jmax(0.8f, highV * maxHalf * 0.60f);
 
-        g.setColour(WaveformTheme::low(deckIndex));
-        g.fillRect(x, baselineY, stepPixels, dir * lowV * height * 0.9f * 0.85f);
+            g.setColour(WaveformTheme::low(deckIndex));
+            g.fillRect(x, centerY - hLow, stepPixels, hLow * 2.0f);
 
-        g.setColour(WaveformTheme::mid(deckIndex));
-        g.fillRect(x, baselineY, stepPixels, dir * midV * height * 0.9f * 0.75f);
+            g.setColour(WaveformTheme::mid(deckIndex));
+            g.fillRect(x, centerY - hMid, stepPixels, hMid * 2.0f);
 
-        g.setColour(WaveformTheme::high(deckIndex));
-        g.fillRect(x, baselineY, stepPixels, dir * highV * height * 0.9f * 0.65f);
+            g.setColour(WaveformTheme::high(deckIndex));
+            g.fillRect(x, centerY - hHigh, stepPixels, hHigh * 2.0f);
+        }
+        else
+        {
+            const float dir = invert ? 1.0f : -1.0f;
+
+            g.setColour(WaveformTheme::low(deckIndex));
+            g.fillRect(x, baselineY, stepPixels, dir * lowV * height * 0.9f * 0.85f);
+
+            g.setColour(WaveformTheme::mid(deckIndex));
+            g.fillRect(x, baselineY, stepPixels, dir * midV * height * 0.9f * 0.75f);
+
+            g.setColour(WaveformTheme::high(deckIndex));
+            g.fillRect(x, baselineY, stepPixels, dir * highV * height * 0.9f * 0.65f);
+        }
     }
 
     // 3. Region de loop (P40): activo = relleno + bordes claros; definido
@@ -365,7 +391,8 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * pixelsPerSecond));
         if (right - left < 78.0f) continue;
         g.setColour(sectionColour(section.type));
-        const float y = invert ? area.getBottom() - 14.0f : area.getY() + 2.0f;
+        const float y = centeredMirrorMode ? (area.getBottom() - 13.0f)
+                                           : (invert ? area.getBottom() - 14.0f : area.getY() + 2.0f);
         g.drawText(sectionName(section.type, LanguageManager::getInstance().isSpanish()),
                    static_cast<int>(left) + 4, static_cast<int>(y), static_cast<int>(right - left) - 8, 12,
                    juce::Justification::centredLeft, true);
@@ -375,7 +402,8 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     // pegados al borde exterior de cada lane.
     g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
     g.setColour(juce::Colours::white.withAlpha(0.85f));
-    const float textY = invert ? area.getY() + 2.0f : area.getBottom() - 13.0f;
+    const float textY = centeredMirrorMode ? (area.getY() + 2.0f)
+                                           : (invert ? area.getY() + 2.0f : area.getBottom() - 13.0f);
     for (int b = firstBeat; b <= lastBeat; ++b)
     {
         if ((((b % 4) + 4) % 4) != 0)

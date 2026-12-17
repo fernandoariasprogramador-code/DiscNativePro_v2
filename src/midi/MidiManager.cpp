@@ -49,19 +49,52 @@ void MidiManager::rescanDevices()
         connectedDevices.add(dev.name);
     }
 
-    // Connect to corresponding MIDI output port for LED feedback (Pioneer DDJ-SB2, etc.)
+    // Connect only to real DJ controller MIDI output ports (never Microsoft GS Wavetable Synth,
+    // which causes audible piano/synth notes when LED feedback messages are sent).
+    auto isSoftwareSynth = [](const juce::String& name) {
+        return name.containsIgnoreCase("wavetable")
+            || name.containsIgnoreCase("microsoft gs")
+            || name.containsIgnoreCase("midi mapper")
+            || name.containsIgnoreCase("synth");
+    };
+
     auto outDevices = juce::MidiOutput::getAvailableDevices();
     for (const auto& outDev : outDevices)
     {
-        if (outDev.name.containsIgnoreCase("DDJ") || outDev.name.containsIgnoreCase("Pioneer"))
+        if (isSoftwareSynth(outDev.name))
+            continue;
+
+        if (outDev.name.containsIgnoreCase("DDJ")
+            || outDev.name.containsIgnoreCase("Pioneer")
+            || outDev.name.containsIgnoreCase("Denon")
+            || outDev.name.containsIgnoreCase("Traktor")
+            || outDev.name.containsIgnoreCase("Numark")
+            || outDev.name.containsIgnoreCase("Hercules"))
         {
             midiOutput = juce::MidiOutput::openDevice(outDev.identifier);
-            break;
+            if (midiOutput != nullptr)
+                break;
         }
     }
-    if (midiOutput == nullptr && !outDevices.isEmpty())
+    if (midiOutput == nullptr)
     {
-        midiOutput = juce::MidiOutput::openDevice(outDevices[0].identifier);
+        for (const auto& outDev : outDevices)
+        {
+            if (isSoftwareSynth(outDev.name))
+                continue;
+            for (const auto& inName : connectedDevices)
+            {
+                if (outDev.name.equalsIgnoreCase(inName)
+                    || outDev.name.containsIgnoreCase(inName)
+                    || inName.containsIgnoreCase(outDev.name))
+                {
+                    midiOutput = juce::MidiOutput::openDevice(outDev.identifier);
+                    break;
+                }
+            }
+            if (midiOutput != nullptr)
+                break;
+        }
     }
 
     // P27: al (re)abrir una salida, reenviar el estado completo de los LEDs.
@@ -243,7 +276,10 @@ void MidiManager::updateLeds()
 
     static constexpr const char* kLedActions[] = {
         "deck1_play", "deck2_play",
-        "mixer_cue_d1", "mixer_cue_d2",
+        "deck1_cue", "deck2_cue",
+        "deck1_sync", "deck2_sync",
+        "mixer_cue_d1", "mixer_cue_d2", "mixer_cue_master",
+        "mixer_transition_fx",
         "deck1_range", "deck2_range",
         "pad_slip_d1", "pad_slip_d2",
         "pad_hotcue1_d1", "pad_hotcue2_d1", "pad_hotcue3_d1", "pad_hotcue4_d1",
@@ -275,8 +311,10 @@ void MidiManager::updateLeds()
             const int note = outBinding->number;
             if (state)
                 sendMidiMessage(juce::MidiMessage::noteOn(ch, note, (juce::uint8)127));
-            else if (activeProfile == MidiControllerFamily::PioneerDDJ
-                     && (actionId == "mixer_cue_d1" || actionId == "mixer_cue_d2"))
+            else if (isPioneerFamily(activeProfile)
+                     && (actionId == "mixer_cue_d1" || actionId == "mixer_cue_d2"
+                         || actionId == "mixer_cue_master" || actionId == "mixer_transition_fx"
+                         || actionId.startsWith("pad_hotcue")))
                 sendMidiMessage(juce::MidiMessage::noteOn(ch, note, (juce::uint8)0));
             else
                 sendMidiMessage(juce::MidiMessage::noteOff(ch, note));
@@ -307,8 +345,8 @@ void MidiManager::handleJogWheel(int deckIndex, int cc, int val)
     // DJ Standard sensitivity: ~5.0 seconds per full turn (~600 ticks/revolution)
     constexpr double kSecPerTick = 0.00833;
 
-    // Shifted mode (CC 38 or CC 31): Fast search / seek across track (5x: ~25 sec/turn)
-    if (cc == 38 || cc == 31)
+    // Shifted mode (CC 38, CC 31, or SHIFT held): Fast search / seek across track (5x: ~25 sec/turn)
+    if (cc == 38 || cc == 31 || shiftHeld.load())
     {
         deck.seekRelative(static_cast<double>(delta) * kSecPerTick * 5.0);
         return;
@@ -395,6 +433,11 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
     {
         if (message.isNoteOn())
         {
+            if (activeProfile == MidiControllerFamily::PioneerDDJ200 && shiftHeld.load())
+            {
+                engine.getDeck(0).setPosition(0.0, true);
+                return true;
+            }
             if (onCue) juce::MessageManager::callAsync([this]() { if (onCue) onCue(0); });
             else engine.getDeck(0).triggerCue();
             return true;
@@ -416,7 +459,24 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
         }
         if (pressed)
         {
+            if (activeProfile == MidiControllerFamily::PioneerDDJ200 && shiftHeld.load())
+            {
+                if (onPadModeCycle)
+                    juce::MessageManager::callAsync([this, deck]() { if (onPadModeCycle) onPadModeCycle(deck); });
+                return true;
+            }
             engine.syncDeckTo(deck);
+            engine.armPhaseAlign(deck == 0 ? 1 : 0);
+            return true;
+        }
+    }
+    else if (id == "deck1_pad_mode_next" || id == "deck2_pad_mode_next")
+    {
+        if (message.isNoteOn())
+        {
+            const int deck = (id == "deck2_pad_mode_next") ? 1 : 0;
+            if (onPadModeCycle)
+                juce::MessageManager::callAsync([this, deck]() { if (onPadModeCycle) onPadModeCycle(deck); });
             return true;
         }
     }
@@ -486,6 +546,11 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
     {
         if (message.isNoteOn())
         {
+            if (activeProfile == MidiControllerFamily::PioneerDDJ200 && shiftHeld.load())
+            {
+                engine.getDeck(1).setPosition(0.0, true);
+                return true;
+            }
             if (onCue) juce::MessageManager::callAsync([this]() { if (onCue) onCue(1); });
             else engine.getDeck(1).triggerCue();
             return true;
@@ -658,7 +723,7 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
             // DDJ-SB2, decodificamos 14 bits aquí y el fallback ya no corre.
             const int mch = message.getChannel();
             const int mcc = message.getControllerNumber();
-            if (activeProfile == MidiControllerFamily::PioneerDDJ
+            if (isPioneerFamily(activeProfile)
                 && mch == 7 && (mcc == 31 || mcc == 63))
                 applyPioneerCrossfader(mcc, message.getControllerValue());
             else
@@ -679,7 +744,7 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
         if (message.isController())
         {
             const int cc = message.getControllerNumber();
-            if (activeProfile == MidiControllerFamily::PioneerDDJ
+            if (isPioneerFamily(activeProfile)
                 && message.getChannel() == 7 && (cc == 5 || cc == 37))
                 applyPioneerHeadphoneMix(cc, val);
             else
@@ -703,6 +768,64 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
             bool s = !engine.getMixer().getChannel(1).isCue();
             engine.getMixer().getChannel(1).setCue(s);
             return true; // P27: el LED lo envía el follower
+        }
+    }
+    else if (id == "mixer_cue_master")
+    {
+        if (message.isNoteOn())
+        {
+            if (onHeadphoneMasterCueToggle)
+            {
+                juce::MessageManager::callAsync([this]() { if (onHeadphoneMasterCueToggle) onHeadphoneMasterCueToggle(); });
+            }
+            else
+            {
+                const float cur = engine.getMixer().getCueMix();
+                engine.getMixer().setCueMix(cur < 0.25f ? 0.5f : 0.0f);
+            }
+            return true;
+        }
+    }
+    else if (id == "mixer_transition_fx")
+    {
+        if (message.isNoteOn())
+        {
+            if (onTransitionFxToggle)
+            {
+                juce::MessageManager::callAsync([this]() { if (onTransitionFxToggle) onTransitionFxToggle(); });
+            }
+            else
+            {
+                auto& mx = engine.getMixer();
+                mx.setTransitionFxEnabled(!mx.isTransitionFxEnabled());
+            }
+            return true;
+        }
+    }
+    else if (id == "mixer_phrase_sync")
+    {
+        if (message.isNoteOn())
+        {
+            if (onPhraseSync)
+            {
+                juce::MessageManager::callAsync([this]() { if (onPhraseSync) onPhraseSync(); });
+            }
+            else
+            {
+                const float xf = engine.getMixer().getCrossfader();
+                const int targetDeck = (xf <= 0.0f) ? 1 : 0;
+                juce::MessageManager::callAsync([this, targetDeck]() { engine.phraseSyncDeckTo(targetDeck); });
+            }
+            return true;
+        }
+    }
+    else if (id == "mixer_ai_hook")
+    {
+        if (message.isNoteOn())
+        {
+            if (onAiHookToggle)
+                juce::MessageManager::callAsync([this]() { if (onAiHookToggle) onAiHookToggle(); });
+            return true;
         }
     }
 
@@ -751,14 +874,28 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
     // Pads / Hot Cues
     else if (id.startsWith("pad_hotcue"))
     {
+        const int padIdx = id.fromFirstOccurrenceOf("hotcue", false, false)
+                              .upToFirstOccurrenceOf("_d", false, false).getIntValue() - 1;
+        if (padIdx < 0 || padIdx >= DeckPlayer::numHotCues)
+            return false;
+
+        int deck = id.endsWith("_d1") ? 0 : 1;
+        if (activeProfile == MidiControllerFamily::PioneerDDJ200 && onPadAction)
+        {
+            const bool isOn = message.isNoteOn();
+            const bool isOff = message.isNoteOff(true) && !isOn;
+            if (isOn || isOff)
+            {
+                const bool shifted = shiftHeld.load();
+                juce::MessageManager::callAsync([this, deck, padIdx, shifted, isOn]() {
+                    if (onPadAction) onPadAction(deck, padIdx, shifted, isOn);
+                });
+                return true;
+            }
+        }
+
         if (message.isNoteOn())
         {
-            const int padIdx = id.fromFirstOccurrenceOf("hotcue", false, false)
-                                  .upToFirstOccurrenceOf("_d", false, false).getIntValue() - 1;
-            if (padIdx < 0 || padIdx >= DeckPlayer::numHotCues)
-                return false;
-
-            int deck = id.endsWith("_d1") ? 0 : 1;
             auto& d = engine.getDeck(deck);
             if (d.hasHotCue(padIdx)) d.jumpToHotCue(padIdx);
             else d.setHotCue(padIdx, d.getPosition());
@@ -886,6 +1023,8 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
 
 void MidiManager::handleIncomingMidiMessage(juce::MidiInput* /*source*/, const juce::MidiMessage& message)
 {
+    lastMidiActivityMs.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
+
     // Format message description for live UI monitor
     if (onMidiActivity)
     {
@@ -929,7 +1068,7 @@ void MidiManager::handleIncomingMidiMessage(juce::MidiInput* /*source*/, const j
     // P68: touch del plato DDJ-SB2 (notes 54/53/103 en ch 1/2) → scratch.
     // Se procesa ANTES del learn/mapping para que el gesto de tocar el disco
     // siempre arranque/termine el scratch, igual que ratón en JogWheel.cpp.
-    if (activeProfile == MidiControllerFamily::PioneerDDJ
+    if (isPioneerFamily(activeProfile)
         && (message.isNoteOn() || message.isNoteOff(true)))
     {
         const int ch = message.getChannel();
@@ -970,6 +1109,12 @@ void MidiManager::handleIncomingMidiMessage(juce::MidiInput* /*source*/, const j
         const bool pressed = message.isNoteOn()
                           || (message.isController() && message.getControllerValue() >= 64);
         shiftHeld.store(pressed);
+        if (onShiftChanged)
+        {
+            juce::MessageManager::callAsync([this, pressed]() {
+                if (onShiftChanged) onShiftChanged(pressed);
+            });
+        }
         return;
     }
 
@@ -1229,10 +1374,10 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
             }
         }
 
-        // 4. Mixer / Master Channel (Pioneer DDJ-SB2 sends Filter and Headphones Mix on Channel 7)
+        // 4. Mixer / Master Channel (Pioneer DDJ-SB2 / DDJ-200 sends Filter and Headphones Mix on Channel 7)
         if (ch == 7)
         {
-            if (activeProfile == MidiControllerFamily::PioneerDDJ && (cc == 5 || cc == 37))
+            if (isPioneerFamily(activeProfile) && (cc == 5 || cc == 37))
             {
                 const MidiBinding nativeMix { MidiMessageType::CC, 7, 5 };
                 const auto& mixBinding = mappingManager.findAction("mixer_phones_mix")->binding;
@@ -1480,9 +1625,42 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
             }
         }
 
-        // 3. Pioneer DDJ-SB2 Channel 7: Browse Click & Load Buttons
+        // 3. Pioneer DDJ-SB2 / DDJ-200 Channel 7: Browse, Master Cue, Transition FX & Phrase Sync
         if (ch == 7)
         {
+            if (note == 99) // DDJ-200 Headphone Master Cue (0x63)
+            {
+                if (onHeadphoneMasterCueToggle)
+                    juce::MessageManager::callAsync([this]() { if (onHeadphoneMasterCueToggle) onHeadphoneMasterCueToggle(); });
+                else
+                {
+                    const float cur = engine.getMixer().getCueMix();
+                    engine.getMixer().setCueMix(cur < 0.25f ? 0.5f : 0.0f);
+                }
+                return;
+            }
+            if (note == 118 || note == 90) // DDJ-200 Transition FX (0x76) / Shift: Phrase Sync (0x5A)
+            {
+                const bool shifted = shiftHeld.load() || (note == 90);
+                if (shifted)
+                {
+                    if (onPhraseSync)
+                        juce::MessageManager::callAsync([this]() { if (onPhraseSync) onPhraseSync(); });
+                    else
+                    {
+                        const int targetDeck = (engine.getMixer().getCrossfader() <= 0.0f) ? 1 : 0;
+                        juce::MessageManager::callAsync([this, targetDeck]() { engine.phraseSyncDeckTo(targetDeck); });
+                    }
+                }
+                else
+                {
+                    if (onTransitionFxToggle)
+                        juce::MessageManager::callAsync([this]() { if (onTransitionFxToggle) onTransitionFxToggle(); });
+                    else
+                        engine.getMixer().setTransitionFxEnabled(!engine.getMixer().isTransitionFxEnabled());
+                }
+                return;
+            }
             if (note == 65) // BROWSE push (click)
             {
                 if (onBrowseClick)
@@ -1601,6 +1779,27 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
             {
                 engine.getDeck(1).triggerCue();
             }
+        }
+        // DDJ-200 Performance Pads: Deck 1 (Ch 8 unshifted, Ch 9 shifted), Deck 2 (Ch 10 unshifted, Ch 11 shifted)
+        if (activeProfile == MidiControllerFamily::PioneerDDJ200
+            && (ch == 8 || ch == 9 || ch == 10 || ch == 11) && note >= 0 && note <= 7)
+        {
+            const int deckIdx = (ch == 8 || ch == 9) ? 0 : 1;
+            const bool padShifted = (ch == 9 || ch == 11) || shiftHeld.load();
+            if (onPadAction)
+            {
+                juce::MessageManager::callAsync([this, deckIdx, note, padShifted]() {
+                    if (onPadAction) onPadAction(deckIdx, note, padShifted, true);
+                });
+            }
+            else
+            {
+                auto& d = engine.getDeck(deckIdx);
+                if (padShifted) d.clearHotCue(note);
+                else if (d.hasHotCue(note)) d.jumpToHotCue(note);
+                else d.setHotCue(note, d.getPosition());
+            }
+            return;
         }
         // Hot Cues Deck 1: Notes 0..3 on Ch 8 (DDJ-SB2) or Notes 1..4 (Generic)
         else if ((ch == 8 && note >= 0 && note <= 3) || (note >= 1 && note <= 4))

@@ -13,6 +13,7 @@
 #include "../services/VdjMappingImporter.h"
 #include "../services/QrCodeDjService.h"
 #include "../audio/Mp3Exporter.h"
+#include "../audio/AutomixTransitionEngine.h"
 #include "UiPalette.h"
 
 #if JUCE_MAC
@@ -498,6 +499,29 @@ void SettingsModalComponent::setupGeneralTab()
     ytAutoplayToggle.setColour(juce::ToggleButton::textColourId, juce::Colours::white.withAlpha(0.85f));
     bodyContent.addChildComponent(ytAutoplayToggle);
 
+    automixMixPointLabel.setText(LanguageManager::trUtf8("Punto de mezcla Auto-DJ:", "Auto-DJ Mix Point:"), juce::dontSendNotification);
+    automixMixPointLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
+    automixMixPointLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
+    bodyContent.addChildComponent(automixMixPointLabel);
+
+    automixMixPointCombo.addItem(LanguageManager::trUtf8("Mitad del tema (~40 %, tras el primer coro)",
+                                                         "Mid-track (~40%, after first chorus)"), 1);
+    automixMixPointCombo.addItem(LanguageManager::trUtf8("Tema completo (~75–85 %, tras el último coro)",
+                                                         "Full track (~75–85%, after last chorus)"), 2);
+    automixMixPointCombo.setSelectedId(
+        AutomixTransitionEngine::getMixPointModeSetting() == AutomixMixPointMode::FullTrack ? 2 : 1,
+        juce::dontSendNotification);
+    automixMixPointCombo.setTooltip(LanguageManager::trUtf8(
+        "Elige si Auto-DJ mezcla tras el primer coro (~40%) o espera al último coro (~75-85%)",
+        "Choose whether Auto-DJ mixes after the first chorus (~40%) or waits for the last chorus (~75-85%)"));
+    automixMixPointCombo.onChange = [this]() {
+        const auto mode = (automixMixPointCombo.getSelectedId() == 2)
+                              ? AutomixMixPointMode::FullTrack
+                              : AutomixMixPointMode::MidTrack;
+        AutomixTransitionEngine::setMixPointModeSetting(mode);
+    };
+    bodyContent.addChildComponent(automixMixPointCombo);
+
     // Section 2: Visualización y Rendimiento
     generalSectionDisplay.setText(juce::String::fromUTF8("Visualización y Rendimiento"), juce::dontSendNotification);
     generalSectionDisplay.setFont(juce::FontOptions(UiType::section, juce::Font::bold));
@@ -954,6 +978,18 @@ void SettingsModalComponent::refreshLanguage()
                                                             "YouTube autoplay: Start playing the video automatically when loaded on a deck"));
     ytAutoplayToggle.setTooltip(LanguageManager::trUtf8("El video arranca al cargarlo en la bandeja", "Video starts playing when loaded to a deck"));
 
+    automixMixPointLabel.setText(LanguageManager::trUtf8("Punto de mezcla Auto-DJ:", "Auto-DJ Mix Point:"), juce::dontSendNotification);
+    const int curMixPointId = automixMixPointCombo.getSelectedId();
+    automixMixPointCombo.clear(juce::dontSendNotification);
+    automixMixPointCombo.addItem(LanguageManager::trUtf8("Mitad del tema (~40 %, tras el primer coro)",
+                                                         "Mid-track (~40%, after first chorus)"), 1);
+    automixMixPointCombo.addItem(LanguageManager::trUtf8("Tema completo (~75–85 %, tras el último coro)",
+                                                         "Full track (~75–85%, after last chorus)"), 2);
+    automixMixPointCombo.setSelectedId(curMixPointId > 0 ? curMixPointId : 1, juce::dontSendNotification);
+    automixMixPointCombo.setTooltip(LanguageManager::trUtf8(
+        "Elige si Auto-DJ mezcla tras el primer coro (~40%) o espera al último coro (~75-85%)",
+        "Choose whether Auto-DJ mixes after the first chorus (~40%) or waits for the last chorus (~75-85%)"));
+
     generalSectionDisplay.setText(LanguageManager::trUtf8("Visualización y Rendimiento", "Display & Performance"), juce::dontSendNotification);
     waveformFpsLabel.setText(LanguageManager::trUtf8("Tasa de refresco de formas de onda:", "Waveform Refresh Rate:"), juce::dontSendNotification);
     int curFps = waveformFpsCombo.getSelectedId();
@@ -1066,6 +1102,13 @@ void SettingsModalComponent::refreshLanguage()
     cueMixLabel.setText(LanguageManager::trUtf8("Mezcla Auriculares (CUE a la izquierda / MASTER a la derecha):", "Headphone Mix (CUE left / MASTER right):"), juce::dontSendNotification);
     cueVolumeLabel.setText(LanguageManager::trUtf8("Volumen Master de Auriculares:", "Headphone Master Volume:"), juce::dontSendNotification);
 
+    splitMonoToggle.setButtonText(LanguageManager::trUtf8(
+        "Salida Splitter Mono (L = Master, R = Cue) — Cable Pioneer DDJ-200",
+        "Mono Splitter Output (L = Master, R = Cue) — Pioneer DDJ-200 Cable"));
+    splitMonoToggle.setTooltip(LanguageManager::trUtf8(
+        "Envía Master mono por el canal izquierdo y preescucha Cue mono por el canal derecho",
+        "Routes mono Master to Left channel and mono Cue pre-listening to Right channel"));
+
     // Bloque Micrófono / Talkover (P38: faltaba la re-traducción en caliente)
     soundSectionMic.setText(LanguageManager::trUtf8("Micrófono (Talkover)", "Microphone (Talkover)"), juce::dontSendNotification);
     micEnableToggle.setButtonText(LanguageManager::trUtf8("Habilitar micrófono (envía tu voz a la mezcla master)", "Enable microphone (sends your voice to the master mix)"));
@@ -1078,6 +1121,33 @@ void SettingsModalComponent::refreshLanguage()
     // Tab 3: MIDI
     midiTitleLabel.setText(LanguageManager::trUtf8("Controladores USB MIDI", "USB MIDI Controllers"), juce::dontSendNotification);
     midiDescLabel.setText(LanguageManager::trUtf8("DiscNativePro detecta automáticamente cualquier controladora DJ física conectada por USB (Pioneer DDJ, Hercules, Numark, Native Instruments). Mapea jog wheels, perillas de EQ, faders y pads.", "DiscNativePro automatically detects any USB physical DJ controller (Pioneer DDJ, Hercules, Numark, Native Instruments). Maps jog wheels, EQ knobs, faders and pads."), juce::dontSendNotification);
+    midiProfileLabel.setText(LanguageManager::trUtf8("Perfil de controladora MIDI:", "MIDI Controller Profile:"), juce::dontSendNotification);
+    {
+        const int curProf = midiProfileCombo.getSelectedId();
+        midiProfileCombo.clear(juce::dontSendNotification);
+        midiProfileCombo.addItem(LanguageManager::trUtf8("Automático (detección USB)", "Automatic (USB detection)"), 1);
+        midiProfileCombo.addItem("Pioneer DDJ (SB2 / 400 / FLX4)", 2);
+        midiProfileCombo.addItem("Pioneer DDJ-200", 3);
+        midiProfileCombo.addItem("Denon MC", 4);
+        midiProfileCombo.addItem(LanguageManager::trUtf8("Genérica", "Generic"), 5);
+        int resolved = curProf;
+        if (resolved <= 0)
+        {
+            if (!midi.getMappingManager().hasProfileOverride())
+                resolved = 1;
+            else
+            {
+                switch (midi.getMappingManager().getProfileOverride())
+                {
+                    case MidiControllerFamily::PioneerDDJ:    resolved = 2; break;
+                    case MidiControllerFamily::PioneerDDJ200: resolved = 3; break;
+                    case MidiControllerFamily::DenonMC:       resolved = 4; break;
+                    default:                                  resolved = 5; break;
+                }
+            }
+        }
+        midiProfileCombo.setSelectedId(resolved, juce::dontSendNotification);
+    }
     midiScanBtn.setButtonText(LanguageManager::trUtf8("Escanear Puertos", "Scan Ports"));
     midiImportMixxxBtn.setButtonText(LanguageManager::trUtf8("Importar Mixxx", "Import Mixxx"));
     midiImportVdjBtn.setButtonText(LanguageManager::trUtf8("Importar VDJ", "Import VDJ"));
@@ -1180,6 +1250,17 @@ void SettingsModalComponent::refreshLanguage()
     donateInfoCard.setText(LanguageManager::trUtf8("Tu aporte ayuda a:\n• Mantener el desarrollo activo y corregir errores.\n• Financiar hosting, licencias y pruebas en equipos reales.\n• Priorizar las funcionalidades que más pide la comunidad.", "Your contribution helps to:\n• Keep active development and bug fixes going.\n• Cover hosting, licenses and testing on real hardware.\n• Prioritize the features the community requests most."), juce::dontSendNotification);
 
     // Tab 8: Diseño
+    viewModeSectionLabel.setText(LanguageManager::trUtf8("Distribución de Consola", "Console Layout"), juce::dontSendNotification);
+    viewModeLabel.setText(LanguageManager::trUtf8("Modo de Vista Principal:", "Main View Mode:"), juce::dontSendNotification);
+    {
+        const int curView = viewModeCombo.getSelectedId();
+        viewModeCombo.clear(juce::dontSendNotification);
+        viewModeCombo.addItem(LanguageManager::trUtf8("2 Bandejas Clásico", "2 Decks Classic"), 1);
+        viewModeCombo.addItem(LanguageManager::trUtf8("Modo Ondas (Precision Waves)", "Waves Mode (Precision Waves)"), 2);
+        viewModeCombo.addItem(LanguageManager::trUtf8("Consola Pioneer DDJ-200", "Pioneer DDJ-200 Console"), 3);
+        if (curView > 0)
+            viewModeCombo.setSelectedId(curView, juce::dontSendNotification);
+    }
     designTitleLabel.setText(LanguageManager::trUtf8("Personalización de Waveforms", "Waveform Personalization"), juce::dontSendNotification);
     designDescLabel.setText(LanguageManager::trUtf8("Elige los colores de Graves, Medios y Agudos. Se aplican en vivo al wave de la bandeja seleccionada y se guardan automáticamente.", "Choose the Low, Mid and High colours. They apply live to the selected deck's waveform and save automatically."), juce::dontSendNotification);
     deckThemeLabel.setText(LanguageManager::trUtf8("Bandeja:", "Deck:"), juce::dontSendNotification);
@@ -1457,6 +1538,16 @@ void SettingsModalComponent::setupSoundTab()
         audioEngine.getMixer().setPhonesVolume((float)cueVolumeSlider.getValue());
     };
     bodyContent.addChildComponent(cueVolumeSlider);
+
+    splitMonoToggle.setButtonText(LanguageManager::trUtf8(
+        "Salida Splitter Mono (L = Master, R = Cue) — Cable Pioneer DDJ-200",
+        "Mono Splitter Output (L = Master, R = Cue) — Pioneer DDJ-200 Cable"));
+    splitMonoToggle.setToggleState(audioEngine.isSplitMonoOutput(), juce::dontSendNotification);
+    splitMonoToggle.setColour(juce::ToggleButton::textColourId, juce::Colours::white.withAlpha(0.88f));
+    splitMonoToggle.onClick = [this]() {
+        audioEngine.setSplitMonoOutput(splitMonoToggle.getToggleState());
+    };
+    bodyContent.addChildComponent(splitMonoToggle);
 }
 
 void SettingsModalComponent::setupMidiTab()
@@ -1471,6 +1562,24 @@ void SettingsModalComponent::setupMidiTab()
     midiDescLabel.setFont(juce::FontOptions(UiType::body));
     midiDescLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
     bodyContent.addChildComponent(midiDescLabel);
+
+    midiProfileLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
+    midiProfileLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(180, 185, 200));
+    bodyContent.addChildComponent(midiProfileLabel);
+
+    midiProfileCombo.onChange = [this]() {
+        switch (midiProfileCombo.getSelectedId())
+        {
+            case 2: midi.setControllerProfileOverride(true, MidiControllerFamily::PioneerDDJ); break;
+            case 3: midi.setControllerProfileOverride(true, MidiControllerFamily::PioneerDDJ200); break;
+            case 4: midi.setControllerProfileOverride(true, MidiControllerFamily::DenonMC); break;
+            case 5: midi.setControllerProfileOverride(true, MidiControllerFamily::Generic); break;
+            default: midi.setControllerProfileOverride(false, MidiControllerFamily::Generic); break;
+        }
+        if (midiMappingTable != nullptr)
+            midiMappingTable->refreshData();
+    };
+    bodyContent.addChildComponent(midiProfileCombo);
 
     midiDevicesHeader.setFont(juce::FontOptions(UiType::caption, juce::Font::bold));
     midiDevicesHeader.setColour(juce::Label::textColourId, juce::Colours::white);
@@ -2344,6 +2453,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(0, "Auto-CUE (primer beat al cargar)", "Auto-CUE (first beat on load)", &autoCueToggle);
     add(0, "Magic Cues (preset al cargar)", "Magic Cues (preset on load)", &magicCuesDefaultToggle);
     add(0, "Autoplay de YouTube", "YouTube autoplay", &ytAutoplayToggle);
+    add(0, "Punto de mezcla Auto-DJ (mitad del tema / completo)", "Auto-DJ mix point (mid-track / full)", &automixMixPointCombo);
     add(0, "Tasa de refresco de formas de onda", "Waveform refresh rate", &waveformFpsCombo);
     add(0, "Carpeta de grabaciones de sesión", "Session recordings folder", &recFolderEditor);
     add(0, "Modo de stems (separación de pistas)", "Stems mode (track separation)", &stemsModeCombo);
@@ -2369,6 +2479,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(2, "Curva del crossfader", "Crossfader curve", &crossfaderCurveCombo);
     add(2, "Mezcla cue (auriculares)", "Cue mix (headphones)", &cueMixSlider);
     add(2, "Volumen de cue", "Cue volume", &cueVolumeSlider);
+    add(2, "Salida Splitter Mono DDJ-200 (L=Master, R=Cue)", "DDJ-200 Mono Splitter Output (L=Master, R=Cue)", &splitMonoToggle);
     add(2, "Headroom del master", "Master headroom", &headroomCombo);
     add(2, "Limitador master", "Master limiter", &masterLimiterToggle);
     add(2, "Techo del limitador (dB)", "Limiter ceiling (dB)", &ceilingSlider);
@@ -2378,6 +2489,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(2, "Duck automático del micrófono", "Automatic microphone ducking", &micDuckAutoToggle);
 
     // Tab 3: MIDI
+    add(3, "Perfil de controladora MIDI (Pioneer DDJ-200)", "MIDI controller profile (Pioneer DDJ-200)", &midiProfileCombo);
     add(3, "Escanear puertos MIDI", "Scan MIDI ports", &midiScanBtn);
     add(3, "Importar mapeo Mixxx", "Import Mixxx mapping", &midiImportMixxxBtn);
     add(3, "Importar mapeo VDJ", "Import VDJ mapping", &midiImportVdjBtn);
@@ -2431,6 +2543,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(7, "Donar (Cafecito)", "Donate (Cafecito)", &donateBtn);
 
     // Tab 8: Diseno
+    add(8, "Modo de vista principal (Pioneer DDJ-200)", "Main view mode (Pioneer DDJ-200)", &viewModeCombo);
     add(8, "Tema de color de la bandeja", "Deck color theme", &deckTheme1Btn);
     add(8, "Color de los graves de la onda", "Waveform low color", &waveLowSwatch);
     add(8, "Color de los medios de la onda", "Waveform mid color", &waveMidSwatch);
@@ -2617,7 +2730,8 @@ void SettingsModalComponent::setupAITab()
                                UiPalette::accent.withAlpha(0.55f));
     aiTestBtn.onClick = [this]() {
         AIProvider p = providerFromComboId(aiProviderCombo.getSelectedId());
-        aiTestStatusLabel.setText(LanguageManager::trUtf8("Probando conexión…", "Testing connection…"),
+        aiTestStatusLabel.setText(LanguageManager::trUtf8("Consultando modelos y probando conexión…",
+                                                          "Fetching models and testing connection…"),
                                   juce::dontSendNotification);
         aiTestStatusLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
         juce::Component::SafePointer<SettingsModalComponent> safeThis(this);
@@ -2626,9 +2740,46 @@ void SettingsModalComponent::setupAITab()
             aiApiKeyEditor.getText().trim(),
             aiModelCombo.getText().trim(),
             aiLocalUrlEditor.getText().trim(),
-            [safeThis](bool ok, const juce::String& message) {
+            [safeThis, p](bool ok,
+                          const juce::String& message,
+                          const juce::StringArray& fetchedModels,
+                          const juce::String& resolvedModel) {
                 if (safeThis == nullptr)
                     return;
+
+                // Solo actualizar el combo si el proveedor seleccionado sigue siendo el mismo
+                if (providerFromComboId(safeThis->aiProviderCombo.getSelectedId()) == p)
+                {
+                    if (!fetchedModels.isEmpty())
+                    {
+                        safeThis->aiModelCombo.clear(juce::dontSendNotification);
+                        for (int i = 0; i < fetchedModels.size(); ++i)
+                            safeThis->aiModelCombo.addItem(fetchedModels[i], i + 1);
+
+                        int selIdx = -1;
+                        for (int i = 0; i < fetchedModels.size(); ++i)
+                        {
+                            if (fetchedModels[i].equalsIgnoreCase(resolvedModel))
+                            {
+                                selIdx = i;
+                                break;
+                            }
+                        }
+                        if (selIdx >= 0)
+                            safeThis->aiModelCombo.setSelectedId(selIdx + 1, juce::dontSendNotification);
+                        else if (resolvedModel.isNotEmpty())
+                            safeThis->aiModelCombo.setText(resolvedModel, juce::dontSendNotification);
+                    }
+                    else if (ok && resolvedModel.isNotEmpty())
+                    {
+                        safeThis->aiModelCombo.setText(resolvedModel, juce::dontSendNotification);
+                    }
+
+                    if (ok && resolvedModel.isNotEmpty())
+                        AIService::setModel(p, resolvedModel);
+                    safeThis->updateTabVisibility();
+                }
+
                 safeThis->aiTestStatusLabel.setText(message, juce::dontSendNotification);
                 safeThis->aiTestStatusLabel.setColour(
                     juce::Label::textColourId,
@@ -2689,6 +2840,41 @@ void SettingsModalComponent::setupDonateTab()
 
 void SettingsModalComponent::setupDesignTab()
 {
+    viewModeSectionLabel.setFont(juce::FontOptions(UiType::heading, juce::Font::bold));
+    viewModeSectionLabel.setColour(juce::Label::textColourId, UiPalette::accentBright);
+    bodyContent.addChildComponent(viewModeSectionLabel);
+
+    viewModeLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
+    viewModeLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(180, 185, 200));
+    bodyContent.addChildComponent(viewModeLabel);
+
+    int initialViewId = 1;
+    {
+        auto file = AudioEngine::getSettingsFile();
+        if (file.existsAsFile())
+        {
+            auto json = juce::JSON::parse(file);
+            if (json.isObject() && json.hasProperty("ui.layoutMode"))
+            {
+                const auto m = json["ui.layoutMode"].toString().toLowerCase();
+                if (m == "waves")       initialViewId = 2;
+                else if (m == "ddj200") initialViewId = 3;
+            }
+        }
+    }
+    viewModeCombo.addItem("2 Bandejas", 1);
+    viewModeCombo.addItem("Modo Ondas", 2);
+    viewModeCombo.addItem("Consola Pioneer DDJ-200", 3);
+    viewModeCombo.setSelectedId(initialViewId, juce::dontSendNotification);
+    viewModeCombo.onChange = [this]() {
+        TopBarComponent::LayoutMode mode = TopBarComponent::LayoutMode::TwoDecks;
+        if (viewModeCombo.getSelectedId() == 2)      mode = TopBarComponent::LayoutMode::Waves;
+        else if (viewModeCombo.getSelectedId() == 3) mode = TopBarComponent::LayoutMode::Ddj200;
+        if (onLayoutModeSelected)
+            onLayoutModeSelected(mode);
+    };
+    bodyContent.addChildComponent(viewModeCombo);
+
     designTitleLabel.setText(juce::String::fromUTF8("Personalización de Waveforms"), juce::dontSendNotification);
     designTitleLabel.setFont(juce::FontOptions(UiType::heading, juce::Font::bold));
     designTitleLabel.setColour(juce::Label::textColourId, UiPalette::accentBright);
@@ -3242,6 +3428,8 @@ void SettingsModalComponent::updateTabVisibility()
     autoCueToggle.setVisible(isGeneral);
     magicCuesDefaultToggle.setVisible(isGeneral);
     ytAutoplayToggle.setVisible(isGeneral);
+    automixMixPointLabel.setVisible(isGeneral);
+    automixMixPointCombo.setVisible(isGeneral);
     generalSectionDisplay.setVisible(isGeneral);
     waveformFpsLabel.setVisible(isGeneral);
     waveformFpsCombo.setVisible(isGeneral);
@@ -3318,6 +3506,7 @@ void SettingsModalComponent::updateTabVisibility()
     cueMixSlider.setVisible(isSound);
     cueVolumeLabel.setVisible(isSound);
     cueVolumeSlider.setVisible(isSound);
+    splitMonoToggle.setVisible(isSound);
     soundSectionMixer.setVisible(isSound);
     eqModeLabel.setVisible(isSound);
     eqModeCombo.setVisible(isSound);
@@ -3334,6 +3523,8 @@ void SettingsModalComponent::updateTabVisibility()
     bool isMidi = (activeTab == 3);
     midiTitleLabel.setVisible(isMidi);
     midiDescLabel.setVisible(isMidi);
+    midiProfileLabel.setVisible(isMidi);
+    midiProfileCombo.setVisible(isMidi);
     midiDevicesHeader.setVisible(isMidi);
     midiScanBtn.setVisible(isMidi);
     midiImportMixxxBtn.setVisible(isMidi);
@@ -3506,6 +3697,9 @@ void SettingsModalComponent::updateTabVisibility()
 
     // Design components (Tab 8)
     bool isDesign = (activeTab == 8);
+    viewModeSectionLabel.setVisible(isDesign);
+    viewModeLabel.setVisible(isDesign);
+    viewModeCombo.setVisible(isDesign);
     designTitleLabel.setVisible(isDesign);
     designDescLabel.setVisible(isDesign);
     deckThemeLabel.setVisible(isDesign);
@@ -3881,6 +4075,11 @@ void SettingsModalComponent::resized()
         gArea.removeFromTop(4);
 
         ytAutoplayToggle.setBounds(gArea.removeFromTop(22));
+        gArea.removeFromTop(6);
+
+        auto rowMixPoint = gArea.removeFromTop(24);
+        automixMixPointLabel.setBounds(rowMixPoint.removeFromLeft(182));
+        automixMixPointCombo.setBounds(rowMixPoint);
         gArea.removeFromTop(8);
 
         generalSectionDisplay.setBounds(gArea.removeFromTop(18));
@@ -4011,6 +4210,9 @@ void SettingsModalComponent::resized()
         auto cvRow = sArea.removeFromTop(22);
         cueVolumeLabel.setBounds(cvRow.removeFromLeft(220));
         cueVolumeSlider.setBounds(cvRow);
+        sArea.removeFromTop(4);
+
+        splitMonoToggle.setBounds(sArea.removeFromTop(22));
         sArea.removeFromTop(8);
 
         soundSectionMixer.setBounds(sArea.removeFromTop(18));
@@ -4067,6 +4269,11 @@ void SettingsModalComponent::resized()
         midiTitleLabel.setBounds(mArea.removeFromTop(22));
         mArea.removeFromTop(4);
         midiDescLabel.setBounds(mArea.removeFromTop(36));
+        mArea.removeFromTop(8);
+
+        auto profRow = mArea.removeFromTop(24);
+        midiProfileLabel.setBounds(profRow.removeFromLeft(210));
+        midiProfileCombo.setBounds(profRow.removeFromLeft(240));
         mArea.removeFromTop(10);
 
         auto devHeaderRow = mArea.removeFromTop(26);
@@ -4306,6 +4513,13 @@ void SettingsModalComponent::resized()
     // --- Tab 8: Diseño Layout (Unconditionally set bounds) ---
     {
         auto tArea = body;
+        viewModeSectionLabel.setBounds(tArea.removeFromTop(22));
+        tArea.removeFromTop(6);
+        auto vmRow = tArea.removeFromTop(26);
+        viewModeLabel.setBounds(vmRow.removeFromLeft(210));
+        viewModeCombo.setBounds(vmRow.removeFromLeft(260));
+        tArea.removeFromTop(16);
+
         designTitleLabel.setBounds(tArea.removeFromTop(22));
         tArea.removeFromTop(4);
         designDescLabel.setBounds(tArea.removeFromTop(34));

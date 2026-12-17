@@ -40,6 +40,24 @@ TopBarComponent::TopBarComponent()
     smpButton.setTooltip(LanguageManager::trUtf8("Abrir el panel del Sampler", "Open the Sampler panel"));
     addAndMakeVisible(smpButton);
 
+    ddj200Button.setText("DDJ-200");
+    ddj200Button.setFontSize(10.5f);
+    ddj200Button.setCornerRadius(6.0f);
+    ddj200Button.setCustomColours(juce::Colour::fromRGB(24, 26, 32),
+                                  juce::Colour::fromRGB(205, 212, 224),
+                                  juce::Colour::fromRGB(244, 63, 94),
+                                  juce::Colour::fromRGB(45, 50, 65));
+    ddj200Button.onClick = [this]()
+    {
+        const LayoutMode target = (currentLayoutMode == LayoutMode::Ddj200)
+                                    ? LayoutMode::TwoDecks
+                                    : LayoutMode::Ddj200;
+        setLayoutMode(target);
+        if (onLayoutModeChanged)
+            onLayoutModeChanged(target);
+    };
+    addAndMakeVisible(ddj200Button);
+
     // 2. Center Brand
     brandLabel.setText("DiscNativePro", juce::dontSendNotification);
     brandLabel.setFont(juce::FontOptions(15.0f, juce::Font::bold));
@@ -77,18 +95,25 @@ TopBarComponent::TopBarComponent()
     layoutBadge.onClick = [this]()
     {
         juce::PopupMenu menu;
-        menu.addItem(1, LanguageManager::trUtf8("2 Bandejas", "2 Decks"), true, !isWavesActive);
-        menu.addItem(2, LanguageManager::trUtf8("Modo Ondas", "Waves Mode"), true, isWavesActive);
+        menu.addItem(1, LanguageManager::trUtf8("2 Bandejas", "2 Decks"), true, currentLayoutMode == LayoutMode::TwoDecks);
+        menu.addItem(2, LanguageManager::trUtf8("Modo Ondas", "Waves Mode"), true, currentLayoutMode == LayoutMode::Waves);
+        menu.addItem(3, "Pioneer DDJ-200", true, currentLayoutMode == LayoutMode::Ddj200);
         menu.showMenuAsync(juce::PopupMenu::Options(),
                            [this](int result)
         {
             if (result == 0)
                 return;
-            const bool wantWaves = (result == 2);
-            if (wantWaves != isWavesActive)
+            LayoutMode target = LayoutMode::TwoDecks;
+            if (result == 2)      target = LayoutMode::Waves;
+            else if (result == 3) target = LayoutMode::Ddj200;
+
+            if (target != currentLayoutMode)
             {
-                isWavesActive = wantWaves;
-                if (onWavesClicked) onWavesClicked();
+                setLayoutMode(target);
+                if (onLayoutModeChanged)
+                    onLayoutModeChanged(target);
+                else if (onWavesClicked && (target == LayoutMode::Waves || isWavesActive))
+                    onWavesClicked();
             }
         });
     };
@@ -134,8 +159,11 @@ void TopBarComponent::refreshLanguage()
     fullscreenButton.setTooltip(LanguageManager::trUtf8("Pantalla Completa", "Fullscreen"));
     recButton.setTooltip(LanguageManager::trUtf8("Grabar Sesión (⌘R / Ctrl+R)", "Record Session (⌘R / Ctrl+R)"));
     fxButton.setTooltip(LanguageManager::trUtf8("Panel de Efectos (FX)", "Effects Panel (FX)"));
-    layoutBadge.setText(LanguageManager::trUtf8(isWavesActive ? "Modo Ondas" : "2 Bandejas",
-                                                  isWavesActive ? "Waves Mode" : "2 Decks"));
+    ddj200Button.setTooltip(LanguageManager::trUtf8("Activar / desactivar consola Pioneer DDJ-200", "Toggle Pioneer DDJ-200 console view"));
+    layoutBadge.setText(currentLayoutMode == LayoutMode::Ddj200
+                            ? "DDJ-200"
+                            : LanguageManager::trUtf8(currentLayoutMode == LayoutMode::Waves ? "Modo Ondas" : "2 Bandejas",
+                                                      currentLayoutMode == LayoutMode::Waves ? "Waves Mode" : "2 Decks"));
 }
 
 void TopBarComponent::setFxActive(bool active)
@@ -176,11 +204,36 @@ void TopBarComponent::setSmpActive(bool active)
 
 void TopBarComponent::setWavesActive(bool active)
 {
-    isWavesActive = active;
-    layoutBadge.setText(LanguageManager::trUtf8(active ? "Modo Ondas" : "2 Bandejas",
-                                                active ? "Waves Mode" : "2 Decks"));
-    layoutBadge.setIcon(active ? LucideIcons::IconType::CircleDot
-                               : LucideIcons::IconType::ChevronDown, 12.0f);
+    setLayoutMode(active ? LayoutMode::Waves : LayoutMode::TwoDecks);
+}
+
+void TopBarComponent::setLayoutMode(LayoutMode mode)
+{
+    currentLayoutMode = mode;
+    isWavesActive = (mode == LayoutMode::Waves);
+    if (mode == LayoutMode::Ddj200)
+        layoutBadge.setText("DDJ-200");
+    else
+        layoutBadge.setText(LanguageManager::trUtf8(isWavesActive ? "Modo Ondas" : "2 Bandejas",
+                                                  isWavesActive ? "Waves Mode" : "2 Decks"));
+
+    layoutBadge.setIcon(mode == LayoutMode::TwoDecks ? LucideIcons::IconType::ChevronDown
+                                                     : LucideIcons::IconType::CircleDot, 12.0f);
+
+    if (mode == LayoutMode::Ddj200)
+    {
+        ddj200Button.setCustomColours(juce::Colour::fromRGB(58, 22, 34),
+                                      juce::Colour::fromRGB(251, 113, 133),
+                                      juce::Colour::fromRGB(251, 113, 133),
+                                      juce::Colour::fromRGB(244, 63, 94).withAlpha(0.85f));
+    }
+    else
+    {
+        ddj200Button.setCustomColours(juce::Colour::fromRGB(24, 26, 32),
+                                      juce::Colour::fromRGB(205, 212, 224),
+                                      juce::Colour::fromRGB(244, 63, 94),
+                                      juce::Colour::fromRGB(45, 50, 65));
+    }
 }
 
 void TopBarComponent::setRecordingState(bool recording, double elapsedSeconds){
@@ -313,6 +366,8 @@ void TopBarComponent::resized()
     // sobrecargar el lado derecho (donde quedan RAM/reloj/settings/full).
     area.removeFromLeft(6);
     layoutBadge.setBounds(area.removeFromLeft(95).reduced(0, 3));
+    area.removeFromLeft(6);
+    ddj200Button.setBounds(area.removeFromLeft(74).reduced(0, 3));
 
     // Right Buttons & Indicators
     fullscreenButton.setBounds(area.removeFromRight(32).reduced(0, 2));
@@ -333,7 +388,7 @@ void TopBarComponent::resized()
     float textWidth = brandGlyphs.getBoundingBox(0, -1, true).getWidth();
     float groupWidth = iconSize + gap + textWidth;
     float groupX = static_cast<float>(getWidth()) * 0.5f - groupWidth * 0.5f;
-    groupX = juce::jmax(static_cast<float>(layoutBadge.getRight() + 16),
+    groupX = juce::jmax(static_cast<float>(ddj200Button.getRight() + 16),
                         juce::jmin(groupX, static_cast<float>(ramLabel.getX()) - groupWidth));
     discLogoBounds = juce::Rectangle<float>(groupX,
                                             static_cast<float>(area.getCentreY()) - iconSize * 0.5f,

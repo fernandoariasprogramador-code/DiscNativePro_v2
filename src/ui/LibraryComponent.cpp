@@ -9,6 +9,8 @@
 #include "../services/YouTubeAudioDownloader.h"
 #include "../services/AsyncFolderScanner.h"
 #include "../services/LibraryCacheManager.h"
+#include "../services/PortableCacheManager.h"
+#include "../services/FolderCacheStore.h"
 #include "../services/StemSeparationService.h"
 #include "../services/PlaylistStore.h"
 #include "../audio/AudioEngine.h"
@@ -879,9 +881,13 @@ public:
     // (F0) y sus secciones para pintar el icono de la fila.
     using ReadyCallback = std::function<void(const juce::File&, double, const juce::String&, double,
                                              juce::String, std::vector<TrackSection>)>;
+    using ProgressCallback = std::function<void(int done, int remaining)>;
 
-    BackgroundBpmScanner(juce::AudioFormatManager& fm, ReadyCallback onAnalysisReady)
-        : juce::Thread("AudioBackgroundScanner"), formatManager(fm), callback(std::move(onAnalysisReady))
+    BackgroundBpmScanner(juce::AudioFormatManager& fm, ReadyCallback onAnalysisReady, ProgressCallback onProgress = {})
+        : juce::Thread("AudioBackgroundScanner"),
+          formatManager(fm),
+          callback(std::move(onAnalysisReady)),
+          progressCallback(std::move(onProgress))
     {
     }
 
@@ -892,29 +898,42 @@ public:
         stopThread(2000);
     }
 
-    void queueTrack(const juce::File& file)
+    void queueTrack(const juce::File& file, bool forceReanalyze = false)
     {
         {
             const juce::ScopedLock sl(queueLock);
-            if (std::find(pendingFiles.begin(), pendingFiles.end(), file) == pendingFiles.end())
-                pendingFiles.push_back(file);
+            auto it = std::find_if(pendingFiles.begin(), pendingFiles.end(),
+                                   [&file](const PendingJob& j) { return j.file == file; });
+            if (it == pendingFiles.end())
+            {
+                pendingFiles.push_back({ file, forceReanalyze });
+            }
+            else if (forceReanalyze)
+            {
+                it->force = true;
+            }
         }
         notify();
         if (!isThreadRunning())
+        {
+            doneCount.store(0);
             startThread(juce::Thread::Priority::low);
+        }
     }
 
     void clearQueue()
     {
         const juce::ScopedLock sl(queueLock);
         pendingFiles.clear();
+        doneCount.store(0);
     }
 
     void run() override
     {
         while (!threadShouldExit())
         {
-            juce::File nextFile;
+            PendingJob job;
+            int remainingAfterPop = 0;
             {
                 const juce::ScopedLock sl(queueLock);
                 if (pendingFiles.empty())
@@ -924,9 +943,13 @@ public:
                         break;
                 }
                 if (threadShouldExit()) break;
-                nextFile = pendingFiles.front();
+                job = pendingFiles.front();
                 pendingFiles.erase(pendingFiles.begin());
+                remainingAfterPop = static_cast<int>(pendingFiles.size());
             }
+
+            const juce::File& nextFile = job.file;
+            const bool force = job.force;
 
             if (nextFile.existsAsFile() && !threadShouldExit())
             {
@@ -934,25 +957,32 @@ public:
                 if (reader != nullptr && !threadShouldExit())
                 {
                     // Fix duración (#22): el reader ya está abierto — medir la
-                    // duración acá y persistirla junto al BPM/key. Antes la
-                    // columna quedaba en «--:--» para siempre.
+                    // duración acá y persistirla junto al BPM/key.
                     const double duration = (reader->lengthInSamples > 0 && reader->sampleRate > 0)
                                                 ? (double) reader->lengthInSamples / reader->sampleRate
                                                 : 0.0;
 
                     CachedTrackMetadata cachedMeta;
-                    const bool haveCache = LibraryCacheManager::getInstance().getTrack(nextFile, cachedMeta);
+                    bool haveCache = PortableCacheManager::getInstance().getTrack(nextFile, cachedMeta);
+                    if (!haveCache)
+                        haveCache = LibraryCacheManager::getInstance().getTrack(nextFile, cachedMeta);
 
-                    auto beatRes = BeatDetector::analyze(reader.get());
-                    const double detectedBpm = (beatRes.bpm >= 40.0 && beatRes.bpm <= 250.0) ? beatRes.bpm : 0.0;
+                    double detectedBpm = (haveCache && !force && cachedMeta.bpm >= 40.0 && cachedMeta.bpm <= 250.0)
+                                            ? cachedMeta.bpm : 0.0;
+                    double detectedOffset = (haveCache && !force) ? cachedMeta.gridFirstBeatOffset : 0.0;
 
-                    // F8: con el escaneo de estructura toda la biblioteca pasa
-                    // por este hilo; no repetir la detección de tono si la
-                    // caché ya tiene key válida.
-                    juce::String detectedKey;
-                    const bool keyMissing = ! haveCache || cachedMeta.key.isEmpty()
-                                         || cachedMeta.key == "--";
-                    if (keyMissing && !threadShouldExit())
+                    if (force || detectedBpm <= 0.0)
+                    {
+                        auto beatRes = BeatDetector::analyze(reader.get());
+                        detectedBpm = (beatRes.bpm >= 40.0 && beatRes.bpm <= 250.0) ? beatRes.bpm : 0.0;
+                        detectedOffset = beatRes.offset;
+                        if (detectedBpm > 0.0)
+                            LibraryCacheManager::getInstance().updateGrid(nextFile, 0.0, detectedOffset);
+                    }
+
+                    juce::String detectedKey = (haveCache && !force && cachedMeta.key.isNotEmpty() && cachedMeta.key != "--")
+                                                 ? cachedMeta.key : juce::String();
+                    if (detectedKey.isEmpty() && !threadShouldExit())
                     {
                         auto keyRes = KeyDetector::analyze(reader.get(), 45.0);
                         detectedKey = (keyRes.formattedKey.isNotEmpty() && keyRes.formattedKey != "--")
@@ -960,14 +990,11 @@ public:
                                       : keyRes.camelot;
                     }
 
-                    // F8: si la pista aún no tiene secciones válidas en cache,
-                    // correr SectionAnalyzer en este mismo worker de prioridad
-                    // baja. La firma alimenta el orden «ESTRUCTURA».
                     juce::String structure;
                     std::vector<TrackSection> sections;
                     if (!threadShouldExit())
                     {
-                        const bool cachedSections = haveCache
+                        const bool cachedSections = haveCache && !force
                             && cachedMeta.sectionsVersion == SectionAnalyzer::version
                             && validTrackSections(cachedMeta.sections, duration);
                         if (cachedSections)
@@ -979,12 +1006,12 @@ public:
                         }
                         else if (detectedBpm > 0.0)
                         {
-                            sections = SectionAnalyzer::analyze(reader.get(), detectedBpm, beatRes.offset,
+                            sections = SectionAnalyzer::analyze(reader.get(), detectedBpm, detectedOffset,
                                                                 [this] { return threadShouldExit(); });
                             if (!sections.empty() && !threadShouldExit())
                             {
                                 LibraryCacheManager::getInstance().updateSections(
-                                    nextFile, sections, detectedBpm, beatRes.offset);
+                                    nextFile, sections, detectedBpm, detectedOffset);
                                 structure = sectionStructureSignature(sections);
                             }
                             else
@@ -994,38 +1021,119 @@ public:
                         }
                     }
 
-                    if (callback && !threadShouldExit())
+                    TrackStructureResult structResult;
+                    if (!threadShouldExit())
+                    {
+                        const bool cachedStruct = haveCache && !force
+                            && cachedMeta.analysisVersion == TrackStructureAnalyzer::version
+                            && isValidIntroType(cachedMeta.introType)
+                            && cachedMeta.mixOutSeconds > 0.0;
+                        if (cachedStruct)
+                        {
+                            structResult.analysisVersion = cachedMeta.analysisVersion;
+                            structResult.introType = cachedMeta.introType;
+                            structResult.mixInSeconds = cachedMeta.mixInSeconds;
+                            structResult.mixOutSeconds = cachedMeta.mixOutSeconds;
+                            structResult.mixOutMidSeconds = cachedMeta.mixOutMidSeconds > 0.0 ? cachedMeta.mixOutMidSeconds : cachedMeta.mixOutSeconds;
+                            structResult.mixOutFullSeconds = cachedMeta.mixOutFullSeconds > 0.0 ? cachedMeta.mixOutFullSeconds : cachedMeta.mixOutSeconds;
+                            structResult.noMixZones = cachedMeta.noMixZones;
+                            structResult.energyProfile = cachedMeta.energyProfile;
+                            structResult.valid = true;
+                        }
+                        else if (detectedBpm > 0.0)
+                        {
+                            structResult = TrackStructureAnalyzer::analyze(reader.get(), detectedBpm, detectedOffset,
+                                                                           [this] { return threadShouldExit(); });
+                            if (structResult.valid && !threadShouldExit())
+                                LibraryCacheManager::getInstance().updateTrackStructureAnalysis(nextFile, structResult, duration);
+                        }
+                    }
+
+                    if (!threadShouldExit())
                     {
                         LibraryCacheManager::getInstance().updateBpmAndKey(nextFile, detectedBpm, detectedKey, duration);
 
-                        juce::MessageManager::callAsync([cb = callback, f = nextFile, bpm = detectedBpm,
-                                                         key = detectedKey, dur = duration,
-                                                         sig = structure, secs = std::move(sections)]() {
-                            cb(f, bpm, key, dur, sig, secs);
-                        });
+                        // Guardar en caché portable (si es volumen externo) o legado local
+                        CachedTrackMetadata folderMeta = cachedMeta;
+                        folderMeta.duration = duration;
+                        if (detectedBpm > 0.0) folderMeta.bpm = detectedBpm;
+                        folderMeta.gridFirstBeatOffset = detectedOffset;
+                        if (detectedKey.isNotEmpty()) folderMeta.key = detectedKey;
+                        if (!sections.empty())
+                        {
+                            folderMeta.sections = sections;
+                            folderMeta.structureSignature = structure;
+                            folderMeta.sectionsVersion = SectionAnalyzer::version;
+                            folderMeta.sectionsBpm = detectedBpm;
+                            folderMeta.sectionsOffset = detectedOffset;
+                        }
+                        if (structResult.valid)
+                        {
+                            folderMeta.analysisVersion = structResult.analysisVersion;
+                            folderMeta.introType = structResult.introType;
+                            folderMeta.mixInSeconds = structResult.mixInSeconds;
+                            folderMeta.mixOutSeconds = structResult.mixOutSeconds;
+                            folderMeta.mixOutMidSeconds = structResult.mixOutMidSeconds;
+                            folderMeta.mixOutFullSeconds = structResult.mixOutFullSeconds;
+                            folderMeta.noMixZones = structResult.noMixZones;
+                            folderMeta.energyProfile = structResult.energyProfile;
+                        }
+                        if (!PortableCacheManager::getInstance().storeTrack(nextFile, folderMeta, false))
+                            FolderCacheStore::writeEntry(nextFile, folderMeta);
+
+                        if (callback)
+                        {
+                            juce::MessageManager::callAsync([cb = callback, f = nextFile, bpm = detectedBpm,
+                                                             key = detectedKey, dur = duration,
+                                                             sig = structure, secs = std::move(sections)]() {
+                                cb(f, bpm, key, dur, sig, secs);
+                            });
+                        }
                     }
                 }
             }
 
-            wait(40);
+            const int finishedNow = ++doneCount;
+            if (progressCallback && !threadShouldExit())
+            {
+                juce::MessageManager::callAsync([pcb = progressCallback, finishedNow, remainingAfterPop]() {
+                    pcb(finishedNow, remainingAfterPop);
+                });
+            }
+
+            wait(25);
         }
     }
 
 private:
+    struct PendingJob
+    {
+        juce::File file;
+        bool force { false };
+    };
+
     juce::AudioFormatManager& formatManager;
     ReadyCallback callback;
+    ProgressCallback progressCallback;
     juce::CriticalSection queueLock;
-    std::vector<juce::File> pendingFiles;
+    std::vector<PendingJob> pendingFiles;
+    std::atomic<int> doneCount { 0 };
 };
 
 LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     : formatManager(fm)
 {
-    bpmScanner = std::make_unique<BackgroundBpmScanner>(formatManager, [this](const juce::File& file, double bpm, const juce::String& key, double duration, juce::String signature, std::vector<TrackSection> sections) {
-        updateTrackBpmAndKey(file, bpm, key, duration);
-        if (signature.isNotEmpty() || ! sections.empty())
-            updateTrackStructure(file, signature, sections);
-    });
+    bpmScanner = std::make_unique<BackgroundBpmScanner>(
+        formatManager,
+        [this](const juce::File& file, double bpm, const juce::String& key, double duration, juce::String signature, std::vector<TrackSection> sections) {
+            updateTrackBpmAndKey(file, bpm, key, duration);
+            if (signature.isNotEmpty() || ! sections.empty())
+                updateTrackStructure(file, signature, sections);
+        },
+        [safeThis = juce::Component::SafePointer<LibraryComponent>(this)](int done, int remaining) {
+            if (safeThis != nullptr)
+                safeThis->updateAnalyzeProgress(done, remaining);
+        });
 
     folderScanner = std::make_unique<AsyncFolderScanner>(formatManager);
     folderScanner->onTracksDiscovered = [this](const std::vector<TrackItem>& batch, uint64_t /*scanId*/) {
@@ -1038,11 +1146,24 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
                 item.id = juce::String(allTracks.size() + 1);
                 allTracks.push_back(item);
 
-                if ((item.bpm <= 0.0 || item.key == "--" || item.key.isEmpty() || item.sections.empty())
+                if ((item.bpm <= 0.0 || item.key == "--" || item.key.isEmpty() || item.sections.empty()
+                     || item.analysisVersion != TrackStructureAnalyzer::version)
                     && !item.isDemo)
                 {
                     if (bpmScanner != nullptr)
                         bpmScanner->queueTrack(item.file);
+                }
+            }
+            else if (item.folder.isNotEmpty())
+            {
+                for (auto& existing : allTracks)
+                {
+                    if (existing.file == item.file && existing.folder == "Mis Archivos")
+                    {
+                        existing.folder = item.folder;
+                        existing.rootFolderPath = item.rootFolderPath;
+                        break;
+                    }
                 }
             }
         }
@@ -1166,6 +1287,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     };
     folderTree.onUnsyncFolder = [this](const juce::String& folderPath) {
         unsyncFolder(folderPath);
+    };
+    folderTree.onAnalyzeFolder = [this](const juce::String& folderPath, bool forceReanalyze) {
+        analyzeFolderTracks(folderPath, forceReanalyze);
     };
     // P26: precálculo 4-stem de la carpeta (recursivo vía subtree lógico).
     // "Todas las Pistas" es la biblioteca entera.
@@ -1317,6 +1441,20 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     columnsBtn.onClick = [this]() { showColumnChooser(); };
     columnsBtn.setTooltip(LanguageManager::trUtf8("Elige qué columnas mostrar", "Choose which columns to show"));
     addAndMakeVisible(columnsBtn);
+
+    analyzeFolderBtn.setIcon(LucideIcons::IconType::Zap, 13.0f);
+    analyzeFolderBtn.setText(LanguageManager::trUtf8("Analizar", "Analyze"));
+    analyzeFolderBtn.setFontSize(11.0f);
+    analyzeFolderBtn.setCornerRadius(3.0f);
+    analyzeFolderBtn.setCustomColours(juce::Colour::fromRGB(22, 32, 42),
+                                      juce::Colour::fromRGB(103, 232, 249),
+                                      juce::Colour::fromRGB(34, 211, 238),
+                                      juce::Colour::fromRGB(34, 211, 238).withAlpha(0.45f));
+    analyzeFolderBtn.onClick = [this]() { showAnalyzeFolderMenu(); };
+    analyzeFolderBtn.setTooltip(LanguageManager::trUtf8(
+        "Inspecciona BPM, ritmo/beatgrid, tonalidad y estructura de la carpeta y guarda caché oculto (.discnative_cache.json)",
+        "Analyzes BPM, beatgrid, key and structure of the folder and saves a hidden cache (.discnative_cache.json)"));
+    addAndMakeVisible(analyzeFolderBtn);
 
     // Setup Table Columns
     table.setModel(this);
@@ -1877,6 +2015,7 @@ void LibraryComponent::refreshLanguage()
 
     addBtn.setText(LanguageManager::trUtf8("Añadir", "Add"));
     columnsBtn.setText(LanguageManager::trUtf8("COLUMNAS", "COLUMNS"));
+    analyzeFolderBtn.setText(LanguageManager::trUtf8("Analizar", "Analyze"));
     searchBox.setTextToShowWhenEmpty(LanguageManager::trUtf8("Explora Mis Archivos...", "Browse My Files..."), juce::Colour::fromRGB(100, 108, 125));
 
     if (automixRunning)
@@ -1946,6 +2085,8 @@ void LibraryComponent::importFolder()
                 saved.add (folder.getFullPathName());
                 saveLibraryFoldersSetting (saved);
             }
+            if (searchBox.getText().isNotEmpty())
+                searchBox.setText({}, juce::dontSendNotification);
             scanFolderRecursive(folder);
             folderTree.updateTree(allTracks);
             folderTree.expandFolder(folder.getFileName());
@@ -2029,9 +2170,35 @@ TrackItem LibraryComponent::addTrack(const juce::File& file, const juce::String&
     item.isDemo = isDemo;
     item.id = juce::String(allTracks.size() + 1);
 
-    // Check persistent cache first
+    // Check persistent cache first (portable volume cache -> local global cache -> hidden subfolder legacy fallback)
     CachedTrackMetadata cachedMeta;
-    if (!isDemo && LibraryCacheManager::getInstance().getTrack(file, cachedMeta))
+    bool cacheHit = !isDemo && PortableCacheManager::getInstance().getTrack(file, cachedMeta);
+    if (!isDemo && !cacheHit)
+        cacheHit = LibraryCacheManager::getInstance().getTrack(file, cachedMeta);
+    if (!isDemo && (!cacheHit || cachedMeta.bpm <= 0.0 || cachedMeta.key.isEmpty() || cachedMeta.key == "--"))
+    {
+        CachedTrackMetadata folderMeta;
+        if (FolderCacheStore::readEntry(file, folderMeta))
+        {
+            if (!cacheHit)
+                cachedMeta = folderMeta;
+            else
+            {
+                if (cachedMeta.bpm <= 0.0 && folderMeta.bpm > 0.0) cachedMeta.bpm = folderMeta.bpm;
+                if ((cachedMeta.key.isEmpty() || cachedMeta.key == "--") && folderMeta.key.isNotEmpty()) cachedMeta.key = folderMeta.key;
+                if (cachedMeta.gridFirstBeatOffset <= 0.0 && folderMeta.gridFirstBeatOffset > 0.0) cachedMeta.gridFirstBeatOffset = folderMeta.gridFirstBeatOffset;
+                if (cachedMeta.sections.empty() && !folderMeta.sections.empty())
+                {
+                    cachedMeta.sections = folderMeta.sections;
+                    cachedMeta.structureSignature = folderMeta.structureSignature;
+                    cachedMeta.sectionsVersion = folderMeta.sectionsVersion;
+                }
+            }
+            LibraryCacheManager::getInstance().storeTrack(file, cachedMeta, false);
+            cacheHit = true;
+        }
+    }
+    if (cacheHit)
     {
         item.title = cachedMeta.title;
         item.artist = cachedMeta.artist;
@@ -2042,12 +2209,21 @@ TrackItem LibraryComponent::addTrack(const juce::File& file, const juce::String&
         item.rating = cachedMeta.rating;
         item.structureSignature = cachedMeta.structureSignature;
         item.sections = cachedMeta.sections;
+        item.analysisVersion = cachedMeta.analysisVersion;
+        item.introType = cachedMeta.introType;
+        item.mixInSeconds = cachedMeta.mixInSeconds;
+        item.mixOutSeconds = cachedMeta.mixOutSeconds;
+        item.mixOutMidSeconds = cachedMeta.mixOutMidSeconds;
+        item.mixOutFullSeconds = cachedMeta.mixOutFullSeconds;
+        item.noMixZones = cachedMeta.noMixZones;
+        item.energyProfile = cachedMeta.energyProfile;
         allTracks.push_back(item);
 
         const bool sectionsMissing = cachedMeta.sectionsVersion != SectionAnalyzer::version
                                   || ! validTrackSections(cachedMeta.sections, cachedMeta.duration);
+        const bool structureMissing = cachedMeta.analysisVersion != TrackStructureAnalyzer::version;
         if ((item.bpm <= 0.0 || item.key == "--" || item.key.isEmpty() || item.duration <= 0.0
-             || sectionsMissing) && bpmScanner != nullptr)
+             || sectionsMissing || structureMissing) && bpmScanner != nullptr)
             bpmScanner->queueTrack(file);
         return item;
     }
@@ -2218,6 +2394,8 @@ void LibraryComponent::setLibraryMode(LibraryMode mode)
     tableHeaderTitle.setVisible(isLocal);
     searchBox.setVisible(isLocal);
     addBtn.setVisible(isLocal);
+    columnsBtn.setVisible(isLocal);
+    analyzeFolderBtn.setVisible(isLocal);
     table.setVisible(isLocal);
     // P91: el panel Automix está disponible en Local y USB (P92: visibilidad
     // centralizada, incluye el estado oculto y la pestaña).
@@ -2318,8 +2496,10 @@ void LibraryComponent::filterTracks(const juce::String& query)
         }
         else
         {
-            // Explicit user preference: "Mostrar únicamente los temas que estén directamente en la raíz de esa carpeta"
-            matchesFolder = (t.folder == currentSelectedFolder);
+            // Solo pistas directamente en la carpeta seleccionada; si hay búsqueda activa,
+            // buscar también dentro de sus subcarpetas.
+            matchesFolder = (t.folder == currentSelectedFolder)
+                         || (q.isNotEmpty() && t.folder.startsWith(currentSelectedFolder + " / "));
         }
 
         if (!matchesFolder)
@@ -3151,9 +3331,11 @@ void LibraryComponent::resized()
     auto searchBarRow = centerArea.removeFromTop(28);
 
     tableHeaderTitle.setBounds(searchBarRow.removeFromLeft(180));
-    addBtn.setBounds(searchBarRow.removeFromRight(76));
-    searchBarRow.removeFromRight(6);
-    columnsBtn.setBounds(searchBarRow.removeFromRight(104));
+    addBtn.setBounds(searchBarRow.removeFromRight(72));
+    searchBarRow.removeFromRight(5);
+    analyzeFolderBtn.setBounds(searchBarRow.removeFromRight(84));
+    searchBarRow.removeFromRight(5);
+    columnsBtn.setBounds(searchBarRow.removeFromRight(98));
     searchBarRow.removeFromRight(6);
     searchBox.setBounds(searchBarRow.reduced(2, 0));
 
@@ -3808,5 +3990,135 @@ void LibraryComponent::updateTrackKey(const juce::File& file, const juce::String
     if (key.isEmpty() || key == "--")
         return;
     updateTrackBpmAndKey(file, 0.0, key);
+}
+
+void LibraryComponent::showAnalyzeFolderMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, LanguageManager::trUtf8("Analizar carpeta actual (solo faltantes)",
+                                            "Analyze current folder (missing only)"));
+    menu.addItem(2, LanguageManager::trUtf8("Re-analizar carpeta actual completa (forzar)",
+                                            "Force re-analyze full current folder"));
+    menu.addSeparator();
+    menu.addItem(3, LanguageManager::trUtf8("Elegir carpeta del disco y analizar...",
+                                            "Choose disk folder and analyze..."));
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(analyzeFolderBtn),
+                       [safeThis = juce::Component::SafePointer<LibraryComponent>(this)](int res) {
+        if (safeThis == nullptr || res == 0)
+            return;
+
+        if (res == 1)
+            safeThis->analyzeFolderTracks(safeThis->currentSelectedFolder, false);
+        else if (res == 2)
+            safeThis->analyzeFolderTracks(safeThis->currentSelectedFolder, true);
+        else if (res == 3)
+        {
+            safeThis->fileChooser = std::make_unique<juce::FileChooser>(
+                LanguageManager::trUtf8("Seleccionar carpeta de música para analizar", "Select music folder to analyze"),
+                juce::File::getSpecialLocation(juce::File::userMusicDirectory));
+            safeThis->fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                [safeThis](const juce::FileChooser& chooser) {
+                    if (safeThis == nullptr)
+                        return;
+                    auto folder = chooser.getResult();
+                    if (!folder.isDirectory())
+                        return;
+                    safeThis->scanFolderRecursive(folder);
+                    const auto tag = folder.getFileName();
+                    safeThis->currentSelectedFolder = tag;
+                    safeThis->folderTree.setSelectedFolder(tag);
+                    juce::Timer::callAfterDelay(650, [safeThis, tag]() {
+                        if (safeThis != nullptr)
+                            safeThis->analyzeFolderTracks(tag, true);
+                    });
+                });
+        }
+    });
+}
+
+void LibraryComponent::analyzeFolderTracks(const juce::String& folderPath, bool forceReanalyze)
+{
+    if (bpmScanner == nullptr)
+        return;
+
+    int queued = 0;
+    for (const auto& t : allTracks)
+    {
+        if (t.isDemo || !t.file.existsAsFile())
+            continue;
+
+        bool match = false;
+        if (folderPath == "Todas las Pistas" || folderPath.isEmpty())
+            match = true;
+        else if (folderPath.startsWith("playlist:"))
+        {
+            const auto plPaths = PlaylistStore::getInstance().playlistPaths(folderPath.substring(9));
+            match = plPaths.contains(t.file.getFullPathName());
+        }
+        else
+        {
+            match = (t.folder == folderPath)
+                 || t.folder.startsWith(folderPath + " / ")
+                 || (t.rootFolderPath == folderPath);
+        }
+
+        if (!match)
+            continue;
+
+        const bool missingData = (t.bpm <= 0.0 || t.key == "--" || t.key.isEmpty() || t.sections.empty()
+                                  || t.analysisVersion != TrackStructureAnalyzer::version);
+        if (forceReanalyze || missingData)
+        {
+            bpmScanner->queueTrack(t.file, forceReanalyze);
+            ++queued;
+        }
+        else
+        {
+            // Asegurar caché portable (si es externo) o legado local
+            CachedTrackMetadata cached;
+            if (LibraryCacheManager::getInstance().getTrack(t.file, cached))
+            {
+                if (!PortableCacheManager::getInstance().storeTrack(t.file, cached, false))
+                    FolderCacheStore::writeEntry(t.file, cached);
+            }
+        }
+    }
+
+    if (queued > 0)
+    {
+        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(103, 232, 249));
+        tableHeaderTitle.setText(LanguageManager::trUtf8("Analizando BPM / Ritmo / Key: 0/", "Analyzing BPM / Beatgrid / Key: 0/")
+                                 + juce::String(queued) + "...", juce::dontSendNotification);
+    }
+    else
+    {
+        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
+        tableHeaderTitle.setText(LanguageManager::trUtf8("Caché oculto al día (.discnative_cache.json)",
+                                                         "Hidden cache up to date (.discnative_cache.json)"),
+                                 juce::dontSendNotification);
+    }
+}
+
+void LibraryComponent::updateAnalyzeProgress(int done, int remaining)
+{
+    const int total = done + remaining;
+    if (remaining > 0)
+    {
+        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(103, 232, 249));
+        tableHeaderTitle.setText(LanguageManager::trUtf8("Analizando: ", "Analyzing: ")
+                                 + juce::String(done) + "/" + juce::String(total)
+                                 + LanguageManager::trUtf8(" (caché oculto)...", " (hidden cache)..."),
+                                 juce::dontSendNotification);
+    }
+    else
+    {
+        LibraryCacheManager::getInstance().saveCache();
+        PortableCacheManager::getInstance().flushAll();
+        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
+        tableHeaderTitle.setText(LanguageManager::trUtf8("Caché oculto guardado (", "Hidden cache saved (")
+                                 + juce::String(done) + LanguageManager::trUtf8(" pistas)", " tracks)"),
+                                 juce::dontSendNotification);
+    }
 }
 

@@ -121,6 +121,19 @@ public:
     void setReverbMix(float mix)           { reverbMix.store(juce::jlimit(0.0f, 1.0f, mix)); }
     float getReverbMix() const             { return reverbMix.load(); }
 
+    // Pioneer DDJ-200 Transition FX (RT-safe, modulated by crossfader)
+    enum class TransitionFxType : int
+    {
+        FilterEcho = 0,
+        EchoWash   = 1,
+        HpfSweep   = 2,
+        BrakeCut   = 3
+    };
+    void setTransitionFxEnabled(bool enabled) { transitionFxEnabled.store(enabled); }
+    bool isTransitionFxEnabled() const        { return transitionFxEnabled.load(); }
+    void setTransitionFxType(int type)        { transitionFxType.store(juce::jlimit(0, 3, type)); }
+    int getTransitionFxType() const           { return transitionFxType.load(); }
+
     // Multi-FX Deck Chains
     DeckFxChain& getFxChain(int deckIndex) { return deckIndex == 0 ? fxChain1 : fxChain2; }
     const DeckFxChain& getFxChain(int deckIndex) const { return deckIndex == 0 ? fxChain1 : fxChain2; }
@@ -184,6 +197,20 @@ private:
     int delayWritePos { 0 };
 
     juce::Reverb reverb;
+
+    // Transition FX pre-allocated per-deck DSP state (zero allocation in audio callback)
+    std::atomic<bool> transitionFxEnabled { false };
+    std::atomic<int> transitionFxType { 0 };
+    juce::dsp::StateVariableTPTFilter<float> transHpf[2][2];
+    juce::SmoothedValue<float> transDepthSmooth[2];
+    std::vector<float> transDelayL[2];
+    std::vector<float> transDelayR[2];
+    int transDelayWritePos[2] { 0, 0 };
+    double transBrakePhase[2] { 0.0, 0.0 };
+    float transGateEnv[2] { 1.0f, 1.0f };
+    juce::Reverb transReverb[2];
+    void processTransitionFxDeck(int deckIndex, juce::AudioBuffer<float>& buffer,
+                                 int numSamples, float targetDepth, float bpm);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DjMixer)
 };

@@ -7,6 +7,7 @@
 #include "FolderTreeComponent.h"
 #include "AIMatchView.h"
 #include "../audio/TrackSection.h"
+#include "../audio/TrackStructureAnalyzer.h"
 #include "../services/LanguageManager.h"
 #include <vector>
 #include <functional>
@@ -32,6 +33,15 @@ struct TrackItem
     // secciones reales para pintar el icono de estructura de la fila.
     juce::String structureSignature;
     std::vector<TrackSection> sections;
+    // Auto-DJ: análisis estructural persistente
+    int analysisVersion { 0 };
+    juce::String introType { "beat" };
+    double mixInSeconds { 0.0 };
+    double mixOutSeconds { 0.0 };
+    double mixOutMidSeconds { 0.0 };
+    double mixOutFullSeconds { 0.0 };
+    std::vector<NoMixZone> noMixZones;
+    std::vector<float> energyProfile;
 };
 
 class LibraryComponent : public juce::Component,
@@ -207,6 +217,11 @@ private:
     juce::TextEditor searchBox;
     DjButton addBtn;
     DjButton columnsBtn;
+    DjButton analyzeFolderBtn;
+
+    void analyzeFolderTracks(const juce::String& folderPath, bool forceReanalyze);
+    void showAnalyzeFolderMenu();
+    void updateAnalyzeProgress(int done, int remaining);
 
     // Declarado antes de `table` para que viva más que el header que lo usa.
     std::unique_ptr<DjLookAndFeel> headerLookAndFeel;

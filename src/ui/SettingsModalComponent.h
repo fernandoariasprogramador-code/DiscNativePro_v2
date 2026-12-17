@@ -10,6 +10,7 @@
 #include "../services/UpdateService.h"
 #include "LucideIcons.h"
 #include "DjButton.h"
+#include "TopBarComponent.h"
 #include "MidiMappingTableComponent.h"
 #include "QrCodeDjHistoryComponent.h"
 
@@ -34,6 +35,7 @@ public:
     std::function<void()> onDownloadsFolderChanged;
     std::function<void(bool)> onUpdateAvailabilityChanged;
     std::function<void()> onShowWelcome;
+    std::function<void(TopBarComponent::LayoutMode)> onLayoutModeSelected;
 
 private:
     void setupGeneralTab();
@@ -100,6 +102,8 @@ private:
     juce::ToggleButton autoCueToggle;
     juce::ToggleButton magicCuesDefaultToggle; // F6: Magic Cues al cargar una pista
     juce::ToggleButton ytAutoplayToggle;
+    juce::Label automixMixPointLabel;
+    juce::ComboBox automixMixPointCombo;
 
     juce::Label generalSectionDisplay;
     juce::Label waveformFpsLabel;
@@ -161,6 +165,7 @@ private:
     juce::Slider cueMixSlider;
     juce::Label cueVolumeLabel;
     juce::Slider cueVolumeSlider;
+    juce::ToggleButton splitMonoToggle;
 
     juce::Label soundSectionMaster;
     juce::Label headroomLabel;
@@ -181,6 +186,8 @@ private:
     // --- Tab 3: MIDI Controls ---
     juce::Label midiTitleLabel;
     juce::Label midiDescLabel;
+    juce::Label midiProfileLabel;
+    juce::ComboBox midiProfileCombo;
     juce::Label midiDevicesHeader;
     juce::TextButton midiScanBtn { "Escanear Puertos" };
     juce::TextButton midiImportMixxxBtn { "Importar Mixxx" }; // P26/P29: presets de comunidad
@@ -296,7 +303,10 @@ private:
     juce::Label donateHintLabel;
     juce::Label donateInfoCard;
 
-    // --- Tab 8: Diseño (colores de waveforms) Controls ---
+    // --- Tab 8: Diseño (colores de waveforms + modo consola) Controls ---
+    juce::Label viewModeSectionLabel;
+    juce::Label viewModeLabel;
+    juce::ComboBox viewModeCombo;
     juce::Label designTitleLabel;
     juce::Label designDescLabel;
     juce::Label deckThemeLabel;

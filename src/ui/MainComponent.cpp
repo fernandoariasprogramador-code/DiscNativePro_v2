@@ -7,6 +7,8 @@
 #include "CoverArtGenerator.h"
 #include "../services/LanguageManager.h"
 #include "../services/AIService.h"
+#include "../services/LibraryCacheManager.h"
+#include "../services/PortableCacheManager.h"
 #include "../services/YouTubeService.h"
 #include "../services/PlaylistStore.h"
 #include "QrCodeDjNotificationComponent.h"
@@ -247,8 +249,13 @@ MainComponent::MainComponent()
       deck2(1, audioEngine.getDeck(1), audioEngine, juce::Colour::fromRGB(148, 163, 184)),
       mixer(audioEngine),
       library(audioEngine.getFormatManager()),
-      precisionWaves(audioEngine.getDeck(0), audioEngine.getDeck(1))
+      precisionWaves(audioEngine.getDeck(0), audioEngine.getDeck(1)),
+      ddj200Console(audioEngine, midiManager)
 {
+    automixEngine = std::make_unique<AutomixTransitionEngine>(audioEngine);
+    automixEngine->onTransitionComplete = [this](int newActiveDeckIdx) {
+        onAutomixTransitionDone(newActiveDeckIdx);
+    };
     tooltipWindow = std::make_unique<juce::TooltipWindow>(this, 700);
     // Inicialización pesada diferida a un tick del message loop: la ventana ya
     // está pintada cuando arranca el audio, así un dispositivo que tarde o se
@@ -305,15 +312,13 @@ MainComponent::MainComponent()
     // Sampler Panel toggle (8 pads one-shot)
     topBar.onSmpClicked = [this]() { toggleSamplerPanel(); };
 
-    // P48: vista de ondas de precision full-width (mismo patron FX/SMP)
+    // P48: vista de ondas de precision full-width + Pioneer DDJ-200
     topBar.onWavesClicked = [this]() {
-        isWavesViewVisible = !isWavesViewVisible;
-        topBar.setWavesActive(isWavesViewVisible);
-        precisionWaves.setVisible(isWavesViewVisible);
-        mixer.setOndaMode(isWavesViewVisible);
-        deck1.setOndaMode(isWavesViewVisible);
-        deck2.setOndaMode(isWavesViewVisible);
-        resized();
+        setLayoutMode(isWavesViewVisible ? TopBarComponent::LayoutMode::TwoDecks
+                                         : TopBarComponent::LayoutMode::Waves);
+    };
+    topBar.onLayoutModeChanged = [this](TopBarComponent::LayoutMode mode) {
+        setLayoutMode(mode);
     };
 
     // Fullscreen toggle: mismo comportamiento que F11 (modo kiosco, que es el
@@ -334,11 +339,54 @@ MainComponent::MainComponent()
     topBar.setSmpActive(isSamplerPanelVisible);
     addChildComponent(precisionWaves);
     precisionWaves.setVisible(isWavesViewVisible);
-    topBar.setWavesActive(isWavesViewVisible);
+    addChildComponent(ddj200Console);
+    ddj200Console.setVisible(false);
+    addChildComponent(ddj200Splitter);
+    ddj200Splitter.setVisible(false);
+    ddj200Splitter.onMouseDown = [this](const juce::MouseEvent& e) {
+        ddj200DragStartRatio = ddj200SplitRatio;
+        ddj200DragStartY = e.getScreenY();
+    };
+    ddj200Splitter.onMouseDrag = [this](const juce::MouseEvent& e) {
+        const int bottomExtras = (isFxPanelVisible ? 54 : 0) + (isSamplerPanelVisible ? 76 : 0);
+        const float avail = static_cast<float>(juce::jmax(300, getHeight() - 40 - bottomExtras - 8));
+        const float delta = static_cast<float>(e.getScreenY() - ddj200DragStartY) / avail;
+        ddj200SplitRatio = juce::jlimit(0.32f, 0.72f, ddj200DragStartRatio + delta);
+        resized();
+    };
+    ddj200Splitter.onMouseUp = [this](const juce::MouseEvent&) {
+        saveDdj200SplitRatio();
+    };
+    ddj200Splitter.onReset = [this]() {
+        ddj200SplitRatio = 0.45f;
+        saveDdj200SplitRatio();
+        resized();
+    };
+    topBar.setLayoutMode(currentLayoutMode);
     addAndMakeVisible(topBar);
     addAndMakeVisible(deck1);
     addAndMakeVisible(mixer);
     addAndMakeVisible(deck2);
+
+    ddj200Console.onLoadAudioFile = [this](int deckIdx, const juce::File& file) {
+        if (deckIdx == 0) deck1.loadAudioFile(file);
+        else              deck2.loadAudioFile(file);
+    };
+    ddj200Console.onLoadYouTubeVideo = [this](int deckIdx, const YouTubeSearchResult& video) {
+        if (deckIdx == 0) deck1.loadYouTubeVideo(video);
+        else              deck2.loadYouTubeVideo(video);
+    };
+    ddj200Console.onTogglePlayPause = [this](int deckIdx) {
+        if (deckIdx == 0) deck1.togglePlayPause();
+        else              deck2.togglePlayPause();
+    };
+    ddj200Console.onTriggerCue = [this](int deckIdx) {
+        if (deckIdx == 0) deck1.triggerCue();
+        else              deck2.triggerCue();
+    };
+    ddj200Console.onEditGrid = [this](int deckIdx) {
+        openGridEditor(deckIdx);
+    };
 
     // Connect Library load to Decks
     library.onLoadTrack = [this](int deckIndex, const juce::File& file) {
@@ -421,12 +469,15 @@ MainComponent::MainComponent()
         }
         int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
         int nextIndex = automixCurrentIndex + 1;
+        automixRecipes.clear();
         if (nextIndex >= 0 && nextIndex < (int)automixPlaylist.size())
         {
             if (freeDeck == 0)
                 deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
             else
                 deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+            if (automixEngine != nullptr)
+                automixEngine->startMonitoring(automixActiveDeck, freeDeck);
         }
     };
     library.onOpenSettings = [this](int targetTab) {
@@ -468,6 +519,18 @@ MainComponent::MainComponent()
         auto& deck = audioEngine.getDeck(d);
         if (actionId.startsWith("deck") && actionId.contains("_play"))
             return deck.isPlaying();
+        if (actionId.startsWith("deck") && actionId.contains("_cue"))
+            return deck.isLoaded() && !deck.isPlaying();
+        if (actionId.startsWith("deck") && actionId.contains("_sync"))
+        {
+            auto& other = audioEngine.getDeck(d == 0 ? 1 : 0);
+            return deck.isLoaded() && other.isLoaded() && deck.getBpm() > 0.0 && other.getBpm() > 0.0
+                && std::abs(AudioEngine::normalizeBpmTo(other.getBpm(), deck.getBpm()) - deck.getBpm()) < 0.08;
+        }
+        if (actionId == "mixer_cue_master")
+            return audioEngine.getMixer().getCueMix() >= 0.25f;
+        if (actionId == "mixer_transition_fx")
+            return audioEngine.getMixer().isTransitionFxEnabled();
         if (actionId.startsWith("mixer_cue"))
             return audioEngine.getMixer().getChannel(d).isCue();
         if (actionId.contains("_range"))
@@ -484,6 +547,26 @@ MainComponent::MainComponent()
             return deck.isStemsMasterActive();
         return false;
     });
+
+    midiManager.onTransitionFxToggle = [this]() { ddj200Console.toggleTransitionFx(); };
+    midiManager.onPhraseSync = [this]() { ddj200Console.triggerPhraseSync(); };
+    midiManager.onHeadphoneMasterCueToggle = [this]() { ddj200Console.toggleHeadphoneMasterCue(); };
+    midiManager.onPadModeCycle = [this](int deckIdx) { ddj200Console.cyclePadMode(deckIdx); };
+    midiManager.onAiHookToggle = [this]() { ddj200Console.toggleAiHook(); };
+    midiManager.onShiftChanged = [this](bool held) { ddj200Console.setHardwareShiftHeld(held); };
+    midiManager.onPadAction = [this](int deckIdx, int padIdx, bool shifted, bool isNoteOn) {
+        if (currentLayoutMode == TopBarComponent::LayoutMode::Ddj200)
+        {
+            ddj200Console.handleHardwarePad(deckIdx, padIdx, shifted, isNoteOn);
+            return;
+        }
+        if (!isNoteOn || padIdx < 0 || padIdx >= DeckPlayer::numHotCues)
+            return;
+        auto& d = audioEngine.getDeck(deckIdx);
+        if (shifted) d.clearHotCue(padIdx);
+        else if (d.hasHotCue(padIdx)) d.jumpToHotCue(padIdx);
+        else d.setHotCue(padIdx, d.getPosition());
+    };
     // P15: performance (beat jump / loop roll / slip) via los decks de UI,
     // así el MIDI usa el mismo size selector que la pantalla.
     midiManager.onPerformanceAction = [this](int deckIndex, const juce::String& action) {
@@ -510,6 +593,7 @@ MainComponent::MainComponent()
     QrCodeDjService::getInstance().start();
 
     setWantsKeyboardFocus(true);
+    loadLayoutModeFromSettings();
     startTimerHz(30); // 30Hz for smooth crossfader and video mixing
     setSize(1360, 860);
 
@@ -529,6 +613,8 @@ MainComponent::~MainComponent()
 {
     QrCodeDjService::getInstance().setListener(nullptr);
     QrCodeDjService::getInstance().stop();
+    if (automixEngine != nullptr)
+        automixEngine->stop();
     stopTimer();
     audioEngine.shutdown();
     CoverArtGenerator::clearCache();
@@ -797,59 +883,10 @@ void MainComponent::timerCallback()
         }
     }
 
-    if (!automixActive)
+    if (!automixActive || automixEngine == nullptr)
         return;
 
-    if (automixTransitioning)
-    {
-        // Animate crossfader gradually — each call to setCrossfader triggers
-        // applyTempoBlend (BPM sync) and alignBeatPhase (kick alignment) automatically
-        float current = audioEngine.getMixer().getCrossfader();
-        current += automixCrossfaderStep;
-
-        bool reachedTarget = (automixCrossfaderStep > 0.0f)
-                                 ? (current >= automixCrossfaderTarget)
-                                 : (current <= automixCrossfaderTarget);
-
-        if (reachedTarget)
-        {
-            current = automixCrossfaderTarget;
-            automixTransitioning = false;
-
-            // Transition complete — the previous deck is now silent
-            // Preload next track into the now-free deck
-            int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
-            int nextIndex = automixCurrentIndex + 1;
-            if (nextIndex < (int)automixPlaylist.size())
-            {
-                if (freeDeck == 0)
-                    deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
-                else
-                    deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
-            }
-        }
-
-        audioEngine.setCrossfader(current);
-    }
-    else
-    {
-        // Monitor active deck position — trigger advance when ≤15 seconds remain
-        auto& activeDeckPlayer = audioEngine.getDeck(automixActiveDeck);
-        if (activeDeckPlayer.isLoaded() && activeDeckPlayer.isPlaying())
-        {
-            double remaining = activeDeckPlayer.getLengthInSeconds() - activeDeckPlayer.getPosition();
-            if (remaining <= 15.0 && remaining > 0.0)
-            {
-                automixAdvance();
-            }
-        }
-        else if (activeDeckPlayer.isLoaded() && !activeDeckPlayer.isPlaying()
-                 && activeDeckPlayer.getPosition() >= activeDeckPlayer.getLengthInSeconds() - 0.1)
-        {
-            // Track ended naturally without triggering advance (very short tracks)
-            automixAdvance();
-        }
-    }
+    automixEngine->update();
 }
 
 bool MainComponent::keyPressed(const juce::KeyPress& key)
@@ -918,6 +955,104 @@ void MainComponent::paint(juce::Graphics& g)
     g.fillAll(juce::Colour::fromRGB(12, 13, 16));
 }
 
+MainComponent::Ddj200SplitterBar::Ddj200SplitterBar()
+{
+    setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+}
+
+void MainComponent::Ddj200SplitterBar::paint(juce::Graphics& g)
+{
+    const auto b = getLocalBounds().toFloat();
+    g.setColour(juce::Colour::fromRGB(16, 18, 24));
+    g.fillRect(b);
+
+    const bool active = hover || isMouseButtonDown();
+    g.setColour(active ? UiPalette::accentBright.withAlpha(0.55f) : juce::Colour::fromRGB(40, 45, 58));
+    g.drawHorizontalLine(static_cast<int>(b.getCentreY()), b.getX() + 8.0f, b.getRight() - 8.0f);
+
+    // Grip pill central
+    const auto pill = juce::Rectangle<float>(b.getCentreX() - 22.0f, b.getCentreY() - 2.0f, 44.0f, 4.0f);
+    g.setColour(active ? UiPalette::accentBright : juce::Colour::fromRGB(92, 100, 118));
+    g.fillRoundedRectangle(pill, 2.0f);
+}
+
+void MainComponent::saveDdj200SplitRatio()
+{
+    auto file = AudioEngine::getSettingsFile();
+    juce::var json;
+    if (file.existsAsFile())
+        json = juce::JSON::parse(file);
+    if (!json.isObject())
+        json = juce::var(new juce::DynamicObject());
+    if (auto* obj = json.getDynamicObject())
+        obj->setProperty("ui.ddj200SplitRatio", static_cast<double>(ddj200SplitRatio));
+    file.replaceWithText(juce::JSON::toString(json));
+}
+
+void MainComponent::setLayoutMode(TopBarComponent::LayoutMode mode, bool persist)
+{
+    currentLayoutMode = mode;
+    isWavesViewVisible = (mode == TopBarComponent::LayoutMode::Waves);
+    const bool isDdj200 = (mode == TopBarComponent::LayoutMode::Ddj200);
+
+    topBar.setLayoutMode(mode);
+    precisionWaves.setVisible(isWavesViewVisible);
+    ddj200Console.setVisible(isDdj200);
+    ddj200Splitter.setVisible(isDdj200);
+
+    deck1.setVisible(!isDdj200);
+    mixer.setVisible(!isDdj200);
+    deck2.setVisible(!isDdj200);
+
+    if (!isDdj200)
+    {
+        mixer.setOndaMode(isWavesViewVisible);
+        deck1.setOndaMode(isWavesViewVisible);
+        deck2.setOndaMode(isWavesViewVisible);
+    }
+
+    if (persist)
+    {
+        auto file = AudioEngine::getSettingsFile();
+        juce::var json;
+        if (file.existsAsFile())
+            json = juce::JSON::parse(file);
+        if (!json.isObject())
+            json = juce::var(new juce::DynamicObject());
+        if (auto* obj = json.getDynamicObject())
+        {
+            juce::String val = "2decks";
+            if (mode == TopBarComponent::LayoutMode::Waves)       val = "waves";
+            else if (mode == TopBarComponent::LayoutMode::Ddj200) val = "ddj200";
+            obj->setProperty("ui.layoutMode", val);
+        }
+        file.replaceWithText(juce::JSON::toString(json));
+    }
+
+    resized();
+}
+
+void MainComponent::loadLayoutModeFromSettings()
+{
+    auto file = AudioEngine::getSettingsFile();
+    if (!file.existsAsFile())
+        return;
+    auto json = juce::JSON::parse(file);
+    if (!json.isObject())
+        return;
+    if (json.hasProperty("ui.ddj200SplitRatio"))
+        ddj200SplitRatio = juce::jlimit(0.32f, 0.72f, static_cast<float>(static_cast<double>(json["ui.ddj200SplitRatio"])));
+    if (!json.hasProperty("ui.layoutMode"))
+        return;
+    const juce::String modeStr = json["ui.layoutMode"].toString().toLowerCase();
+    if (modeStr == "waves")
+        setLayoutMode(TopBarComponent::LayoutMode::Waves, false);
+    else if (modeStr == "ddj200")
+        setLayoutMode(TopBarComponent::LayoutMode::Ddj200, false);
+    else
+        setLayoutMode(TopBarComponent::LayoutMode::TwoDecks, false);
+}
+
 void MainComponent::resized()
 {
     auto area = getLocalBounds();
@@ -927,9 +1062,20 @@ void MainComponent::resized()
 
     float totalRemainingHeight = static_cast<float>(area.getHeight());
     int libHeight = juce::jlimit(190, 480, static_cast<int>(totalRemainingHeight * (isFxPanelVisible ? 0.35f : 0.41f)));
+    if (currentLayoutMode == TopBarComponent::LayoutMode::Ddj200)
+    {
+        const int bottomExtras = (isFxPanelVisible ? 54 : 0) + (isSamplerPanelVisible ? 76 : 0);
+        const int splitterH = 8;
+        const int availSplit = juce::jmax(340, area.getHeight() - bottomExtras - splitterH);
+        const int minConsoleH = juce::jmin(250, availSplit - 160);
+        const int maxConsoleH = juce::jmax(minConsoleH, availSplit - 165);
+        const int consoleH = juce::jlimit(minConsoleH, maxConsoleH,
+                                          static_cast<int>(static_cast<float>(availSplit) * ddj200SplitRatio));
+        libHeight = juce::jmax(165, availSplit - consoleH);
+    }
     // P58: en modo ONDA la fila decks+mixer tiene altura fija (~300 px) y
     // todo lo demas va al browser (sin bajar de su minimo de 190 px).
-    if (isWavesViewVisible)
+    else if (isWavesViewVisible)
     {
         const int bottomExtras = (isFxPanelVisible ? 54 : 0) + (isSamplerPanelVisible ? 76 : 0);
         // F12: la fila vuelve a 300 px (P75 la habia bajado a 260 para darle
@@ -958,32 +1104,40 @@ void MainComponent::resized()
         samplerPanel.setBounds(area.removeFromBottom(76).reduced(6, 2));
     }
 
-    // 4. Center workspace: Deck 1 (left), Center Mixer, Deck 2 (right)
-    area.reduce(6, 4);
-
-    // P48: franja de ondas full-width arriba del workspace; decks y mixer
-    // quedan debajo con el alto restante (proporciones sujetas a iteracion
-    // visual con el usuario).
-    if (isWavesViewVisible)
+    // 4. Center workspace: DDJ-200 console OR Deck 1 / Center Mixer / Deck 2
+    if (currentLayoutMode == TopBarComponent::LayoutMode::Ddj200)
     {
-        precisionWaves.setBounds(area.removeFromTop(wavesHeight));
-        area.removeFromTop(6);
-        // F12: la fila decks+mixer usa kWaveDeckRowHeight (300 px), la misma
-        // base que libHeight; el browser se queda con el resto.
-        area = area.removeFromTop(juce::jmin(kWaveDeckRowHeight, area.getHeight()));
+        ddj200Splitter.setBounds(area.removeFromBottom(8));
+        ddj200Console.setBounds(area);
     }
+    else
+    {
+        area.reduce(6, 4);
 
-    // P60: en ONDA el centro se comprime (180 px) y las bandejas crecen.
-    int mixerWidth = isWavesViewVisible ? 372 : 508; // 96 + centro + 96
-    int deckWidth = (area.getWidth() - mixerWidth - 12) / 2;
+        // P48: franja de ondas full-width arriba del workspace; decks y mixer
+        // quedan debajo con el alto restante (proporciones sujetas a iteracion
+        // visual con el usuario).
+        if (isWavesViewVisible)
+        {
+            precisionWaves.setBounds(area.removeFromTop(wavesHeight));
+            area.removeFromTop(6);
+            // F12: la fila decks+mixer usa kWaveDeckRowHeight (300 px), la misma
+            // base que libHeight; el browser se queda con el resto.
+            area = area.removeFromTop(juce::jmin(kWaveDeckRowHeight, area.getHeight()));
+        }
 
-    deck1.setBounds(area.removeFromLeft(deckWidth));
-    area.removeFromLeft(6);
+        // P60: en ONDA el centro se comprime (180 px) y las bandejas crecen.
+        int mixerWidth = isWavesViewVisible ? 372 : 508; // 96 + centro + 96
+        int deckWidth = (area.getWidth() - mixerWidth - 12) / 2;
 
-    mixer.setBounds(area.removeFromLeft(mixerWidth));
-    area.removeFromLeft(6);
+        deck1.setBounds(area.removeFromLeft(deckWidth));
+        area.removeFromLeft(6);
 
-    deck2.setBounds(area);
+        mixer.setBounds(area.removeFromLeft(mixerWidth));
+        area.removeFromLeft(6);
+
+        deck2.setBounds(area);
+    }
 
     auto notificationArea = getLocalBounds().reduced(16);
     const int notificationWidth = juce::jmin(340, notificationArea.getWidth());
@@ -1002,24 +1156,33 @@ void MainComponent::toggleSamplerPanel()
     resized();
 }
 
-void MainComponent::startAutomix(const std::vector<TrackItem>& tracks)
+void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
+                                 const std::vector<AutomixTransitionRecipe>& recipes)
 {
     if (tracks.empty())
         return;
 
+    if (automixEngine != nullptr)
+        automixEngine->stop();
+
     automixPlaylist = tracks;
-    automixTransitioning = false;
+    automixRecipes = recipes;
     automixActive = true;
 
-    // Activate Tempo Blend for automatic BPM synchronization
-    audioEngine.setTempoBlend(true);
+    // Regla 4: desactivar Tempo Blend para nunca alterar la velocidad de la pista saliente A
+    audioEngine.setTempoBlend(false);
 
     bool d1Playing = deck1.isPlaying() || deck1.isVideoPlayingActive() || audioEngine.getDeck(0).isPlaying();
     bool d2Playing = deck2.isPlaying() || deck2.isVideoPlayingActive() || audioEngine.getDeck(1).isPlaying();
 
+    auto recipeAt = [&](int idx) -> AutomixTransitionRecipe {
+        if (idx >= 0 && idx < static_cast<int>(automixRecipes.size()))
+            return automixRecipes[static_cast<size_t>(idx)];
+        return {};
+    };
+
     if (d1Playing || d2Playing)
     {
-        // A deck is already playing music: do not interrupt or wipe it!
         int playingDeck = 0;
         if (d2Playing && !d1Playing)
             playingDeck = 1;
@@ -1029,23 +1192,22 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks)
             playingDeck = (audioEngine.getMixer().getCrossfader() > 0.0f) ? 1 : 0;
 
         int otherDeck = (playingDeck == 0) ? 1 : 0;
-
-        // Ensure crossfader is fully open on the deck currently playing
         audioEngine.setCrossfader((playingDeck == 0) ? -1.0f : 1.0f);
 
-        // Preload first automix track into the other (idle) deck in paused/cue state
         if (otherDeck == 0)
             deck1.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
         else
             deck2.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
 
         automixActiveDeck = playingDeck;
-        automixCurrentIndex = -1; // Indicates current playing track is user's original song; next transition will play automixPlaylist[0]
+        automixCurrentIndex = -1;
         library.setAutomixPlayingIndex(-1);
+
+        if (automixEngine != nullptr)
+            automixEngine->startMonitoring(playingDeck, otherDeck, recipeAt(0));
     }
     else
     {
-        // Cold start from silence: load track 0 in Deck 1 and start immediately
         automixActiveDeck = 0;
         automixCurrentIndex = 0;
         deck1.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
@@ -1055,6 +1217,8 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks)
         if (automixPlaylist.size() >= 2)
         {
             deck2.loadAudioFile(automixPlaylist[1].file, DeckComponent::LoadOrigin::Automix);
+            if (automixEngine != nullptr)
+                automixEngine->startMonitoring(0, 1, recipeAt(1));
         }
 
         library.setAutomixPlayingIndex(0);
@@ -1065,10 +1229,12 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks)
 
 void MainComponent::stopAutomix()
 {
+    if (automixEngine != nullptr)
+        automixEngine->stop();
     automixActive = false;
-    automixTransitioning = false;
     automixCurrentIndex = -1;
     automixPlaylist.clear();
+    automixRecipes.clear();
 
     library.setAutomixRunning(false);
     library.setAutomixPlayingIndex(-1);
@@ -1224,6 +1390,23 @@ void MainComponent::startSmartAutomix()
         c.folder = item.folder;
         c.duration = dur;
         c.file = item.file;
+        c.introType = (item.analysisVersion > 0) ? item.introType : juce::String();
+        c.mixInSeconds = item.mixInSeconds;
+        c.mixOutSeconds = item.mixOutSeconds;
+        if (c.introType.isEmpty() && item.file.existsAsFile())
+        {
+            CachedTrackMetadata cached;
+            if (PortableCacheManager::getInstance().getTrack(item.file, cached)
+                || LibraryCacheManager::getInstance().getTrack(item.file, cached))
+            {
+                if (cached.analysisVersion > 0)
+                {
+                    c.introType = cached.introType;
+                    c.mixInSeconds = cached.mixInSeconds;
+                    c.mixOutSeconds = cached.mixOutSeconds;
+                }
+            }
+        }
         validCandidates.push_back(std::move(c));
         validItems.push_back(item);
     }
@@ -1291,6 +1474,7 @@ void MainComponent::startSmartAutomix()
         safeThis->library.setSmartBusy(false);
 
         std::vector<TrackItem> matched;
+        std::vector<AutomixTransitionRecipe> matchedRecipes;
 
         // If AI succeeded with recommendations, match them against candidates via unified matcher
         if (errorMsg.isEmpty() && !recs.empty())
@@ -1317,6 +1501,7 @@ void MainComponent::startSmartAutomix()
                     if (AIService::matchesLocalTrack(cand.title, cand.artist, cand.file, r.title, r.artist))
                     {
                         matched.push_back(cand);
+                        matchedRecipes.push_back({ r.transitionType, r.useStems });
                         break;
                     }
                 }
@@ -1354,7 +1539,10 @@ void MainComponent::startSmartAutomix()
                     }
                 }
                 if (!alreadyIn)
+                {
                     matched.push_back(fb);
+                    matchedRecipes.push_back({});
+                }
             }
         }
 
@@ -1363,57 +1551,47 @@ void MainComponent::startSmartAutomix()
             LanguageManager::trUtf8("AutoMix IA: ", "Smart AutoMix: ")
             + juce::String((int)matched.size())
             + LanguageManager::trUtf8(" pistas seleccionadas", " tracks selected"));
-        safeThis->startAutomix(matched);
+        safeThis->startAutomix(matched, matchedRecipes);
     });
 }
 
-void MainComponent::automixAdvance()
+void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
 {
     if (!automixActive)
         return;
 
-    // Check if there's a next track to transition to
-    int nextTrackIndex = automixCurrentIndex + 1;
-    if (nextTrackIndex >= (int)automixPlaylist.size())
-    {
-        // No more tracks — let the last one finish naturally, then stop
-        automixActive = false;
-        automixTransitioning = false;
+    automixActiveDeck = newActiveDeckIdx;
+    automixCurrentIndex += 1;
+    library.setAutomixPlayingIndex(automixCurrentIndex);
 
-        // Wait for current track to end, then clean up
-        juce::Timer::callAfterDelay(1000, [this]() {
-            library.setAutomixRunning(false);
-            library.setAutomixPlayingIndex(-1);
-            library.clearAutomixQueue();
+    const int nextIndex = automixCurrentIndex + 1;
+    if (nextIndex >= static_cast<int>(automixPlaylist.size()))
+    {
+        // Última pista sonando: dejarla terminar naturalmente y limpiar la cola
+        automixActive = false;
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::Timer::callAfterDelay(1500, [safeThis]() {
+            if (safeThis == nullptr)
+                return;
+            safeThis->library.setAutomixRunning(false);
+            safeThis->library.setAutomixPlayingIndex(-1);
+            safeThis->library.clearAutomixQueue();
         });
         return;
     }
 
-    // Determine which deck to transition TO
-    int nextDeck = (automixActiveDeck == 0) ? 1 : 0;
-
-    // The next track should already be preloaded in nextDeck — start playing it
-    audioEngine.getDeck(nextDeck).play();
-
-    // Configure crossfader animation:
-    // ~8 seconds at 10Hz = 80 steps, crossfader range is 2.0 (-1 to +1) so step ≈ 0.025
-    if (automixActiveDeck == 0)
-    {
-        // Transitioning from Deck 1 (-1.0) to Deck 2 (+1.0)
-        automixCrossfaderTarget = 1.0f;
-        automixCrossfaderStep = 0.025f;
-    }
+    const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+    if (freeDeck == 0)
+        deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
     else
-    {
-        // Transitioning from Deck 2 (+1.0) to Deck 1 (-1.0)
-        automixCrossfaderTarget = -1.0f;
-        automixCrossfaderStep = -0.025f;
-    }
+        deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
 
-    automixTransitioning = true;
-    automixActiveDeck = nextDeck;
-    automixCurrentIndex = nextTrackIndex;
-    library.setAutomixPlayingIndex(automixCurrentIndex);
+    AutomixTransitionRecipe nextRecipe;
+    if (nextIndex < static_cast<int>(automixRecipes.size()))
+        nextRecipe = automixRecipes[static_cast<size_t>(nextIndex)];
+
+    if (automixEngine != nullptr)
+        automixEngine->startMonitoring(automixActiveDeck, freeDeck, nextRecipe);
 }
 
 void MainComponent::openSettings(int targetTab)
@@ -1450,6 +1628,10 @@ void MainComponent::openSettings(int targetTab)
     // P36: el aviso de bienvenida se puede reabrir desde Preferencias > General.
     modal->onShowWelcome = [this]() {
         showWelcomeDialog();
+    };
+
+    modal->onLayoutModeSelected = [this](TopBarComponent::LayoutMode mode) {
+        setLayoutMode(mode);
     };
 
     modal->onClose = [this]() {

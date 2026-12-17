@@ -243,6 +243,11 @@ DjMixer::DjMixer()
 {
     delayBufferL.assign(maxDelaySamples, 0.0f);
     delayBufferR.assign(maxDelaySamples, 0.0f);
+    for (int d = 0; d < 2; ++d)
+    {
+        transDelayL[d].assign(maxDelaySamples, 0.0f);
+        transDelayR[d].assign(maxDelaySamples, 0.0f);
+    }
 }
 
 DjMixer::~DjMixer()
@@ -263,6 +268,32 @@ void DjMixer::prepare(double sampleRate, int blockSize)
     delayWritePos = 0;
 
     reverb.setSampleRate(sampleRate);
+
+    juce::dsp::ProcessSpec monoSpec;
+    monoSpec.sampleRate = sampleRate;
+    monoSpec.maximumBlockSize = static_cast<juce::uint32>(juce::jmax(1, blockSize));
+    monoSpec.numChannels = 1;
+
+    for (int d = 0; d < 2; ++d)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            transHpf[d][ch].prepare(monoSpec);
+            transHpf[d][ch].setType(juce::dsp::StateVariableTPTFilterType::highpass);
+            transHpf[d][ch].setCutoffFrequency(20.0f);
+            transHpf[d][ch].setResonance(0.707f);
+            transHpf[d][ch].reset();
+        }
+        transDepthSmooth[d].reset(sampleRate, 0.025);
+        transDepthSmooth[d].setCurrentAndTargetValue(0.0f);
+        transDelayL[d].assign(maxDelaySamples, 0.0f);
+        transDelayR[d].assign(maxDelaySamples, 0.0f);
+        transDelayWritePos[d] = 0;
+        transBrakePhase[d] = 0.0;
+        transGateEnv[d] = 1.0f;
+        transReverb[d].setSampleRate(sampleRate);
+        transReverb[d].reset();
+    }
 
     // Master y auriculares con rampa de 20 ms; y las ganancias del crossfader
     // arrancan en la posicion actual (sin salto en el primer bloque).
@@ -291,6 +322,19 @@ void DjMixer::reset()
     std::fill(delayBufferR.begin(), delayBufferR.end(), 0.0f);
     delayWritePos = 0;
     reverb.reset();
+
+    for (int d = 0; d < 2; ++d)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+            transHpf[d][ch].reset();
+        transDepthSmooth[d].setCurrentAndTargetValue(0.0f);
+        std::fill(transDelayL[d].begin(), transDelayL[d].end(), 0.0f);
+        std::fill(transDelayR[d].begin(), transDelayR[d].end(), 0.0f);
+        transDelayWritePos[d] = 0;
+        transBrakePhase[d] = 0.0;
+        transGateEnv[d] = 1.0f;
+        transReverb[d].reset();
+    }
 
     // Tras reiniciar el dispositivo, el primer bloque no debe interpolar desde
     // las ganancias del anterior: se re-anclan a la posicion actual del fader.
@@ -350,9 +394,16 @@ void DjMixer::process(juce::AudioBuffer<float>& deck1Buffer,
     fxChain1.process(deck1Buffer, numSamples, deck1Bpm.load());
     fxChain2.process(deck2Buffer, numSamples, deck2Bpm.load());
 
+    // Pioneer DDJ-200 Transition FX: aplica barrido/echo/wash al deck saliente según crossfader.
+    const float xf = crossfader.load(); // -1.0 to 1.0
+    const bool tFxOn = transitionFxEnabled.load();
+    const float tDepth0 = (tFxOn && xf > 0.02f) ? juce::jlimit(0.0f, 1.0f, (xf - 0.02f) / 0.85f) : 0.0f;
+    const float tDepth1 = (tFxOn && xf < -0.02f) ? juce::jlimit(0.0f, 1.0f, (-xf - 0.02f) / 0.85f) : 0.0f;
+    processTransitionFxDeck(0, deck1Buffer, numSamples, tDepth0, deck1Bpm.load());
+    processTransitionFxDeck(1, deck2Buffer, numSamples, tDepth1, deck2Bpm.load());
+
     // Crossfader calculation: constant power curve, interpolada por muestra
     // entre el bloque anterior y este (sin peldaños de 10 ms al mover el fader).
-    float xf = crossfader.load(); // -1.0 to 1.0
     float norm = (xf + 1.0f) * 0.5f; // 0.0 to 1.0
     const float gain1Target = std::cos(norm * juce::MathConstants<float>::halfPi);
     const float gain2Target = std::sin(norm * juce::MathConstants<float>::halfPi);
@@ -474,5 +525,163 @@ void DjMixer::process(juce::AudioBuffer<float>& deck1Buffer,
         float prevCR = cuePeakRight.load();
         cuePeakLeft.store(cPeakL > prevCL ? cPeakL : (prevCL * 0.92f));
         cuePeakRight.store(cPeakR > prevCR ? cPeakR : (prevCR * 0.92f));
+    }
+}
+
+void DjMixer::processTransitionFxDeck(int deckIndex, juce::AudioBuffer<float>& buffer,
+                                      int numSamples, float targetDepth, float bpm)
+{
+    if (deckIndex < 0 || deckIndex > 1 || numSamples <= 0 || currentSampleRate <= 0.0)
+        return;
+
+    auto& smooth = transDepthSmooth[deckIndex];
+    smooth.setTargetValue(juce::jlimit(0.0f, 1.0f, targetDepth));
+
+    if (targetDepth <= 0.0005f && smooth.getCurrentValue() <= 0.0005f)
+    {
+        smooth.setCurrentAndTargetValue(0.0f);
+        // Mantener el buffer circular limpio suavemente sin clicks cuando está en bypass
+        if (!transDelayL[deckIndex].empty())
+        {
+            int wp = transDelayWritePos[deckIndex];
+            for (int i = 0; i < numSamples; ++i)
+            {
+                transDelayL[deckIndex][static_cast<size_t>(wp)] *= 0.995f;
+                transDelayR[deckIndex][static_cast<size_t>(wp)] *= 0.995f;
+                wp = (wp + 1) % maxDelaySamples;
+            }
+            transDelayWritePos[deckIndex] = wp;
+        }
+        return;
+    }
+
+    const int type = transitionFxType.load();
+    const float safeBpm = (bpm > 40.0f && bpm < 250.0f) ? bpm : 120.0f;
+    const double beatSec = 60.0 / static_cast<double>(safeBpm);
+
+    const int numCh = juce::jmin(2, buffer.getNumChannels());
+    auto* l = buffer.getWritePointer(0);
+    auto* r = (numCh > 1) ? buffer.getWritePointer(1) : l;
+
+    if (type == static_cast<int>(TransitionFxType::FilterEcho))
+    {
+        const int delaySamples = juce::jlimit(1, maxDelaySamples - 1,
+                                              static_cast<int>(beatSec * 0.5 * currentSampleRate));
+        int wp = transDelayWritePos[deckIndex];
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float d = smooth.getNextValue();
+            const float cutoff = 25.0f + std::pow(d, 1.4f) * 3200.0f;
+            transHpf[deckIndex][0].setCutoffFrequency(cutoff);
+            transHpf[deckIndex][0].setResonance(0.707f + d * 0.6f);
+            transHpf[deckIndex][1].setCutoffFrequency(cutoff);
+            transHpf[deckIndex][1].setResonance(0.707f + d * 0.6f);
+
+            const float dryL = transHpf[deckIndex][0].processSample(0, l[i]);
+            const float dryR = (numCh > 1) ? transHpf[deckIndex][1].processSample(0, r[i]) : dryL;
+
+            const int rp = (wp - delaySamples + maxDelaySamples) % maxDelaySamples;
+            const float delL = transDelayL[deckIndex][static_cast<size_t>(rp)];
+            const float delR = transDelayR[deckIndex][static_cast<size_t>(rp)];
+            const float fb = 0.35f + d * 0.35f;
+
+            transDelayL[deckIndex][static_cast<size_t>(wp)] = dryL * d + delL * fb;
+            transDelayR[deckIndex][static_cast<size_t>(wp)] = dryR * d + delR * fb;
+            wp = (wp + 1) % maxDelaySamples;
+
+            const float wet = d * 0.55f;
+            l[i] = dryL + delL * wet;
+            if (numCh > 1) r[i] = dryR + delR * wet;
+        }
+        transDelayWritePos[deckIndex] = wp;
+        transHpf[deckIndex][0].snapToZero();
+        transHpf[deckIndex][1].snapToZero();
+    }
+    else if (type == static_cast<int>(TransitionFxType::EchoWash))
+    {
+        const int delaySamples = juce::jlimit(1, maxDelaySamples - 1,
+                                              static_cast<int>(beatSec * 0.75 * currentSampleRate));
+        int wp = transDelayWritePos[deckIndex];
+        float dAvg = 0.0f;
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float d = smooth.getNextValue();
+            dAvg = d;
+            const float cutoff = 25.0f + d * 1200.0f;
+            transHpf[deckIndex][0].setCutoffFrequency(cutoff);
+            transHpf[deckIndex][1].setCutoffFrequency(cutoff);
+
+            const float inL = transHpf[deckIndex][0].processSample(0, l[i]);
+            const float inR = (numCh > 1) ? transHpf[deckIndex][1].processSample(0, r[i]) : inL;
+
+            const int rp = (wp - delaySamples + maxDelaySamples) % maxDelaySamples;
+            const float delL = transDelayL[deckIndex][static_cast<size_t>(rp)];
+            const float delR = transDelayR[deckIndex][static_cast<size_t>(rp)];
+            const float fb = 0.45f + d * 0.32f;
+
+            transDelayL[deckIndex][static_cast<size_t>(wp)] = inL * d + delL * fb;
+            transDelayR[deckIndex][static_cast<size_t>(wp)] = inR * d + delR * fb;
+            wp = (wp + 1) % maxDelaySamples;
+
+            const float wet = d * 0.65f;
+            l[i] = inL + delL * wet;
+            if (numCh > 1) r[i] = inR + delR * wet;
+        }
+        transDelayWritePos[deckIndex] = wp;
+        transHpf[deckIndex][0].snapToZero();
+        transHpf[deckIndex][1].snapToZero();
+
+        juce::Reverb::Parameters rp;
+        rp.roomSize = 0.78f;
+        rp.damping = 0.35f;
+        rp.wetLevel = dAvg * 0.55f;
+        rp.dryLevel = 1.0f - dAvg * 0.25f;
+        rp.width = 1.0f;
+        transReverb[deckIndex].setParameters(rp);
+        if (numCh > 1)
+            transReverb[deckIndex].processStereo(l, r, numSamples);
+        else
+            transReverb[deckIndex].processMono(l, numSamples);
+    }
+    else if (type == static_cast<int>(TransitionFxType::HpfSweep))
+    {
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float d = smooth.getNextValue();
+            const float cutoff = 25.0f + std::pow(d, 1.5f) * 5500.0f;
+            const float res = 0.707f + d * 1.4f;
+            transHpf[deckIndex][0].setCutoffFrequency(cutoff);
+            transHpf[deckIndex][0].setResonance(res);
+            transHpf[deckIndex][1].setCutoffFrequency(cutoff);
+            transHpf[deckIndex][1].setResonance(res);
+
+            l[i] = transHpf[deckIndex][0].processSample(0, l[i]);
+            if (numCh > 1)
+                r[i] = transHpf[deckIndex][1].processSample(0, r[i]);
+        }
+        transHpf[deckIndex][0].snapToZero();
+        transHpf[deckIndex][1].snapToZero();
+    }
+    else // BrakeCut: gate rítmico + atenuación de agudos suave
+    {
+        const double cyclesPerSample = (safeBpm / 60.0) * 2.0 / currentSampleRate; // 1/2 beat chop
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float d = smooth.getNextValue();
+            transBrakePhase[deckIndex] += cyclesPerSample;
+            if (transBrakePhase[deckIndex] >= 1.0)
+                transBrakePhase[deckIndex] -= 1.0;
+
+            const float duty = 0.5f - d * 0.25f;
+            const float targetGate = (transBrakePhase[deckIndex] < duty || d < 0.12f) ? 1.0f : (1.0f - d * 0.88f);
+            transGateEnv[deckIndex] += (targetGate - transGateEnv[deckIndex]) * 0.015f;
+
+            const float gain = transGateEnv[deckIndex] * (1.0f - d * 0.25f);
+            l[i] *= gain;
+            if (numCh > 1)
+                r[i] *= gain;
+        }
     }
 }

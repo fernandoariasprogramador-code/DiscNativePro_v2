@@ -15,6 +15,9 @@ public:
     ScrollingWaveform(DeckPlayer& deck1Player, DeckPlayer& deck2Player);
     ~ScrollingWaveform() override;
 
+    // Dibuja cada carril con onda simétrica espejada centrada (estilo Serato/rekordbox)
+    void setCenteredMirrorMode(bool enabled) { centeredMirrorMode = enabled; repaint(); }
+
     void paint(juce::Graphics& g) override;
     void resized() override;
     void timerCallback() override;
@@ -45,6 +48,7 @@ private:
     float dragAnchorX { 0.0f };
     float pixelsPerSecond { 90.0f }; // zoom compartido (20..300)
     bool zoomInitialised { false };
+    bool centeredMirrorMode { false };
     double lastPos1 { -1.0 };
     double lastPos2 { -1.0 };
     juce::uint32 lastSections1 { 0 }, lastSections2 { 0 };

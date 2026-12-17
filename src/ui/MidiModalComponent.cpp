@@ -86,8 +86,9 @@ MidiModalComponent::MidiModalComponent(MidiManager& midiMgr)
         switch (profileCombo.getSelectedId())
         {
             case 2: midi.setControllerProfileOverride(true, MidiControllerFamily::PioneerDDJ); break;
-            case 3: midi.setControllerProfileOverride(true, MidiControllerFamily::DenonMC); break;
-            case 4: midi.setControllerProfileOverride(true, MidiControllerFamily::Generic); break;
+            case 3: midi.setControllerProfileOverride(true, MidiControllerFamily::PioneerDDJ200); break;
+            case 4: midi.setControllerProfileOverride(true, MidiControllerFamily::DenonMC); break;
+            case 5: midi.setControllerProfileOverride(true, MidiControllerFamily::Generic); break;
             default: midi.setControllerProfileOverride(false, MidiControllerFamily::Generic); break;
         }
     };
@@ -157,9 +158,27 @@ void MidiModalComponent::refreshLanguage()
     profileCombo.clear(juce::dontSendNotification);
     profileCombo.addItem(LanguageManager::trUtf8("Automático", "Automatic"), 1);
     profileCombo.addItem(MidiControllerProfile::getNameEs(MidiControllerFamily::PioneerDDJ), 2);
-    profileCombo.addItem(MidiControllerProfile::getNameEs(MidiControllerFamily::DenonMC), 3);
-    profileCombo.addItem(MidiControllerProfile::getNameEs(MidiControllerFamily::Generic), 4);
-    profileCombo.setSelectedId(selected > 0 ? selected : 1, juce::dontSendNotification);
+    profileCombo.addItem(MidiControllerProfile::getNameEs(MidiControllerFamily::PioneerDDJ200), 3);
+    profileCombo.addItem(MidiControllerProfile::getNameEs(MidiControllerFamily::DenonMC), 4);
+    profileCombo.addItem(MidiControllerProfile::getNameEs(MidiControllerFamily::Generic), 5);
+    int resolved = selected;
+    if (resolved <= 0)
+    {
+        if (!midi.getMappingManager().hasProfileOverride())
+            resolved = 1;
+        else
+        {
+            switch (midi.getMappingManager().getProfileOverride())
+            {
+                case MidiControllerFamily::PioneerDDJ:    resolved = 2; break;
+                case MidiControllerFamily::PioneerDDJ200: resolved = 3; break;
+                case MidiControllerFamily::DenonMC:       resolved = 4; break;
+                case MidiControllerFamily::Generic:
+                default:                                  resolved = 5; break;
+            }
+        }
+    }
+    profileCombo.setSelectedId(resolved, juce::dontSendNotification);
 
     refreshProfileBadge();
     refreshDeviceList();

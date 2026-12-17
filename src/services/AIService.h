@@ -47,6 +47,10 @@ struct AIRecommendation
     // Hybrid library resolution (badge only, never reorders)
     bool isLocal { false };
     juce::File localFile;
+
+    // Fase 4: receta creativa opcional de transición Auto-DJ
+    juce::String transitionType; // "", "eq_swap_16", "eq_swap_32", "slam_cut", "intro_layer"
+    bool useStems { false };
 };
 
 struct CandidateTrackInfo
@@ -59,6 +63,10 @@ struct CandidateTrackInfo
     juce::String folder;
     double duration { 0.0 };
     juce::File file;
+    // Metadatos ligeros opcionales de estructura (nunca audio crudo)
+    juce::String introType;
+    double mixInSeconds { 0.0 };
+    double mixOutSeconds { 0.0 };
 };
 
 struct CurrentTrackContext
@@ -112,6 +120,12 @@ public:
     static juce::String getModel(AIProvider provider);
     static void setModel(AIProvider provider, const juce::String& model);
 
+    // Live model discovery using the provided API key / endpoint
+    static juce::StringArray fetchModelsSync(AIProvider provider,
+                                             const juce::String& apiKey,
+                                             const juce::String& localEndpoint,
+                                             juce::String& outError);
+
     static bool isEnabled();
     static void setEnabled(bool enabled);
 
@@ -122,13 +136,16 @@ public:
     static void setSessionEnergyIntent(AIEnergyIntent intent);
     static juce::String getEnergyIntentLabel(AIEnergyIntent intent);
 
-    // Asynchronous connection validation for Settings -> AI
+    // Asynchronous connection validation & model discovery for Settings -> AI
     static void testConnectionAsync(
         AIProvider provider,
         const juce::String& apiKey,
         const juce::String& model,
         const juce::String& localEndpoint,
-        std::function<void(bool ok, const juce::String& message)> onComplete);
+        std::function<void(bool ok,
+                           const juce::String& message,
+                           const juce::StringArray& fetchedModels,
+                           const juce::String& resolvedModel)> onComplete);
 
     // Asynchronous Recommendation Generation
     // Returns results on the JUCE Message Thread

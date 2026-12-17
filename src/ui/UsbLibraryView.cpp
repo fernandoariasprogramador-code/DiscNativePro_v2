@@ -1,5 +1,6 @@
 #include "UsbLibraryView.h"
 #include "../services/AsyncFolderScanner.h"
+#include "../services/PortableCacheManager.h"
 #include "../audio/AudioEngine.h"
 #include <algorithm>
 #include <map>
@@ -316,6 +317,20 @@ UsbLibraryView::UsbLibraryView(juce::AudioFormatManager& fm)
 
     asyncScanner->onScanFinished = [this](int /*totalFound*/, uint64_t /*scanId*/) {
         isSyncing = false;
+        if (selectedFolderName != "Todas las pistas" && !allUsbTracks.empty())
+        {
+            bool anyMatch = false;
+            for (const auto& t : allUsbTracks)
+            {
+                if (t.folder == selectedFolderName || t.folder.startsWith(selectedFolderName + " / "))
+                {
+                    anyMatch = true;
+                    break;
+                }
+            }
+            if (!anyMatch)
+                selectedFolderName = "Todas las pistas";
+        }
         filterTracks(searchBox.getText());
         updateSyncStatusLabel((int)filteredUsbTracks.size(), false);
         refreshDrives();
@@ -436,6 +451,7 @@ void UsbLibraryView::refreshDrives()
             d.name = folder.getFileName();
             d.isRemovable = true;
             d.isCustom = true;
+            PortableCacheManager::getInstance().registerPortableRoot(d.root);
             detected.push_back (d);
         }
     }
@@ -632,7 +648,11 @@ void UsbLibraryView::selectDrive(int index)
     updateSyncStatusLabel(0, true);
 
     if (asyncScanner)
-        asyncScanner->startScan(drive.root);
+    {
+        PortableCacheManager::getInstance().registerPortableRoot(drive.root);
+        PortableCacheManager::getInstance().preloadVolume(drive.root);
+        asyncScanner->startScan(drive.root, drive.name);
+    }
 
     filterTracks(searchBox.getText());
     // P88: cambiar de unidad vuelve el scroll al inicio de la tabla.
@@ -810,6 +830,7 @@ void UsbLibraryView::openManualFolder()
                 d.sizeDesc = UsbDriveScanner::formatBytes(freeBytes) + " libre";
             d.isRemovable = true;
             d.isCustom = true;
+            PortableCacheManager::getInstance().registerPortableRoot(d.root);
 
             auto savedCustom = readUsbStringArraySetting (usbCustomFoldersProperty);
             if (! savedCustom.contains (d.id))
@@ -830,11 +851,15 @@ void UsbLibraryView::filterTracks(const juce::String& query)
 
     for (const auto& t : allUsbTracks)
     {
-        // P90: selección acumulativa — la carpeta incluye sus subcarpetas.
-        if (selectedFolderName != "Todas las pistas"
-            && t.folder != selectedFolderName
-            && !t.folder.startsWith(selectedFolderName + " / "))
-            continue;
+        // Solo mostrar pistas directas de la carpeta seleccionada; si hay búsqueda,
+        // incluir también sus subcarpetas.
+        if (selectedFolderName != "Todas las pistas")
+        {
+            const bool directMatch = (t.folder == selectedFolderName);
+            const bool subMatch = q.isNotEmpty() && t.folder.startsWith(selectedFolderName + " / ");
+            if (!directMatch && !subMatch)
+                continue;
+        }
 
         if (q.isNotEmpty())
         {

@@ -39,6 +39,9 @@ public:
     // P27: proveedor de estado para el feedback LED (MainComponent consulta
     // decks/mezclador). El follower envía solo cambios (diff) en el timer.
     void setLedStateProvider(std::function<bool(const juce::String& actionId)> provider) { ledStateProvider = std::move(provider); }
+    void forceLedRefresh() { ledsDirty = true; }
+    bool isShiftHeld() const { return shiftHeld.load(); }
+    juce::uint32 getLastActivityMs() const { return lastMidiActivityMs.load(); }
 
     std::function<void(const juce::String& description)> onMidiActivity;
     std::function<void()> onDevicesChanged;
@@ -52,6 +55,14 @@ public:
     std::function<void(int deckIndex)> onCue;
     // P15: action ∈ {"jump_back","jump_fwd","roll_start","roll_release","slip"}
     std::function<void(int deckIndex, const juce::String& action)> onPerformanceAction;
+    // Pioneer DDJ-200 extended callbacks
+    std::function<void()> onTransitionFxToggle;
+    std::function<void()> onPhraseSync;
+    std::function<void()> onHeadphoneMasterCueToggle;
+    std::function<void(int deckIndex)> onPadModeCycle;
+    std::function<void()> onAiHookToggle;
+    std::function<void(int deckIndex, int padIndex, bool shifted, bool isNoteOn)> onPadAction;
+    std::function<void(bool held)> onShiftChanged;
 
 private:
     AudioEngine& engine;
@@ -96,6 +107,7 @@ private:
     // F4: capa Shift. Lo escribe el callback MIDI y lo lee el propio callback;
     // atómico por claridad, aunque hoy solo lo toca un hilo.
     std::atomic<bool> shiftHeld { false };
+    std::atomic<juce::uint32> lastMidiActivityMs { 0 };
 
     // A1: hay un mensaje de MIDI Learn encolado hacia el hilo de mensajes. El
     // hilo MIDI lo pone con CAS y el lambda lo limpia al ejecutar, así una ráfaga
