@@ -618,6 +618,26 @@ TrackStructureResult TrackStructureAnalyzer::analyze(juce::AudioFormatReader* re
             rawFullOut, duration, beatSec, effectiveOffset, result.noMixZones);
     }
 
+    auto hasVocalNear = [&](double anchorSec) -> bool
+    {
+        if (medianVocal <= 1e-8 || anchorSec <= 0.0 || numBars <= 0)
+            return false;
+        const int wStart = juce::jlimit(0, numBars - 1,
+            static_cast<int>(std::floor((anchorSec - 4.0 - effectiveOffset) / barSec)));
+        const int wEnd = juce::jlimit(wStart, numBars - 1,
+            static_cast<int>(std::ceil((anchorSec + 12.0 - effectiveOffset) / barSec)));
+        int vocalBars = 0;
+        for (int b = wStart; b <= wEnd; ++b)
+        {
+            const auto& m = bars[static_cast<size_t>(b)];
+            const double vMod = (m.vocalRms > 1e-7) ? (m.vocalFlux / m.vocalRms) : 0.0;
+            if (m.vocalRms >= std::max(1e-7, medianVocal * 0.60) && vMod >= 0.04)
+                ++vocalBars;
+        }
+        return vocalBars >= 2;
+    };
+    result.vocalInMixWindow = hasVocalNear(result.mixOutMidSeconds) || hasVocalNear(result.mixOutFullSeconds);
+
     // Por defecto, mixOutSeconds apunta a mixOutMidSeconds (~40-60%)
     result.mixOutSeconds = result.mixOutMidSeconds;
 

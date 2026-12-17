@@ -21,6 +21,7 @@ struct TrackStructureResult
     double mixOutSeconds { 0.0 };      // Alias por defecto (= mixOutMidSeconds)
     double mixOutMidSeconds { 0.0 };   // Primer descenso post-coro en 35%-60% (o ~45%)
     double mixOutFullSeconds { 0.0 };  // Salida tradicional post-coro en 65%-85%
+    bool vocalInMixWindow { false };   // Presencia vocal significativa en la ventana de mixOut
     std::vector<NoMixZone> noMixZones;
     std::vector<float> energyProfile; // 4-beat block normalized energy [0..1]
     bool valid { false };

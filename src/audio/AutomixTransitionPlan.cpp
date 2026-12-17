@@ -165,7 +165,12 @@ AutomixTransitionPlan AutomixTransitionEngine::planTransition(const AutomixTrack
         }
     }
 
-    plan.useVocalStemDuck = aiRecipe.useStems || (trackA.hasVocalActivity && trackB.hasVocalActivity);
+    const bool aHasVocal = trackA.structure.vocalInMixWindow || trackA.hasVocalActivity;
+    const bool bHasVocal = (trackB.structure.valid && trackB.structure.introType == "vocal")
+                        || trackB.hasVocalActivity;
+    plan.useVocalStemDuck = aiRecipe.useStems
+                         || (aHasVocal && bHasVocal)
+                         || (trackA.structure.vocalInMixWindow && plan.type != AutomixTransitionType::SlamCut);
     plan.valid = true;
     return plan;
 }

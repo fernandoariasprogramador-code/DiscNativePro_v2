@@ -956,6 +956,7 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
                 const bool twoStem = d.isStems2Mode();
                 if (twoStem && stem >= 2)
                     return true;
+                d.ensureStemsRequestedOnPad();
                 const float g = d.getStemGain(stem);
                 d.setStemGain(stem, g > 0.5f ? 0.0f : 1.0f);
             }

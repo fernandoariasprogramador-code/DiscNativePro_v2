@@ -702,6 +702,26 @@ void SettingsModalComponent::setupGeneralTab()
     updateStemsPrecalcButton();
     bodyContent.addChildComponent(stemsPrecalcBtn);
 
+    stemsClearCacheBtn.setText(LanguageManager::trUtf8("Limpiar caché de Stems", "Clear Stems cache"));
+    stemsClearCacheBtn.setTooltip(LanguageManager::trUtf8(
+        "Elimina los archivos WAV de stems en caché local (límite LRU 1 GB)",
+        "Removes locally cached stem WAV files (1 GB LRU limit)"));
+    stemsClearCacheBtn.setFontSize(UiType::caption);
+    stemsClearCacheBtn.setCornerRadius(3.0f);
+    stemsClearCacheBtn.setCustomColours(juce::Colour::fromRGB(26, 28, 36),
+                                        juce::Colour::fromRGB(140, 145, 160),
+                                        UiPalette::accentBright,
+                                        juce::Colour::fromRGB(40, 44, 58));
+    stemsClearCacheBtn.onClick = [this]() {
+        StemSeparationService::clearAllStemsCache();
+        updateStemsPrecalcButton();
+        juce::AlertWindow::showMessageBoxAsync(
+            juce::MessageBoxIconType::InfoIcon,
+            LanguageManager::trUtf8("Caché de Stems", "Stems Cache"),
+            LanguageManager::trUtf8("Caché local de Stems limpiada.", "Local Stems cache cleared."));
+    };
+    bodyContent.addChildComponent(stemsClearCacheBtn);
+
     // Section 4: Descargas de YouTube y Archivos Locales
     downloadsSectionLabel.setText(juce::String::fromUTF8("Descargas de YouTube y Archivos Locales"), juce::dontSendNotification);
     downloadsSectionLabel.setFont(juce::FontOptions(UiType::section, juce::Font::bold));
@@ -1028,6 +1048,10 @@ void SettingsModalComponent::refreshLanguage()
         stemsModeCombo.setSelectedId(curStemsMode > 0 ? curStemsMode : 1, juce::dontSendNotification);
     }
     updateStemsPrecalcButton();
+    stemsClearCacheBtn.setText(LanguageManager::trUtf8("Limpiar caché de Stems", "Clear Stems cache"));
+    stemsClearCacheBtn.setTooltip(LanguageManager::trUtf8(
+        "Elimina los archivos WAV de stems en caché local (límite LRU 1 GB)",
+        "Removes locally cached stem WAV files (1 GB LRU limit)"));
 
     // La versión nunca se hardcodea: se lee de la fuente runtime única
     // (UpdateService::getCurrentVersion -> JUCEApplication::getApplicationVersion,
@@ -2458,6 +2482,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(0, "Carpeta de grabaciones de sesión", "Session recordings folder", &recFolderEditor);
     add(0, "Modo de stems (separación de pistas)", "Stems mode (track separation)", &stemsModeCombo);
     add(0, "Precalcular biblioteca en stems", "Precompute library stems", &stemsPrecalcBtn);
+    add(0, "Limpiar caché de Stems", "Clear Stems cache", &stemsClearCacheBtn);
     add(0, "Descargar modelo 4-stem", "Download 4-stem model", &stemsDownloadBtn);
     add(0, "Descargar modelo 2-stem", "Download 2-stem model", &stems2DownloadBtn);
     add(0, "Carpeta de descargas de YouTube", "YouTube downloads folder", &downloadsFolderEditor);
@@ -3445,6 +3470,7 @@ void SettingsModalComponent::updateTabVisibility()
     stemsModeLabel.setVisible(isGeneral);
     stemsModeCombo.setVisible(isGeneral);
     stemsPrecalcBtn.setVisible(isGeneral);
+    stemsClearCacheBtn.setVisible(isGeneral);
     stemsDownloadBtn.setVisible(isGeneral && !StemSeparationService::isModelAvailable());
     stems2DownloadBtn.setVisible(isGeneral && !TwoStemEngine::isModelAvailable());
 
@@ -4126,7 +4152,10 @@ void SettingsModalComponent::resized()
         stemsModeCombo.setBounds(stemsModeRow.removeFromRight(370));
         stemsModeLabel.setBounds(stemsModeRow);
         gArea.removeFromTop(6);
-        stemsPrecalcBtn.setBounds(gArea.removeFromTop(24).removeFromLeft(230));
+        auto stemsBtnsRow = gArea.removeFromTop(24);
+        stemsPrecalcBtn.setBounds(stemsBtnsRow.removeFromLeft(230));
+        stemsBtnsRow.removeFromLeft(8);
+        stemsClearCacheBtn.setBounds(stemsBtnsRow.removeFromLeft(200));
         gArea.removeFromTop(12);
 
         // Section 4: Descargas de YouTube y Archivos Locales

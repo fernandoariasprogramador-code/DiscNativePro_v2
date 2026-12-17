@@ -529,6 +529,7 @@ DeckComponent::DeckComponent(int deckNum, DeckPlayer& player, AudioEngine& audio
         stemButtons[(size_t)i].setCornerRadius(3.0f);
         const int idx = i; // captura estable
         stemButtons[(size_t)i].onClick = [this, idx]() {
+            deck.ensureStemsRequestedOnPad();
             // F7: Shift+clic difiere el cambio al borde de la sección actual.
             if (juce::ModifierKeys::getCurrentModifiers().isShiftDown())
             {
@@ -1948,6 +1949,7 @@ void DeckComponent::queueStemChangeAtBoundary(int stemIndex)
 {
     if (stemIndex < 0 || stemIndex >= 4 || !deck.isLoaded())
         return;
+    deck.ensureStemsRequestedOnPad();
     // El borde es el fin de la sección actual (a capela en la próxima frase);
     // sin secciones cae al fin de la pista, que nunca llega antes del final.
     const auto* section = deck.getCurrentSection();
@@ -2170,7 +2172,7 @@ void DeckComponent::timerCallback()
     // La fila aparece con 4-stem listo (P22) o cuando el 2-stem está disponible
     // (P25: streaming/caché). S3: con arranque perezoso hay que mostrarla por
     // CAPACIDAD, no por engagement — si no, nunca se vería el botón a pulsar.
-    const bool stemsRowVisible = deck.isStemsReady() || deck.isStems2Mode();
+    const bool stemsRowVisible = deck.isStemsMasterAvailable() || deck.isStemsMasterActive();
     if (stemsRowVisible != stemsRowShown)
         resized();
 }
@@ -2346,7 +2348,7 @@ void DeckComponent::resized()
     // 2c-bis. Fila de stems (22px, solo si la pista tiene stems listos).
     // Sin visibilidad explícita los botones quedaban con sus bounds viejos
     // superpuestos a HOT CUE al cambiar a una pista sin stems.
-    stemsRowShown = deck.isStemsReady() || deck.isStems2Mode();
+    stemsRowShown = deck.isStemsMasterAvailable() || deck.isStemsMasterActive();
     stemsMasterButton.setVisible(stemsRowShown);
     // Mismo gating que refreshStemButtons(): en modo 2-stem solo viven VOC/INST.
     // Acá se aplicaba "los 4" sin mirar el modo, y como el rótulo ya estaba al

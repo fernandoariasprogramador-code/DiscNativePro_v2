@@ -11,6 +11,7 @@
 #include "../services/PortableCacheManager.h"
 #include "../services/YouTubeService.h"
 #include "../services/PlaylistStore.h"
+#include "../services/StemSeparationService.h"
 #include "QrCodeDjNotificationComponent.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <algorithm>
@@ -882,6 +883,9 @@ void MainComponent::timerCallback()
             library.updateActiveTrackContext(ctx);
         }
     }
+
+    StemSeparationService::setAudioPlaybackActive(
+        audioEngine.getDeck(0).isPlaying() || audioEngine.getDeck(1).isPlaying());
 
     if (!automixActive || automixEngine == nullptr)
         return;

@@ -13,6 +13,7 @@ class OnnxStemEngine
 {
 public:
     using CancelFn = std::function<bool()>;
+    using ActivePlaybackFn = std::function<bool()>;
 
     // Locator del modelo: bundle Resources/models → App Support/models →
     // junto al exe (Windows/Linux). "" si no hay modelo en la build.
@@ -39,7 +40,8 @@ public:
     void resetProgress() { progress.store (0.0f); }
 
     bool separate(const juce::File& audioFile, const juce::File& outDir,
-                  const CancelFn& shouldCancel = {});
+                  const CancelFn& shouldCancel = {},
+                  const ActivePlaybackFn& isPlaybackActive = {});
 
 private:
     std::atomic<float> progress { 0.0f };

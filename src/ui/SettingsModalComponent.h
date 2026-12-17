@@ -118,6 +118,7 @@ private:
     juce::Label stemsModeLabel;
     juce::ComboBox stemsModeCombo;
     DjButton stemsPrecalcBtn;
+    DjButton stemsClearCacheBtn;
     DjButton stemsDownloadBtn; // P77: descarga del modelo 4-stem si falta
     DjButton stems2DownloadBtn;
     juce::TextEditor recFolderEditor;

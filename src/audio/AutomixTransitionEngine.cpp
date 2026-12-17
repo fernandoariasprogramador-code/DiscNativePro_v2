@@ -103,6 +103,7 @@ AutomixTrackInfo AutomixTransitionEngine::buildTrackInfoForDeck(int deckIndex) c
         restored.mixOutSeconds = meta.mixOutSeconds;
         restored.mixOutMidSeconds = meta.mixOutMidSeconds > 0.0 ? meta.mixOutMidSeconds : meta.mixOutSeconds;
         restored.mixOutFullSeconds = meta.mixOutFullSeconds > 0.0 ? meta.mixOutFullSeconds : meta.mixOutSeconds;
+        restored.vocalInMixWindow = meta.vocalInMixWindow;
         restored.noMixZones = meta.noMixZones;
         restored.energyProfile = meta.energyProfile;
         restored.valid = true;
@@ -211,11 +212,12 @@ void AutomixTransitionEngine::restoreNeutralState(int deckIdx)
     deck.setStemGain(1, 1.0f);
     deck.setStemGain(2, 1.0f);
     deck.setStemGain(3, 1.0f);
-    if (stemActivatedOnOutDeck && deckIdx == outDeck && deck.isStems2Active())
-    {
-        deck.setStems2Active(false);
+    // Detener el worker efímero de TwoStemEngine en ambas bandejas al finalizar
+    // o cancelar la transición para devolver el uso de IA a 0 %.
+    if (!deck.isStems2Cached())
+        deck.setStems2Active(false, false);
+    if (deckIdx == outDeck)
         stemActivatedOnOutDeck = false;
-    }
 }
 
 void AutomixTransitionEngine::finishTransition()
@@ -283,6 +285,22 @@ void AutomixTransitionEngine::update()
         const double triggerAt = juce::jmax(0.0, activePlan.mixOutSeconds - echoPreSec);
         const bool outEnded = !deckA.isPlaying() && durA > 0.0 && posA >= durA - 0.15;
 
+        // Just-in-Time 2-stem únicamente en RAM (0 MB en disco), 12 s antes del mixOut,
+        // solo cuando el análisis/receta indica stems vocales y la mezcla no es SlamCut.
+        constexpr double kJitStemPrewarmSec = 12.0;
+        if (!stemActivatedOnOutDeck
+            && activePlan.useVocalStemDuck
+            && activePlan.type != AutomixTransitionType::SlamCut
+            && deckA.isPlaying()
+            && posA >= std::max(0.0, triggerAt - kJitStemPrewarmSec))
+        {
+            if (!deckA.isStemsReady() && !deckA.isStems2Active())
+            {
+                deckA.setStems2Active(true, /*persistCache=*/false);
+                stemActivatedOnOutDeck = true;
+            }
+        }
+
         if (!(deckA.isPlaying() && posA >= triggerAt) && !outEnded)
             return;
 
@@ -319,12 +337,11 @@ void AutomixTransitionEngine::update()
         stripA.eqLow.store(0.5f);
         stripA.filterKnob.store(0.0f);
 
-        if (activePlan.useVocalStemDuck && deckA.isStemsMasterAvailable()
-            && (deckA.isStemsReady() || deckA.isStems2Cached()))
+        if (!stemActivatedOnOutDeck && activePlan.useVocalStemDuck)
         {
             if (!deckA.isStemsReady() && !deckA.isStems2Active())
             {
-                deckA.setStems2Active(true);
+                deckA.setStems2Active(true, /*persistCache=*/false);
                 stemActivatedOnOutDeck = true;
             }
         }

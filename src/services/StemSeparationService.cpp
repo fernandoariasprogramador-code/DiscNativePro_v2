@@ -5,10 +5,43 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 
+#include <algorithm>
+#include <mutex>
+#include <vector>
+
 std::atomic<int> StemSeparationService::modelAvailable { 0 };
+std::atomic<bool> StemSeparationService::audioPlaybackActive { false };
 
 namespace
 {
+std::mutex& cacheOpsMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+struct StemCacheEntry
+{
+    juce::File dir;
+    juce::int64 bytes = 0;
+    juce::Time lastUsed;
+};
+
+juce::int64 directorySizeBytes(const juce::File& dir)
+{
+    juce::int64 total = 0;
+    juce::Array<juce::File> files;
+    dir.findChildFiles(files, juce::File::findFiles, true);
+    for (const auto& f : files)
+        total += f.getSize();
+    return total;
+}
+
+bool isDirActivelyStreaming(const juce::File& dir)
+{
+    return dir.getChildFile("vocals.part.wav").existsAsFile()
+        || dir.getChildFile("instrumental.part.wav").existsAsFile();
+}
 // Las dos raíces se calculan sin efectos secundarios: la migración necesita leer la
 // vieja mientras stemsRoot() se está inicializando, y reentrarla desde ahí sería una
 // inicialización recursiva de su static (UB).
@@ -79,7 +112,7 @@ StemSeparationService& StemSeparationService::getInstance()
 StemSeparationService::StemSeparationService()
     : juce::Thread("StemSeparation"), engine(std::make_unique<OnnxStemEngine>())
 {
-    startThread(juce::Thread::Priority::low);
+    startThread(juce::Thread::Priority::background);
 }
 
 StemSeparationService::~StemSeparationService()
@@ -144,6 +177,123 @@ juce::File StemSeparationService::stems2DirFor(const juce::File& audioFile)
         || !dir.getChildFile("instrumental.wav").existsAsFile())
         return {};
     return dir;
+}
+
+juce::File StemSeparationService::stems2Root()
+{
+    auto dir = stemsRoot().getParentDirectory().getChildFile("stems2");
+    dir.createDirectory();
+    return dir;
+}
+
+void StemSeparationService::touchCacheDir(const juce::File& dir)
+{
+    if (!dir.isDirectory())
+        return;
+    const auto now = juce::Time::getCurrentTime();
+    (void) dir.setLastModificationTime(now);
+    auto vocals = dir.getChildFile("vocals.wav");
+    if (vocals.existsAsFile())
+        (void) vocals.setLastModificationTime(now);
+}
+
+void StemSeparationService::enforceCacheLimit(int maxMB)
+{
+    std::lock_guard<std::mutex> lock(cacheOpsMutex());
+
+    const juce::int64 limitBytes = (juce::int64) juce::jmax(0, maxMB) * 1024 * 1024;
+    std::vector<StemCacheEntry> entries;
+    juce::int64 totalBytes = 0;
+
+    auto collectRoot = [&](const juce::File& root)
+    {
+        if (!root.isDirectory())
+            return;
+        juce::Array<juce::File> dirs;
+        root.findChildFiles(dirs, juce::File::findDirectories, false);
+        for (const auto& d : dirs)
+        {
+            if (isDirActivelyStreaming(d))
+                continue;
+            const juce::int64 bytes = directorySizeBytes(d);
+            auto used = d.getLastModificationTime();
+            const auto vocals = d.getChildFile("vocals.wav");
+            if (vocals.existsAsFile())
+            {
+                const auto vTime = vocals.getLastModificationTime();
+                if (vTime > used)
+                    used = vTime;
+            }
+            entries.push_back({ d, bytes, used });
+            totalBytes += bytes;
+        }
+    };
+
+    collectRoot(stemsRoot());
+    collectRoot(stems2Root());
+
+    if (totalBytes <= limitBytes)
+        return;
+
+    std::sort(entries.begin(), entries.end(), [](const StemCacheEntry& a, const StemCacheEntry& b) {
+        return a.lastUsed < b.lastUsed;
+    });
+
+    int removed = 0;
+    for (const auto& e : entries)
+    {
+        if (totalBytes <= limitBytes)
+            break;
+        if (e.dir.deleteRecursively())
+        {
+            totalBytes -= e.bytes;
+            ++removed;
+        }
+    }
+
+    if (removed > 0)
+    {
+        juce::Logger::writeToLog("StemSeparationService: caché LRU podada a "
+                                 + juce::String(maxMB) + " MB (" + juce::String(removed)
+                                 + " carpetas eliminadas)");
+    }
+}
+
+void StemSeparationService::clearAllStemsCache()
+{
+    std::lock_guard<std::mutex> lock(cacheOpsMutex());
+
+    int removed = 0;
+    auto wipeRoot = [&](const juce::File& root)
+    {
+        if (!root.isDirectory())
+            return;
+        juce::Array<juce::File> dirs;
+        root.findChildFiles(dirs, juce::File::findDirectories, false);
+        for (const auto& d : dirs)
+        {
+            if (isDirActivelyStreaming(d))
+                continue;
+            if (d.deleteRecursively())
+                ++removed;
+        }
+    };
+
+    wipeRoot(stemsRoot());
+    wipeRoot(stems2Root());
+
+    juce::Logger::writeToLog("StemSeparationService: caché de stems limpiada manualmente ("
+                             + juce::String(removed) + " carpetas eliminadas)");
+}
+
+void StemSeparationService::setAudioPlaybackActive(bool active)
+{
+    audioPlaybackActive.store(active, std::memory_order_relaxed);
+}
+
+bool StemSeparationService::isAudioPlaybackActive()
+{
+    return audioPlaybackActive.load(std::memory_order_relaxed);
 }
 
 bool StemSeparationService::isModelAvailable()
@@ -372,6 +522,9 @@ StemSeparationService::Status StemSeparationService::getStatus(const juce::File&
 
 void StemSeparationService::run()
 {
+    // Poda LRU inicial en segundo plano sin bloquear el arranque de la UI.
+    enforceCacheLimit(kDefaultMaxCacheMB);
+
     while (!threadShouldExit())
     {
         juce::File next;
@@ -433,7 +586,9 @@ bool StemSeparationService::separateOne(const juce::File& audioFile, const juce:
     finalDir.createDirectory();
 
     // El motor escribe los 4 WAVs (44.1 kHz PCM16) directo al caché definitivo.
-    if (!engine->separate(audioFile, finalDir, [this]() { return threadShouldExit(); }))
+    if (!engine->separate(audioFile, finalDir,
+                          [this]() { return threadShouldExit(); },
+                          []() { return isAudioPlaybackActive(); }))
     {
         finalDir.deleteRecursively();
         return false;
@@ -449,6 +604,8 @@ bool StemSeparationService::separateOne(const juce::File& audioFile, const juce:
 
     // Marcador de versión (de cara a futuras migraciones de formato).
     finalDir.getChildFile("stems.json").replaceWithText("{ \"version\": 1 }");
+    touchCacheDir(finalDir);
+    enforceCacheLimit(kDefaultMaxCacheMB);
 
     LibraryCacheManager::getInstance().updateStemsStatus(audioFile, "ready",
                                                          finalDir.getFullPathName());

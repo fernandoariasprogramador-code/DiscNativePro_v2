@@ -484,6 +484,8 @@ void PortableCacheManager::loadVolumeFromDiskLocked(VolumeCacheState& state)
             meta.mixOutSeconds = mixOut;
             meta.mixOutMidSeconds = mixOutMid;
             meta.mixOutFullSeconds = mixOutFull;
+            const auto& vocMixVar = entry->getProperty("vocalInMixWindow");
+            meta.vocalInMixWindow = vocMixVar.isBool() && static_cast<bool>(vocMixVar);
             meta.noMixZones = std::move(zones);
             meta.energyProfile = std::move(energy);
         }
@@ -616,6 +618,7 @@ bool PortableCacheManager::storeTrack(const juce::File& audioFile, const CachedT
                     updated.mixOutSeconds = existing->second.mixOutSeconds;
                     updated.mixOutMidSeconds = existing->second.mixOutMidSeconds;
                     updated.mixOutFullSeconds = existing->second.mixOutFullSeconds;
+                    updated.vocalInMixWindow = existing->second.vocalInMixWindow;
                     updated.noMixZones = existing->second.noMixZones;
                     updated.energyProfile = existing->second.energyProfile;
                 }
@@ -665,6 +668,7 @@ bool PortableCacheManager::updateTrackStructure(const juce::File& audioFile,
     meta.mixOutSeconds = structure.mixOutSeconds;
     meta.mixOutMidSeconds = structure.mixOutMidSeconds;
     meta.mixOutFullSeconds = structure.mixOutFullSeconds;
+    meta.vocalInMixWindow = structure.vocalInMixWindow;
     meta.noMixZones = structure.noMixZones;
     meta.energyProfile = structure.energyProfile;
 
@@ -718,6 +722,7 @@ bool PortableCacheManager::writeVolumeSnapshot(const juce::File& volumeRoot,
             entry->setProperty("mixOutSeconds", meta.mixOutSeconds);
             entry->setProperty("mixOutMidSeconds", meta.mixOutMidSeconds);
             entry->setProperty("mixOutFullSeconds", meta.mixOutFullSeconds);
+            entry->setProperty("vocalInMixWindow", meta.vocalInMixWindow);
 
             juce::Array<juce::var> nmArr;
             for (const auto& z : meta.noMixZones)

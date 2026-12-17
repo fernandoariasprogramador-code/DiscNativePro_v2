@@ -409,41 +409,38 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         stems2CacheDone.store(false); // nueva pista: el worker puede armar caché otra vez
         stems2CacheLen44 = 0;
         stems2ModelOk.store(false); // S3: la capacidad se recalcula por pista abajo
+        stems4ModelOk.store(false);
+        autoActivate4StemOnReady.store(false);
         for (auto& b : stems2CacheBuf)
             b.setSize(2, 0, false, false, true);
 
         loaded.store(true);
     }
 
-    // P22: stems. Solo pistas de duración razonable (mezclas largas no caben
-    // en RAM). Si ya están separados se cargan a buffers; si no, se encola la
-    // separación (queda lista para la próxima carga).
+    // Carga perezosa de Stems: si ya hay caché local (4-stem o 2-stem), se adopta
+    // y actualiza su timestamp LRU. Si NO hay caché, NUNCA arrancamos ONNX ni
+    // encolamos StemSeparationService al cargar; solo preparamos los flags de
+    // capacidad para disparar cuando el usuario pulse STEMS o un pad.
     const auto stemDir = StemSeparationService::stemsDirFor(audioFile);
     const double durSec = trackDurationSeconds.load();
     if (stemDir.isNotEmpty() && durSec > 0.0 && durSec <= 900.0)
     {
+        StemSeparationService::touchCacheDir(juce::File(stemDir));
         stemsReady.store(true);
         startStemsLoad(stemDir, generation);
     }
-    // P25 Fase D: caché 2-stem — la segunda carga de la pista es instantánea.
-    else if (loadStems2Cache(StemSeparationService::stems2DirFor(audioFile)))
+    else if (const auto s2Dir = StemSeparationService::stems2DirFor(audioFile);
+             loadStems2Cache(s2Dir))
     {
-        // Caché 2-stem en RAM: sin worker, sin modelo. El callback cubre toda
-        // la pista desde stems2CacheBuf.
+        StemSeparationService::touchCacheDir(s2Dir);
         stems2Engaged.store(true);
     }
-    else if (!stemsPrecompute4.load() && durSec > 0.0 && durSec <= 900.0
-             && TwoStemEngine::isModelAvailable())
+    else if (durSec > 0.0 && durSec <= 900.0)
     {
-        // P25 / S3 (issue #6): modo Rápido. Se declara la capacidad pero NO se
-        // arranca el worker — cargar una pista no debe pagar sesión ONNX, un
-        // reader extra ni 14 MB de anillos si nadie va a usar los stems. El
-        // hilo de separación nace al pulsar STEMS (startStems2FromCursor).
-        stems2ModelOk.store(true);
-    }
-    else
-    {
-        StemSeparationService::getInstance().maybeEnqueue(audioFile);
+        if (!stemsPrecompute4.load() && TwoStemEngine::isModelAvailable())
+            stems2ModelOk.store(true);
+        if (StemSeparationService::isModelAvailable())
+            stems4ModelOk.store(true);
     }
 
     // Fase de análisis: worker propio, resultados publicados en el hilo de mensajes.
@@ -1694,7 +1691,10 @@ bool DeckPlayer::tryAttachStemsIfReady()
     const auto stemDir = StemSeparationService::stemsDirFor(currentFile);
     if (stemDir.isEmpty())
         return false;
+    StemSeparationService::touchCacheDir(juce::File(stemDir));
     stemsReady.store(true);
+    if (autoActivate4StemOnReady.exchange(false))
+        setStemsActive(true);
     // P23f + S3: si el 2-stem estaba sonando, su worker ya no sirve (el callback
     // prioriza los 4 stems en RAM). Detenerlo libera CPU y los 14 MB del anillo.
     if (stems2Engaged.load() && !stems2Cached.load())
@@ -1818,9 +1818,14 @@ void DeckPlayer::saveStemsModeDefault(bool precompute4)
 
 // ---------------- S3 (issue #6): arranque perezoso del worker 2-stem ----------------
 
-bool DeckPlayer::startStems2FromCursor()
+bool DeckPlayer::startStems2FromCursor(bool persistCache)
 {
-    if (stems2Engaged.load() || !stems2Capable())
+    if (stems2Engaged.load())
+        return false;
+    const double durSec = trackDurationSeconds.load();
+    const bool allowed = loaded.load() && durSec > 0.0 && durSec <= 900.0
+                      && (stems2Capable() || (!persistCache && TwoStemEngine::isModelAvailable()));
+    if (!allowed)
         return false;
 
     // El worker debe nacer en el cursor: si la pista ya suena, separar desde 0
@@ -1842,11 +1847,7 @@ bool DeckPlayer::startStems2FromCursor()
     auto sepReader = std::shared_ptr<juce::AudioFormatReader>(
         formatManager.createReaderFor(currentFile));
     if (sepReader == nullptr)
-    {
-        // Sin reader no hay streaming: se encola htdemucs como hacía la carga.
-        StemSeparationService::getInstance().maybeEnqueue(currentFile);
         return false;
-    }
 
     // Los 14 MB del anillo se asignan y limpian sin lock; bajo lock solo se
     // publican. El RT lee stems2Ring desde getNextAudioBlock (try-lock en :708),
@@ -1871,7 +1872,7 @@ bool DeckPlayer::startStems2FromCursor()
     }
 
     startStems2Stream(std::move(sepReader), currentFile, start44,
-                      analysis != nullptr ? analysis->generation.load() : 0, epoch);
+                      analysis != nullptr ? analysis->generation.load() : 0, epoch, persistCache);
     return true;
 }
 
@@ -1902,7 +1903,7 @@ void DeckPlayer::stopStems2Worker()
     }
 }
 
-void DeckPlayer::setStems2Active(bool on)
+void DeckPlayer::setStems2Active(bool on, bool persistCache)
 {
     // S3.7: esto crea un AudioFormatReader, una sesión ONNX y 14 MB de anillos.
     // MidiManager lo llama desde el hilo de MIDI (:808), así que el trabajo se
@@ -1912,7 +1913,7 @@ void DeckPlayer::setStems2Active(bool on)
         return;
     if (!mm->isThisTheMessageThread())
     {
-        juce::MessageManager::callAsync([this, on]() { setStems2Active(on); });
+        juce::MessageManager::callAsync([this, on, persistCache]() { setStems2Active(on, persistCache); });
         return;
     }
 
@@ -1928,19 +1929,84 @@ void DeckPlayer::setStems2Active(bool on)
         stems2Active.store(true); // ya sea worker vivo o caché en RAM
         return;
     }
-    if (isStemsReady() || !stems2Capable())
+    const bool allowEphemeral = !persistCache && TwoStemEngine::isModelAvailable()
+                             && loaded.load() && trackDurationSeconds.load() > 0.0
+                             && trackDurationSeconds.load() <= 900.0;
+    if (isStemsReady() || (!stems2Capable() && !allowEphemeral))
         return;
 
-    if (startStems2FromCursor())
+    if (startStems2FromCursor(persistCache))
         stems2Active.store(true);
+}
+
+void DeckPlayer::toggleStemsMaster()
+{
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr)
+        return;
+    if (!mm->isThisTheMessageThread())
+    {
+        juce::MessageManager::callAsync([this]() { toggleStemsMaster(); });
+        return;
+    }
+
+    if (isStemsReady())
+    {
+        setStemsActive(!isStemsActive());
+        return;
+    }
+    if (stemsPrecompute4.load())
+    {
+        if (!stems4Capable())
+            return;
+        const bool want = !autoActivate4StemOnReady.load();
+        autoActivate4StemOnReady.store(want);
+        if (want && !tryAttachStemsIfReady())
+            StemSeparationService::getInstance().maybeEnqueue(currentFile);
+        return;
+    }
+    setStems2Active(!isStems2Active(), true);
+}
+
+void DeckPlayer::ensureStemsRequestedOnPad()
+{
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr)
+        return;
+    if (!mm->isThisTheMessageThread())
+    {
+        juce::MessageManager::callAsync([this]() { ensureStemsRequestedOnPad(); });
+        return;
+    }
+
+    if (!loaded.load())
+        return;
+    if (isStemsReady())
+    {
+        if (!isStemsActive())
+            setStemsActive(true);
+        return;
+    }
+    if (stemsPrecompute4.load())
+    {
+        if (stems4Capable())
+        {
+            autoActivate4StemOnReady.store(true);
+            if (!tryAttachStemsIfReady())
+                StemSeparationService::getInstance().maybeEnqueue(currentFile);
+        }
+        return;
+    }
+    if (!isStems2Active())
+        setStems2Active(true, true);
 }
 
 void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> reader,
                                    const juce::File& audioFile, juce::int64 startOrigin44,
-                                   int generation, int abortSeq)
+                                   int generation, int abortSeq, bool persistCache)
 {
     auto shared = analysis;
-    stems2Pool.addJob([this, shared, reader, audioFile, startOrigin44, generation, abortSeq]() mutable
+    stems2Pool.addJob([this, shared, reader, audioFile, startOrigin44, generation, abortSeq, persistCache]() mutable
     {
         auto isCurrent = [&shared, generation, abortSeq, this]()
         {
@@ -2003,18 +2069,18 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
         s2Origin44.store(origin44);
         s2WriteEnd44.store(writeEnd44);
 
-        // P25 Fase D: escritura de la caché 2-stem. Solo si el stream arranca
-        // en 0 y no hay seek: los writers son secuenciales, una re-siembra los
-        // invalida. Al cubrir la pista completa se renombra a la caché final.
-        const auto cacheDir = StemSeparationService::stems2CacheDirFor(audioFile);
-        auto tmpV = cacheDir.getChildFile("vocals.part.wav");
-        auto tmpI = cacheDir.getChildFile("instrumental.part.wav");
+        // P25 Fase D: escritura de la caché 2-stem. Solo si persistCache == true,
+        // el stream arranca en 0 y no hay seek: en modo efímero (Automix IA)
+        // corre 100 % en RAM sin crear carpetas ni escribir WAVs en disco.
+        const auto cacheDir = persistCache ? StemSeparationService::stems2CacheDirFor(audioFile) : juce::File();
+        auto tmpV = persistCache ? cacheDir.getChildFile("vocals.part.wav") : juce::File();
+        auto tmpI = persistCache ? cacheDir.getChildFile("instrumental.part.wav") : juce::File();
         juce::WavAudioFormat wavFmt;
         std::unique_ptr<juce::AudioFormatWriter> wV, wI;
-        bool cacheDone = stems2CacheDone.load();
+        bool cacheDone = !persistCache || stems2CacheDone.load();
         auto killCache = [&]()
         {
-            if (!cacheDone)
+            if (persistCache && !cacheDone)
             {
                 wV.reset();
                 wI.reset();
@@ -2022,7 +2088,7 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
                 tmpI.deleteFile();
             }
         };
-        if (origin44 == 0 && !cacheDone && cacheDir.createDirectory().wasOk())
+        if (persistCache && origin44 == 0 && !cacheDone && cacheDir.createDirectory().wasOk())
         {
             tmpV.deleteFile();
             tmpI.deleteFile();
@@ -2112,13 +2178,15 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
 
             const bool allDone = flushed
                 && writeEnd44 >= (juce::int64)(((double)totalSrc / origRate) * 44100.0);
-            // Caché completa: los writers cubren [0, fin) → renombrar.
-            if (allDone && (wV != nullptr || wI != nullptr))
+            // Caché completa: los writers cubren [0, fin) → renombrar y podar LRU.
+            if (persistCache && allDone && (wV != nullptr || wI != nullptr))
             {
                 wV.reset();
                 wI.reset();
                 tmpV.moveFileTo(cacheDir.getChildFile("vocals.wav"));
                 tmpI.moveFileTo(cacheDir.getChildFile("instrumental.wav"));
+                StemSeparationService::touchCacheDir(cacheDir);
+                StemSeparationService::enforceCacheLimit(StemSeparationService::kDefaultMaxCacheMB);
                 cacheDone = true;
                 stems2CacheDone.store(true);
                 // F3: la pasada cubrió la pista completa → publicar la
@@ -2210,6 +2278,8 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
                         consumed += chunk;
                     }
                 }
+                if (writeEnd44 - cursor44() > 44100 * 2)
+                    juce::Thread::sleep(12);
                 if (!isCurrent())
                 {
                     killCache();

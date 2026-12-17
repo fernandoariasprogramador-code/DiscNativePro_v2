@@ -82,6 +82,18 @@ public:
     static juce::File stems2DirFor(const juce::File& audioFile);
     // Directorio destino de la caché 2-stem para esta pista (puede no existir).
     static juce::File stems2CacheDirFor(const juce::File& audioFile);
+    static juce::File stems2Root();
+
+    // Política LRU local (nunca toca USB) y limpieza manual desde Ajustes.
+    static constexpr int kDefaultMaxCacheMB = 1024;
+    static void touchCacheDir(const juce::File& dir);
+    static void enforceCacheLimit(int maxMB = kDefaultMaxCacheMB);
+    static void clearAllStemsCache();
+
+    // Estado global de reproducción para que el motor ONNX reduzca ritmo térmico
+    // (pausa breve entre chunks) cuando hay decks reproduciendo audio.
+    static void setAudioPlaybackActive(bool active);
+    static bool isAudioPlaybackActive();
 
 private:
     StemSeparationService();
@@ -97,6 +109,7 @@ private:
     std::atomic<juce::uint64> uiProcessingHash { 0 };   // hashCode64 del path en proceso (0 = nada)
 
     static std::atomic<int> modelAvailable; // 0 desconocido, 1 sí, 2 no
+    static std::atomic<bool> audioPlaybackActive;
 
     JUCE_DECLARE_NON_COPYABLE(StemSeparationService)
 };

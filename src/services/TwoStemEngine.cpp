@@ -378,7 +378,8 @@ bool TwoStemEngine::init(juce::String* error)
     ORT_CHECK(api->CreateSessionOptions(&impl->options), error);
 
     const int hw = (int) std::thread::hardware_concurrency();
-    (void) api->SetIntraOpNumThreads(impl->options, hw > 4 ? hw - 2 : 2);
+    const int intraThreads = std::clamp(hw > 0 ? hw / 2 : 2, 1, 4);
+    (void) api->SetIntraOpNumThreads(impl->options, intraThreads);
     (void) api->SetInterOpNumThreads(impl->options, 1);
     disableOnnxSpinning(api, impl->options);
 

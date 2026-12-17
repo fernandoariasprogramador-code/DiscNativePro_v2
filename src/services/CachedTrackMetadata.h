@@ -49,6 +49,7 @@ struct CachedTrackMetadata
     double mixOutSeconds { 0.0 };
     double mixOutMidSeconds { 0.0 };
     double mixOutFullSeconds { 0.0 };
+    bool vocalInMixWindow { false };
     std::vector<NoMixZone> noMixZones;
     std::vector<float> energyProfile;
 };

@@ -188,6 +188,7 @@ void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMe
                 updated.mixOutSeconds = existing->second.mixOutSeconds;
                 updated.mixOutMidSeconds = existing->second.mixOutMidSeconds;
                 updated.mixOutFullSeconds = existing->second.mixOutFullSeconds;
+                updated.vocalInMixWindow = existing->second.vocalInMixWindow;
                 updated.noMixZones = existing->second.noMixZones;
                 updated.energyProfile = existing->second.energyProfile;
             }
@@ -502,6 +503,7 @@ void LibraryCacheManager::updateTrackStructureAnalysis(const juce::File& file, c
         it->second.mixOutSeconds = result.mixOutSeconds;
         it->second.mixOutMidSeconds = result.mixOutMidSeconds;
         it->second.mixOutFullSeconds = result.mixOutFullSeconds;
+        it->second.vocalInMixWindow = result.vocalInMixWindow;
         it->second.noMixZones = result.noMixZones;
         it->second.energyProfile = result.energyProfile;
         isDirty = true;
@@ -732,6 +734,8 @@ void LibraryCacheManager::loadCache()
                         const auto& mixOutFullVar = itemObj->getProperty("mixOutFullSeconds");
                         st.mixOutMidSeconds = finiteNumber(mixOutMidVar) ? static_cast<double>(mixOutMidVar) : st.mixOutSeconds;
                         st.mixOutFullSeconds = finiteNumber(mixOutFullVar) ? static_cast<double>(mixOutFullVar) : st.mixOutSeconds;
+                        const auto& vocMixVar = itemObj->getProperty("vocalInMixWindow");
+                        st.vocalInMixWindow = vocMixVar.isBool() && static_cast<bool>(vocMixVar);
 
                         bool zonesOk = true;
                         if (auto* nmArr = itemObj->getProperty("noMixZones").getArray())
@@ -788,6 +792,7 @@ void LibraryCacheManager::loadCache()
                             meta.mixOutSeconds = st.mixOutSeconds;
                             meta.mixOutMidSeconds = st.mixOutMidSeconds;
                             meta.mixOutFullSeconds = st.mixOutFullSeconds;
+                            meta.vocalInMixWindow = st.vocalInMixWindow;
                             meta.noMixZones = std::move(st.noMixZones);
                             meta.energyProfile = std::move(st.energyProfile);
                         }
@@ -888,6 +893,7 @@ void LibraryCacheManager::saveCache()
             itemObj->setProperty("mixOutSeconds", meta.mixOutSeconds);
             itemObj->setProperty("mixOutMidSeconds", meta.mixOutMidSeconds);
             itemObj->setProperty("mixOutFullSeconds", meta.mixOutFullSeconds);
+            itemObj->setProperty("vocalInMixWindow", meta.vocalInMixWindow);
 
             juce::Array<juce::var> nmArr;
             for (const auto& z : meta.noMixZones)

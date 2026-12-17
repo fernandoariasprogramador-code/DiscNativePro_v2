@@ -3,6 +3,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <onnxruntime_c_api.h>
+#include <algorithm>
 #include <cmath>
 #include <thread>
 #include <vector>
@@ -180,9 +181,11 @@ bool OnnxStemEngine::init(juce::String* error, bool preferCoreML)
     ORT_CHECK(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "DiscNativeStems", &impl->env), error);
     ORT_CHECK(api->CreateSessionOptions(&impl->options), error);
 
-    // Deja 2 cores libres al hilo de audio.
+    // Freno térmico: tope de 4 hilos intra-op (mitad de núcleos, entre 1 y 4) e inter-op = 1
+    // para evitar saturación térmica y ruido de ventiladores sin ahogar el audio en vivo.
     const int hw = (int)std::thread::hardware_concurrency();
-    (void)api->SetIntraOpNumThreads(impl->options, hw > 4 ? hw - 2 : 2);
+    const int intraThreads = std::clamp(hw > 0 ? hw / 2 : 2, 1, 4);
+    (void)api->SetIntraOpNumThreads(impl->options, intraThreads);
     (void)api->SetInterOpNumThreads(impl->options, 1);
     disableOnnxSpinning(api, impl->options);
     // Inferencia bit a bit reproducible entre corridas (re-separación de una
@@ -252,7 +255,8 @@ bool OnnxStemEngine::init(juce::String* error, bool preferCoreML)
 }
 
 bool OnnxStemEngine::separate(const juce::File& audioFile, const juce::File& outDir,
-                              const CancelFn& shouldCancel)
+                              const CancelFn& shouldCancel,
+                              const ActivePlaybackFn& isPlaybackActive)
 {
     juce::String err;
     if (!init(&err))
@@ -409,6 +413,10 @@ bool OnnxStemEngine::separate(const juce::File& audioFile, const juce::File& out
             failed = true;
             break;
         }
+
+        // Freno térmico: breve respiro entre chunks si hay reproducción activa en los decks
+        if (isPlaybackActive && isPlaybackActive())
+            juce::Thread::sleep(15);
     }
 
     api->ReleaseMemoryInfo(memInfo);

@@ -247,6 +247,7 @@ int main()
         meta.mixOutSeconds = 14.0;
         meta.mixOutMidSeconds = 14.0;
         meta.mixOutFullSeconds = 24.0;
+        meta.vocalInMixWindow = true;
         meta.noMixZones = { { 14.5, 18.0 } };
         meta.energyProfile = { 0.2f, 0.5f, 0.9f, 0.4f };
 
@@ -295,6 +296,7 @@ int main()
               && std::abs(loadedMeta.mixInSeconds - 12.0) < 1e-6
               && std::abs(loadedMeta.mixOutMidSeconds - 14.0) < 1e-6
               && std::abs(loadedMeta.mixOutFullSeconds - 24.0) < 1e-6
+              && loadedMeta.vocalInMixWindow
               && loadedMeta.noMixZones.size() == 1
               && loadedMeta.rating == 5,
               "PortableCache: restored full v2 structural metadata & ignored corrupt entry");
@@ -384,6 +386,18 @@ int main()
         const auto p5 = AutomixTransitionEngine::planTransition(a128, b64, 10.0f);
         check(!p5.forceCut && std::abs(p5.deckBPitchPercent) < 1e-4f,
               "AutomixPlan: Rule 4 half-time normalization (64 vs 128 BPM)");
+
+        // Just-in-Time 2-stem vocal gating en Automix
+        check(!p1.useVocalStemDuck,
+              "AutomixPlan: instrumental mixOut keeps useVocalStemDuck=false (TwoStemEngine OFF)");
+
+        AutomixTrackInfo aVocalMix = a;
+        aVocalMix.structure.vocalInMixWindow = true;
+        AutomixTrackInfo bBeat = bCompat;
+        bBeat.structure.introType = "beat";
+        const auto p6 = AutomixTransitionEngine::planTransition(aVocalMix, bBeat, 10.0f);
+        check(p6.useVocalStemDuck && p6.type != AutomixTransitionType::SlamCut,
+              "AutomixPlan: vocalInMixWindow activates JIT vocal stem duck for crossfade");
     }
 
     tempRoot.deleteRecursively();

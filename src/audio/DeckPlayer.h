@@ -118,30 +118,36 @@ public:
         const double durSec = trackDurationSeconds.load();
         return durSec > 0.0 && durSec <= 900.0;
     }
+    bool stems4Capable() const
+    {
+        if (!loaded.load() || !stemsPrecompute4.load() || !stems4ModelOk.load())
+            return false;
+        const double durSec = trackDurationSeconds.load();
+        return durSec > 0.0 && durSec <= 900.0;
+    }
     // El 2-stem manda si está vivo o puede arrancar, y no hay 4-stem en RAM que
     // lo cancele (el callback de audio prioriza los stems completos).
     bool isStems2Mode() const
     {
         return !isStemsReady() && (stems2Engaged.load() || stems2Capable());
     }
-    void setStems2Active(bool on);
+    void setStems2Active(bool on, bool persistCache = true);
     bool isStems2Covered() const { return stems2Covered.load(); }
     bool isStems2Cached() const  { return stems2Cached.load(); }
     // Master de stems con conocimiento de modo: 4-stem (P22) si está listo,
     // 2-stem en caso contrario. UI y MIDI lo comparten.
     bool isStemsMasterAvailable() const
     {
-        return isStemsReady() || isStems2Mode();
+        return isStemsReady() || isStems2Mode() || stems4Capable();
     }
     bool isStemsMasterActive() const
     {
         return isStemsReady() ? isStemsActive() : isStems2Active();
     }
-    void toggleStemsMaster()
-    {
-        if (isStemsReady()) setStemsActive(!isStemsActive());
-        else setStems2Active(!isStems2Active());
-    }
+    void toggleStemsMaster();
+    // Carga perezosa: al pulsar cualquier pad de stem, dispara la separación
+    // (2-stem desde el cursor o 4-stem en cola) si aún no estaba activa.
+    void ensureStemsRequestedOnPad();
 
     // P25 Fase D: modo de stems para pistas nuevas.
     // false = Rápido (2-stem en streaming, default) / true = Completo (4-stem precompute).
@@ -517,7 +523,10 @@ private:
     // El motor se declara ANTES del pool: en la destrucción inversa el pool
     // (y su job) terminan antes de destruir el engine.
     std::unique_ptr<TwoStemEngine> stems2Engine;
-    juce::ThreadPool stems2Pool { 1 };
+    juce::ThreadPool stems2Pool { juce::ThreadPoolOptions{}
+                                      .withThreadName("Stems2")
+                                      .withNumberOfThreads(1)
+                                      .withDesiredThreadPriority(juce::Thread::Priority::background) };
     std::atomic<bool> stems2Quit { false }; // ~DeckPlayer lo enciende: los jobs-lambda no ven shouldExit()
     // S3: señalar un arranque nuevo sin matar el deck. Cada job captura el valor
     // de la época y sale cuando cambia; stems2Quit es de una sola vía y no sirve
@@ -526,12 +535,14 @@ private:
     // S3: TwoStemEngine::isModelAvailable() toca disco, así que se resuelve una
     // vez en loadFile y stems2Capable()/resized() solo leen el átomo.
     std::atomic<bool> stems2ModelOk { false };
+    std::atomic<bool> stems4ModelOk { false };
+    std::atomic<bool> autoActivate4StemOnReady { false };
 
-    bool startStems2FromCursor();
+    bool startStems2FromCursor(bool persistCache = true);
     void stopStems2Worker();
     void startStems2Stream(std::shared_ptr<juce::AudioFormatReader> reader,
                            const juce::File& audioFile, juce::int64 startOrigin44,
-                           int generation, int abortSeq);
+                           int generation, int abortSeq, bool persistCache = true);
     bool loadStems2Cache(const juce::File& cacheDir);
     static float readStems2Ring(const juce::AudioBuffer<float>& ring, int ch, double pos44,
                                 juce::int64 origin44);
