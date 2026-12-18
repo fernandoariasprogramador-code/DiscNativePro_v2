@@ -363,18 +363,27 @@ void PortableCacheManager::loadVolumeFromDiskLocked(VolumeCacheState& state)
         meta.artist = entry->getProperty("artist").toString();
         meta.album = entry->getProperty("album").toString();
 
-        if (isFiniteJsonNumber(gridBpmVar))
-            meta.gridBpm = juce::jmax(0.0, static_cast<double>(gridBpmVar));
-        if (isFiniteJsonNumber(gridOffsetVar))
-            meta.gridFirstBeatOffset = static_cast<double>(gridOffsetVar);
-        else if (isFiniteJsonNumber(offsetVar))
-            meta.gridFirstBeatOffset = juce::jmax(0.0, static_cast<double>(offsetVar));
+        const auto& beatVerVar = entry->getProperty("beatDetectorVersion");
+        if (isFiniteJsonNumber(beatVerVar))
+            meta.beatDetectorVersion = juce::jmax(0, static_cast<int>(beatVerVar));
 
-        if (meta.gridFirstBeatOffset < 0.0 && isFiniteJsonNumber(offsetVar))
+        if (isFiniteJsonNumber(offsetVar))
         {
             const double off = static_cast<double>(offsetVar);
             if (off >= 0.0 && off < duration)
-                meta.gridFirstBeatOffset = off;
+                meta.firstBeatOffset = off;
+        }
+
+        if (isFiniteJsonNumber(gridBpmVar))
+            meta.gridBpm = juce::jmax(0.0, static_cast<double>(gridBpmVar));
+        if (isFiniteJsonNumber(gridOffsetVar))
+        {
+            const double gOff = static_cast<double>(gridOffsetVar);
+            meta.gridFirstBeatOffset = (gOff >= 0.0 && gOff < duration) ? gOff : -1.0;
+        }
+        else if (meta.gridBpm > 0.0 && meta.firstBeatOffset >= 0.0)
+        {
+            meta.gridFirstBeatOffset = meta.firstBeatOffset;
         }
 
         const auto& ratingVar = entry->getProperty("rating");
@@ -530,7 +539,9 @@ void PortableCacheManager::loadVolumeFromDiskLocked(VolumeCacheState& state)
                 meta.sections = std::move(secs);
                 meta.sectionsVersion = SectionAnalyzer::version;
                 meta.sectionsBpm = meta.bpm;
-                meta.sectionsOffset = std::max(0.0, meta.gridFirstBeatOffset);
+                meta.sectionsOffset = (meta.gridFirstBeatOffset >= 0.0)
+                                          ? meta.gridFirstBeatOffset
+                                          : std::max(0.0, meta.firstBeatOffset);
                 meta.structureSignature = sectionStructureSignature(meta.sections);
             }
         }
@@ -610,10 +621,23 @@ bool PortableCacheManager::storeTrack(const juce::File& audioFile, const CachedT
             {
                 if (updated.bpm <= 0.0 && existing->second.bpm > 0.0)
                     updated.bpm = existing->second.bpm;
+                if (updated.beatDetectorVersion == 0 && existing->second.beatDetectorVersion > 0)
+                    updated.beatDetectorVersion = existing->second.beatDetectorVersion;
+                if (updated.firstBeatOffset < 0.0 && existing->second.firstBeatOffset >= 0.0)
+                    updated.firstBeatOffset = existing->second.firstBeatOffset;
+                if (updated.gridBpm <= 0.0 && existing->second.gridBpm > 0.0)
+                    updated.gridBpm = existing->second.gridBpm;
+                if (updated.gridFirstBeatOffset < 0.0 && existing->second.gridFirstBeatOffset >= 0.0)
+                    updated.gridFirstBeatOffset = existing->second.gridFirstBeatOffset;
                 if ((updated.key.isEmpty() || updated.key == "--") && existing->second.key.isNotEmpty())
                     updated.key = existing->second.key;
                 if (updated.rating == 0 && existing->second.rating > 0)
                     updated.rating = existing->second.rating;
+                for (size_t i = 0; i < updated.hotCues.size(); ++i)
+                {
+                    if (updated.hotCues[i] <= 0.0 && existing->second.hotCues[i] > 0.0)
+                        updated.hotCues[i] = existing->second.hotCues[i];
+                }
                 if (updated.sections.empty() && !existing->second.sections.empty())
                 {
                     updated.sections = existing->second.sections;
@@ -637,6 +661,13 @@ bool PortableCacheManager::storeTrack(const juce::File& audioFile, const CachedT
                     updated.noMixZones = existing->second.noMixZones;
                     updated.energyProfile = existing->second.energyProfile;
                 }
+                else if (existing->second.mixOutManualOverride && !updated.mixOutManualOverride)
+                {
+                    updated.mixOutManualOverride = true;
+                    updated.manualMixOutSeconds = existing->second.manualMixOutSeconds;
+                    if (updated.manualMixOutSeconds > 0.0)
+                        updated.mixOutSeconds = updated.manualMixOutSeconds;
+                }
             }
         }
 
@@ -651,6 +682,79 @@ bool PortableCacheManager::storeTrack(const juce::File& audioFile, const CachedT
     else if (saveWorker != nullptr)
         saveWorker->request(triggerBatch);
 
+    return true;
+}
+
+bool PortableCacheManager::updateBeatAnalysis(const juce::File& audioFile, double bpm, double firstBeatOffset,
+                                              int beatDetectorVer, double duration,
+                                              const juce::File& rootOverride)
+{
+    if (!audioFile.existsAsFile())
+        return false;
+
+    const juce::File volumeRoot = rootOverride.isDirectory()
+                                      ? rootOverride
+                                      : resolveExternalVolumeRoot(audioFile);
+    if (!volumeRoot.isDirectory() || !isVolumeWritable(volumeRoot))
+        return false;
+
+    CachedTrackMetadata meta;
+    if (!getTrack(audioFile, meta, volumeRoot))
+    {
+        meta.title = audioFile.getFileNameWithoutExtension();
+        meta.duration = duration;
+        meta.fileSizeBytes = audioFile.getSize();
+        meta.lastModifiedTime = audioFile.getLastModificationTime().toMilliseconds();
+    }
+
+    if (duration > 0.0 && meta.duration <= 0.0)
+        meta.duration = duration;
+    if (bpm > 0.0)
+        meta.bpm = bpm;
+    if (firstBeatOffset >= 0.0)
+        meta.firstBeatOffset = firstBeatOffset;
+    if (beatDetectorVer > 0)
+        meta.beatDetectorVersion = beatDetectorVer;
+
+    // storeTrack preserves gridBpm > 0, gridFirstBeatOffset >= 0, rating, hotCues, manualMixOutSeconds.
+    return storeTrack(audioFile, meta, false, volumeRoot);
+}
+
+bool PortableCacheManager::updateGrid(const juce::File& audioFile, double gridBpm, double gridFirstBeatOffset,
+                                      const juce::File& rootOverride)
+{
+    if (!audioFile.existsAsFile())
+        return false;
+
+    const juce::File volumeRoot = rootOverride.isDirectory()
+                                      ? rootOverride
+                                      : resolveExternalVolumeRoot(audioFile);
+    if (!volumeRoot.isDirectory() || !isVolumeWritable(volumeRoot))
+        return false;
+
+    const juce::String relKey = toRelativeKey(volumeRoot, audioFile);
+    if (relKey.isEmpty())
+        return false;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& state = getOrLoadVolumeLocked(volumeRoot);
+        auto it = state.tracks.find(relKey);
+        if (it == state.tracks.end())
+        {
+            CachedTrackMetadata meta;
+            meta.title = audioFile.getFileNameWithoutExtension();
+            meta.fileSizeBytes = audioFile.getSize();
+            meta.lastModifiedTime = audioFile.getLastModificationTime().toMilliseconds();
+            it = state.tracks.emplace(relKey, std::move(meta)).first;
+        }
+        it->second.gridBpm = gridBpm;
+        it->second.gridFirstBeatOffset = gridFirstBeatOffset;
+        state.dirty = true;
+    }
+
+    if (saveWorker != nullptr)
+        saveWorker->request(true);
     return true;
 }
 
@@ -759,10 +863,13 @@ bool PortableCacheManager::writeVolumeSnapshot(const juce::File& volumeRoot,
         entry->setProperty("modTime", meta.lastModifiedTime / 1000);
         entry->setProperty("duration", meta.duration);
         entry->setProperty("bpm", meta.bpm);
-        entry->setProperty("firstBeatOffset", std::max(0.0, meta.gridFirstBeatOffset));
+        entry->setProperty("beatDetectorVersion", meta.beatDetectorVersion);
+        entry->setProperty("firstBeatOffset", meta.firstBeatOffset >= 0.0
+                                                  ? meta.firstBeatOffset
+                                                  : std::max(0.0, meta.gridFirstBeatOffset));
         entry->setProperty("key", meta.key.isNotEmpty() ? meta.key : juce::String("--"));
         entry->setProperty("gridBpm", meta.gridBpm);
-        entry->setProperty("gridOffset", meta.gridBpm > 0.0 ? meta.gridFirstBeatOffset : -1.0);
+        entry->setProperty("gridOffset", meta.gridFirstBeatOffset >= 0.0 ? meta.gridFirstBeatOffset : -1.0);
         entry->setProperty("rating", juce::jlimit(0, 5, meta.rating));
 
         if (meta.title.isNotEmpty())  entry->setProperty("title", meta.title);
@@ -835,6 +942,10 @@ void PortableCacheManager::flushVolume(const juce::File& volumeRoot)
     if (!volumeRoot.isDirectory())
         return;
 
+    // Serialize against any in-flight SaveWorker::flushDirtyVolumes() disk write
+    // so flushVolume() never returns while the previous snapshot is still being written.
+    std::lock_guard<std::mutex> diskLock(diskWriteMutex);
+
     juce::File targetRoot;
     std::unordered_map<juce::String, CachedTrackMetadata> snapshot;
     {
@@ -860,6 +971,7 @@ void PortableCacheManager::flushDirtyVolumes(bool forceEvenIfSmallBatch)
         std::unordered_map<juce::String, CachedTrackMetadata> snapshot;
     };
 
+    std::lock_guard<std::mutex> diskLock(diskWriteMutex);
     std::vector<PendingWrite> toWrite;
     {
         std::lock_guard<std::mutex> lock(mutex);

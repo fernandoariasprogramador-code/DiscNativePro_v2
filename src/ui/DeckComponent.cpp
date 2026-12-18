@@ -8,6 +8,7 @@
 #include "../services/ThumbnailCache.h"
 #include "../audio/AudioEngine.h"
 #include "../services/LibraryCacheManager.h"
+#include "../services/PortableCacheManager.h"
 #include <cstdio>
 #include <cmath>
 #include <thread>
@@ -689,10 +690,14 @@ bool DeckComponent::loadAudioFileNow(const juce::File& file, LoadOrigin origin)
         // sincrónicamente (el publish del análisis lo respeta vía override).
         // Va antes de los labels para que el BPM mostrado sea el corregido.
         CachedTrackMetadata meta;
-        if (LibraryCacheManager::getInstance().getTrack(file, meta) && meta.gridBpm > 0.0)
+        const bool haveMeta = PortableCacheManager::getInstance().getTrack(file, meta)
+                           || LibraryCacheManager::getInstance().getTrack(file, meta);
+        if (haveMeta)
         {
-            deck.setGridBpm(meta.gridBpm);
-            deck.setFirstBeatOffset(meta.gridFirstBeatOffset);
+            if (meta.gridBpm > 0.0)
+                deck.setGridBpm(meta.gridBpm);
+            if (meta.gridFirstBeatOffset >= 0.0)
+                deck.setFirstBeatOffset(meta.gridFirstBeatOffset);
         }
 
         auto cleanTitle = deck.getTrackTitle().replaceCharacter('_', ' ');
@@ -2087,7 +2092,7 @@ void DeckComponent::updateLabels()
             {
                 lastPersistedBpm = detectedBpm;
                 LibraryCacheManager::getInstance().updateBpmAndKey (
-                    fileNow, detectedBpm, deck.getTrackKey(), deck.getLengthInSeconds());
+                    fileNow, deck.hasGridOverride() ? 0.0 : detectedBpm, deck.getTrackKey(), deck.getLengthInSeconds());
                 if (onFileLoaded)
                     onFileLoaded(fileNow, detectedBpm);
             }

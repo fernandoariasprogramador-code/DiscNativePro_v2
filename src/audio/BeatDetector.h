@@ -12,5 +12,7 @@ struct BeatAnalysisResult
 class BeatDetector
 {
 public:
+    static constexpr int version = 2;
+
     static BeatAnalysisResult analyze(juce::AudioFormatReader* reader);
 };

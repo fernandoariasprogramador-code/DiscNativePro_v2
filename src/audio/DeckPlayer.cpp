@@ -291,6 +291,26 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
             haveCachedMeta = LibraryCacheManager::getInstance().getTrack(audioFile, meta);
         if (haveCachedMeta)
         {
+            if (meta.beatDetectorVersion == BeatDetector::version
+                && meta.bpm >= 40.0 && meta.firstBeatOffset >= 0.0)
+            {
+                detectedBpm.store(meta.bpm);
+                detectedOffsetSeconds.store(meta.firstBeatOffset);
+                originalBpm.store(meta.bpm);
+                currentBpm.store(meta.bpm * (1.0 + (double)pitchPercent.load() / 100.0));
+                firstBeatOffsetSeconds.store(meta.firstBeatOffset);
+            }
+            if (meta.gridBpm > 0.0)
+            {
+                gridBpmOverride.store(meta.gridBpm);
+                originalBpm.store(meta.gridBpm);
+                currentBpm.store(meta.gridBpm * (1.0 + (double)pitchPercent.load() / 100.0));
+            }
+            if (meta.gridFirstBeatOffset >= 0.0)
+            {
+                gridOffsetOverride.store(meta.gridFirstBeatOffset);
+                firstBeatOffsetSeconds.store(meta.gridFirstBeatOffset);
+            }
             if (meta.sectionsVersion == SectionAnalyzer::version && validTrackSections(meta.sections, duration))
             {
                 sections = meta.sections;
@@ -512,28 +532,42 @@ void DeckPlayer::startAnalysis(std::shared_ptr<juce::AudioFormatReader> analysis
 
         // 3) BPM + offset del primer beat (solo atomos: el label se refresca en
         //    el timer de la UI y el controlador de fase lee el offset).
-        const auto beatRes = BeatDetector::analyze(reader.get());
-        if (!isCurrent())
-            return;
-        publishIfCurrent(shared, generation, [this, bpm = beatRes.bpm, offset = beatRes.offset]()
+        const bool alreadyV2 = (detectedBpm.load() >= 40.0 && detectedOffsetSeconds.load() >= 0.0);
+        if (!alreadyV2)
         {
-            detectedBpm.store(bpm);
-            detectedOffsetSeconds.store(offset);
-            // P16: si hay grid corregido a mano, el análisis no lo pisa.
-            const double gBpm = gridBpmOverride.load();
-            if (gBpm > 0.0)
+            const auto beatRes = BeatDetector::analyze(reader.get());
+            if (!isCurrent())
+                return;
+            if (beatRes.bpm > 0.0 && currentFile.existsAsFile())
             {
-                originalBpm.store(gBpm);
-                currentBpm.store(gBpm * (1.0 + (double)pitchPercent.load() / 100.0));
+                const double durSec = (reader->lengthInSamples > 0 && reader->sampleRate > 0.0)
+                                          ? static_cast<double>(reader->lengthInSamples) / reader->sampleRate
+                                          : 0.0;
+                LibraryCacheManager::getInstance().updateBeatAnalysis(
+                    currentFile, beatRes.bpm, beatRes.offset, BeatDetector::version, durSec);
+                PortableCacheManager::getInstance().updateBeatAnalysis(
+                    currentFile, beatRes.bpm, beatRes.offset, BeatDetector::version, durSec);
             }
-            else
+            publishIfCurrent(shared, generation, [this, bpm = beatRes.bpm, offset = beatRes.offset]()
             {
-                originalBpm.store(bpm);
-                currentBpm.store(bpm * (1.0 + (double)pitchPercent.load() / 100.0));
-            }
-            const double gOff = gridOffsetOverride.load();
-            firstBeatOffsetSeconds.store(gOff >= 0.0 ? gOff : offset);
-        });
+                detectedBpm.store(bpm);
+                detectedOffsetSeconds.store(offset);
+                // P16: si hay grid corregido a mano, el análisis no lo pisa.
+                const double gBpm = gridBpmOverride.load();
+                if (gBpm > 0.0)
+                {
+                    originalBpm.store(gBpm);
+                    currentBpm.store(gBpm * (1.0 + (double)pitchPercent.load() / 100.0));
+                }
+                else
+                {
+                    originalBpm.store(bpm);
+                    currentBpm.store(bpm * (1.0 + (double)pitchPercent.load() / 100.0));
+                }
+                const double gOff = gridOffsetOverride.load();
+                firstBeatOffsetSeconds.store(gOff >= 0.0 ? gOff : offset);
+            });
+        }
 
         // 4) Tonalidad (Camelot + musical).
         const auto keyRes = KeyDetector::analyze(reader.get());

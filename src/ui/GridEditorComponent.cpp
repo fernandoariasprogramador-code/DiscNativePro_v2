@@ -1,6 +1,7 @@
 #include "GridEditorComponent.h"
 #include "../audio/AudioEngine.h"
 #include "../services/LibraryCacheManager.h"
+#include "../services/PortableCacheManager.h"
 #include "../services/LanguageManager.h"
 #include "../services/WaveformTheme.h"
 
@@ -389,7 +390,16 @@ void GridEditorComponent::persistGrid()
     const auto file = deck.getCurrentFile();
     if (!file.existsAsFile())
         return;
-    LibraryCacheManager::getInstance().updateGrid(file, deck.getOriginalBpm(), deck.getFirstBeatOffset());
+    if (!deck.hasGridOverride())
+    {
+        LibraryCacheManager::getInstance().updateGrid(file, 0.0, -1.0);
+        PortableCacheManager::getInstance().updateGrid(file, 0.0, -1.0);
+        return;
+    }
+    const double saveBpm = deck.getOriginalBpm();
+    const double saveOffset = deck.getFirstBeatOffset();
+    LibraryCacheManager::getInstance().updateGrid(file, saveBpm, saveOffset);
+    PortableCacheManager::getInstance().updateGrid(file, saveBpm, saveOffset);
 }
 
 void GridEditorComponent::resized()

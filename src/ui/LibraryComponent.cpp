@@ -910,7 +910,10 @@ private:
         auto mergeMissingFrom = [](CachedTrackMetadata& dst, const CachedTrackMetadata& src)
         {
             if (dst.bpm < 40.0 && src.bpm >= 40.0) dst.bpm = src.bpm;
-            if (dst.gridFirstBeatOffset <= 0.0 && src.gridFirstBeatOffset > 0.0) dst.gridFirstBeatOffset = src.gridFirstBeatOffset;
+            if (dst.firstBeatOffset < 0.0 && src.firstBeatOffset >= 0.0) dst.firstBeatOffset = src.firstBeatOffset;
+            if (dst.beatDetectorVersion == 0 && src.beatDetectorVersion > 0) dst.beatDetectorVersion = src.beatDetectorVersion;
+            if (dst.gridBpm <= 0.0 && src.gridBpm > 0.0) dst.gridBpm = src.gridBpm;
+            if (dst.gridFirstBeatOffset < 0.0 && src.gridFirstBeatOffset >= 0.0) dst.gridFirstBeatOffset = src.gridFirstBeatOffset;
             if ((dst.key.isEmpty() || dst.key == "--") && src.key.isNotEmpty() && src.key != "--") dst.key = src.key;
             if (dst.sections.empty() && !src.sections.empty())
             {
@@ -972,16 +975,45 @@ private:
 
         double detectedBpm = (haveCache && !force && cachedMeta.bpm >= 40.0 && cachedMeta.bpm <= 250.0)
                                 ? cachedMeta.bpm : 0.0;
-        double detectedOffset = (haveCache && !force) ? cachedMeta.gridFirstBeatOffset : 0.0;
+        double detectedOffset = (haveCache && !force && cachedMeta.firstBeatOffset >= 0.0)
+                                   ? cachedMeta.firstBeatOffset : -1.0;
+        int detectedBeatVer = (haveCache && !force) ? cachedMeta.beatDetectorVersion : 0;
 
-        if (force || detectedBpm <= 0.0)
+        const double prevEffectiveBpm = (cachedMeta.gridBpm > 0.0) ? cachedMeta.gridBpm : detectedBpm;
+        const double prevEffectiveOffset = (cachedMeta.gridFirstBeatOffset >= 0.0)
+                                               ? cachedMeta.gridFirstBeatOffset
+                                               : std::max(0.0, detectedOffset);
+
+        const bool needBeatAnalysis = force
+            || (detectedBeatVer != BeatDetector::version)
+            || (detectedBpm <= 0.0);
+
+        if (needBeatAnalysis)
         {
             auto beatRes = BeatDetector::analyze(reader.get());
-            detectedBpm = (beatRes.bpm >= 40.0 && beatRes.bpm <= 250.0) ? beatRes.bpm : 0.0;
-            detectedOffset = beatRes.offset;
-            if (detectedBpm > 0.0)
-                LibraryCacheManager::getInstance().updateGrid(nextFile, 0.0, detectedOffset);
+            const double analyzedBpm = (beatRes.bpm >= 40.0 && beatRes.bpm <= 250.0) ? beatRes.bpm : 0.0;
+            const double analyzedOffset = (analyzedBpm > 0.0 && beatRes.offset >= 0.0) ? beatRes.offset : -1.0;
+            if (analyzedBpm > 0.0)
+            {
+                detectedBpm = analyzedBpm;
+                detectedOffset = analyzedOffset;
+            }
+            detectedBeatVer = BeatDetector::version;
+            // Actualización no destructiva: nunca pisa gridBpm (> 0), gridFirstBeatOffset (>= 0),
+            // rating, hotCues ni manualMixOutSeconds.
+            LibraryCacheManager::getInstance().updateBeatAnalysis(
+                nextFile, detectedBpm, detectedOffset, detectedBeatVer, duration);
+            PortableCacheManager::getInstance().updateBeatAnalysis(
+                nextFile, detectedBpm, detectedOffset, detectedBeatVer, duration);
         }
+
+        const double effectiveBpm = (cachedMeta.gridBpm > 0.0) ? cachedMeta.gridBpm : detectedBpm;
+        const double effectiveOffset = (cachedMeta.gridFirstBeatOffset >= 0.0)
+                                           ? cachedMeta.gridFirstBeatOffset
+                                           : std::max(0.0, detectedOffset);
+        const bool gridShifted = needBeatAnalysis && effectiveBpm > 0.0
+            && (std::abs(effectiveBpm - prevEffectiveBpm) > 0.15
+                || std::abs(effectiveOffset - prevEffectiveOffset) > 0.010);
 
         juce::String detectedKey = (haveCache && !force && cachedMeta.key.isNotEmpty() && cachedMeta.key != "--")
                                      ? cachedMeta.key : juce::String();
@@ -1001,17 +1033,17 @@ private:
                             : sectionStructureSignature(sections);
         if (includeSections && (!shouldExit || !shouldExit()))
         {
-            const bool cachedSections = haveCache && !force
+            const bool cachedSections = haveCache && !force && !gridShifted
                 && cachedMeta.sectionsVersion == SectionAnalyzer::version
                 && validTrackSections(cachedMeta.sections, duration);
-            if (!cachedSections && detectedBpm > 0.0)
+            if (!cachedSections && effectiveBpm > 0.0)
             {
-                sections = SectionAnalyzer::analyze(reader.get(), detectedBpm, detectedOffset,
+                sections = SectionAnalyzer::analyze(reader.get(), effectiveBpm, effectiveOffset,
                                                     shouldExit ? shouldExit : [] { return false; });
                 if (!sections.empty() && (!shouldExit || !shouldExit()))
                 {
                     LibraryCacheManager::getInstance().updateSections(
-                        nextFile, sections, detectedBpm, detectedOffset);
+                        nextFile, sections, effectiveBpm, effectiveOffset);
                     structure = sectionStructureSignature(sections);
                 }
                 else
@@ -1024,7 +1056,7 @@ private:
         TrackStructureResult structResult;
         if (!shouldExit || !shouldExit())
         {
-            const bool cachedStruct = haveCache && !force
+            const bool cachedStruct = haveCache && !force && !gridShifted
                 && cachedMeta.analysisVersion == TrackStructureAnalyzer::version
                 && isValidIntroType(cachedMeta.introType)
                 && cachedMeta.mixOutSeconds > 0.0;
@@ -1036,17 +1068,28 @@ private:
                 structResult.mixOutSeconds = cachedMeta.mixOutSeconds;
                 structResult.mixOutMidSeconds = cachedMeta.mixOutMidSeconds > 0.0 ? cachedMeta.mixOutMidSeconds : cachedMeta.mixOutSeconds;
                 structResult.mixOutFullSeconds = cachedMeta.mixOutFullSeconds > 0.0 ? cachedMeta.mixOutFullSeconds : cachedMeta.mixOutSeconds;
+                structResult.bestBassLoopSeconds = cachedMeta.bestBassLoopSeconds;
+                structResult.mixOutManualOverride = cachedMeta.mixOutManualOverride;
+                structResult.manualMixOutSeconds = cachedMeta.manualMixOutSeconds;
                 structResult.vocalInMixWindow = cachedMeta.vocalInMixWindow;
                 structResult.noMixZones = cachedMeta.noMixZones;
                 structResult.energyProfile = cachedMeta.energyProfile;
                 structResult.valid = true;
             }
-            else if (detectedBpm > 0.0)
+            else if (effectiveBpm > 0.0)
             {
-                structResult = TrackStructureAnalyzer::analyze(reader.get(), detectedBpm, detectedOffset,
+                structResult = TrackStructureAnalyzer::analyze(reader.get(), effectiveBpm, effectiveOffset,
                                                                shouldExit ? shouldExit : [] { return false; });
                 if (structResult.valid && (!shouldExit || !shouldExit()))
+                {
+                    if (cachedMeta.mixOutManualOverride && cachedMeta.manualMixOutSeconds > 0.0)
+                    {
+                        structResult.mixOutManualOverride = true;
+                        structResult.manualMixOutSeconds = cachedMeta.manualMixOutSeconds;
+                        structResult.mixOutSeconds = cachedMeta.manualMixOutSeconds;
+                    }
                     LibraryCacheManager::getInstance().updateTrackStructureAnalysis(nextFile, structResult, duration);
+                }
             }
         }
 
@@ -1058,15 +1101,16 @@ private:
         CachedTrackMetadata folderMeta = cachedMeta;
         folderMeta.duration = duration;
         if (detectedBpm > 0.0) folderMeta.bpm = detectedBpm;
-        folderMeta.gridFirstBeatOffset = detectedOffset;
+        if (detectedOffset >= 0.0) folderMeta.firstBeatOffset = detectedOffset;
+        if (detectedBeatVer > 0) folderMeta.beatDetectorVersion = detectedBeatVer;
         if (detectedKey.isNotEmpty()) folderMeta.key = detectedKey;
         if (!sections.empty())
         {
             folderMeta.sections = std::move(sections);
             folderMeta.structureSignature = structure;
             folderMeta.sectionsVersion = SectionAnalyzer::version;
-            folderMeta.sectionsBpm = detectedBpm;
-            folderMeta.sectionsOffset = detectedOffset;
+            folderMeta.sectionsBpm = effectiveBpm;
+            folderMeta.sectionsOffset = effectiveOffset;
         }
         if (structResult.valid)
         {
@@ -1111,6 +1155,10 @@ private:
         {
             if (cached.duration <= 0.0 && localCached.duration > 0.0) cached.duration = localCached.duration;
             if (cached.bpm < 40.0 && localCached.bpm >= 40.0) cached.bpm = localCached.bpm;
+            if (cached.firstBeatOffset < 0.0 && localCached.firstBeatOffset >= 0.0) cached.firstBeatOffset = localCached.firstBeatOffset;
+            if (cached.beatDetectorVersion == 0 && localCached.beatDetectorVersion > 0) cached.beatDetectorVersion = localCached.beatDetectorVersion;
+            if (cached.gridBpm <= 0.0 && localCached.gridBpm > 0.0) cached.gridBpm = localCached.gridBpm;
+            if (cached.gridFirstBeatOffset < 0.0 && localCached.gridFirstBeatOffset >= 0.0) cached.gridFirstBeatOffset = localCached.gridFirstBeatOffset;
             if ((cached.key.isEmpty() || cached.key == "--") && localCached.key.isNotEmpty() && localCached.key != "--")
                 cached.key = localCached.key;
             if (cached.rating == 0 && localCached.rating > 0) cached.rating = localCached.rating;
@@ -1138,6 +1186,8 @@ private:
         }
         if (cached.duration > 0.0) t.duration = cached.duration;
         if (cached.bpm >= 40.0) t.bpm = cached.bpm;
+        if (cached.firstBeatOffset >= 0.0) t.firstBeatOffset = cached.firstBeatOffset;
+        if (cached.beatDetectorVersion > 0) t.beatDetectorVersion = cached.beatDetectorVersion;
         if (cached.key.isNotEmpty() && cached.key != "--") t.key = cached.key;
         if (cached.rating > 0) t.rating = cached.rating;
         if (!cached.sections.empty()) t.sections = cached.sections;
@@ -1158,6 +1208,7 @@ private:
     bool trackNeedsDspAnalysis(const TrackItem& t)
     {
         return (t.bpm < 40.0)
+            || (t.beatDetectorVersion != BeatDetector::version)
             || t.key.isEmpty() || t.key == "--"
             || (t.analysisVersion != TrackStructureAnalyzer::version)
             || (t.mixOutSeconds <= 0.0);
@@ -1256,9 +1307,8 @@ class LibraryComponent::BackgroundBpmScanner : public juce::Thread
 {
 public:
     // F8: además de BPM/key/duración, el scanner publica la firma de estructura
-    // (F0) y sus secciones para pintar el icono de la fila.
-    using ReadyCallback = std::function<void(const juce::File&, double, const juce::String&, double,
-                                             juce::String, std::vector<TrackSection>)>;
+    // (F0), sus secciones y la versión del análisis para actualizar las vistas.
+    using ReadyCallback = std::function<void(const juce::File&, CachedTrackMetadata)>;
     using ProgressCallback = std::function<void(int done, int remaining)>;
 
     BackgroundBpmScanner(juce::AudioFormatManager& fm, ReadyCallback onAnalysisReady, ProgressCallback onProgress = {})
@@ -1364,11 +1414,8 @@ public:
             {
                 if (callback)
                 {
-                    juce::MessageManager::callAsync([cb = callback, f = nextFile, bpm = res.meta.bpm,
-                                                     key = res.meta.key, dur = res.meta.duration,
-                                                     sig = res.meta.structureSignature,
-                                                     secs = res.meta.sections]() {
-                        cb(f, bpm, key, dur, sig, secs);
+                    juce::MessageManager::callAsync([cb = callback, f = nextFile, meta = std::move(res.meta)]() mutable {
+                        cb(f, std::move(meta));
                     });
                 }
             }
@@ -1508,10 +1555,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
 {
     bpmScanner = std::make_unique<BackgroundBpmScanner>(
         formatManager,
-        [this](const juce::File& file, double bpm, const juce::String& key, double duration, juce::String signature, std::vector<TrackSection> sections) {
-            updateTrackBpmAndKey(file, bpm, key, duration);
-            if (signature.isNotEmpty() || ! sections.empty())
-                updateTrackStructure(file, signature, sections);
+        [safeThis = juce::Component::SafePointer<LibraryComponent>(this)](const juce::File& file, CachedTrackMetadata meta) {
+            if (safeThis != nullptr)
+                safeThis->applyTrackAnalysisToViews(file, meta);
         },
         [safeThis = juce::Component::SafePointer<LibraryComponent>(this)](int done, int remaining) {
             if (safeThis != nullptr)
@@ -1529,7 +1575,8 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
                 item.id = juce::String(allTracks.size() + 1);
                 allTracks.push_back(item);
 
-                if ((item.bpm <= 0.0 || item.key == "--" || item.key.isEmpty() || item.sections.empty()
+                if ((item.bpm <= 0.0 || item.beatDetectorVersion != BeatDetector::version
+                     || item.key == "--" || item.key.isEmpty() || item.sections.empty()
                      || item.analysisVersion != TrackStructureAnalyzer::version)
                     && shouldAutoQueueBpm(item))
                 {
@@ -2659,7 +2706,8 @@ void LibraryComponent::focusScansOnActiveFolder(const juce::String& folderPath)
         if (!match)
             continue;
 
-        if (t.bpm <= 0.0 || t.key == "--" || t.key.isEmpty() || t.sections.empty()
+        if (t.bpm <= 0.0 || t.beatDetectorVersion != BeatDetector::version
+            || t.key == "--" || t.key.isEmpty() || t.sections.empty()
             || t.analysisVersion != TrackStructureAnalyzer::version)
         {
             targetFiles.push_back(t.file);
@@ -2720,7 +2768,8 @@ TrackItem LibraryComponent::addTrack(const juce::File& file, const juce::String&
             {
                 if (cachedMeta.bpm <= 0.0 && folderMeta.bpm > 0.0) cachedMeta.bpm = folderMeta.bpm;
                 if ((cachedMeta.key.isEmpty() || cachedMeta.key == "--") && folderMeta.key.isNotEmpty()) cachedMeta.key = folderMeta.key;
-                if (cachedMeta.gridFirstBeatOffset <= 0.0 && folderMeta.gridFirstBeatOffset > 0.0) cachedMeta.gridFirstBeatOffset = folderMeta.gridFirstBeatOffset;
+                if (cachedMeta.firstBeatOffset < 0.0 && folderMeta.firstBeatOffset >= 0.0) cachedMeta.firstBeatOffset = folderMeta.firstBeatOffset;
+                if (cachedMeta.beatDetectorVersion == 0 && folderMeta.beatDetectorVersion > 0) cachedMeta.beatDetectorVersion = folderMeta.beatDetectorVersion;
                 if (cachedMeta.sections.empty() && !folderMeta.sections.empty())
                 {
                     cachedMeta.sections = folderMeta.sections;
@@ -2739,6 +2788,8 @@ TrackItem LibraryComponent::addTrack(const juce::File& file, const juce::String&
         item.album = cachedMeta.album;
         item.duration = cachedMeta.duration;
         item.bpm = cachedMeta.bpm;
+        item.firstBeatOffset = cachedMeta.firstBeatOffset;
+        item.beatDetectorVersion = cachedMeta.beatDetectorVersion;
         item.key = cachedMeta.key;
         item.rating = cachedMeta.rating;
         item.structureSignature = cachedMeta.structureSignature;
@@ -2756,7 +2807,8 @@ TrackItem LibraryComponent::addTrack(const juce::File& file, const juce::String&
         const bool sectionsMissing = cachedMeta.sectionsVersion != SectionAnalyzer::version
                                   || ! validTrackSections(cachedMeta.sections, cachedMeta.duration);
         const bool structureMissing = cachedMeta.analysisVersion != TrackStructureAnalyzer::version;
-        if ((item.bpm <= 0.0 || item.key == "--" || item.key.isEmpty() || item.duration <= 0.0
+        const bool beatOutdated = cachedMeta.beatDetectorVersion != BeatDetector::version;
+        if ((item.bpm <= 0.0 || beatOutdated || item.key == "--" || item.key.isEmpty() || item.duration <= 0.0
              || sectionsMissing || structureMissing)
             && shouldAutoQueueBpm(item) && bpmScanner != nullptr)
             bpmScanner->queueTrack(file);
@@ -4282,16 +4334,23 @@ void LibraryComponent::applyTrackAnalysisToViews(const juce::File& file, const C
     {
         for (auto& t : *list)
         {
-            if (t.file == file && meta.analysisVersion > 0)
+            if (t.file == file)
             {
-                t.analysisVersion = meta.analysisVersion;
-                t.introType = meta.introType;
-                t.mixInSeconds = meta.mixInSeconds;
-                t.mixOutSeconds = meta.mixOutSeconds;
-                t.mixOutMidSeconds = meta.mixOutMidSeconds;
-                t.mixOutFullSeconds = meta.mixOutFullSeconds;
-                t.noMixZones = meta.noMixZones;
-                t.energyProfile = meta.energyProfile;
+                if (meta.beatDetectorVersion > 0)
+                    t.beatDetectorVersion = meta.beatDetectorVersion;
+                if (meta.firstBeatOffset >= 0.0)
+                    t.firstBeatOffset = meta.firstBeatOffset;
+                if (meta.analysisVersion > 0)
+                {
+                    t.analysisVersion = meta.analysisVersion;
+                    t.introType = meta.introType;
+                    t.mixInSeconds = meta.mixInSeconds;
+                    t.mixOutSeconds = meta.mixOutSeconds;
+                    t.mixOutMidSeconds = meta.mixOutMidSeconds;
+                    t.mixOutFullSeconds = meta.mixOutFullSeconds;
+                    t.noMixZones = meta.noMixZones;
+                    t.energyProfile = meta.energyProfile;
+                }
             }
         }
     }
@@ -4917,7 +4976,8 @@ void LibraryComponent::analyzeFolderTracks(const juce::String& folderPath, bool 
         if (!match)
             continue;
 
-        const bool missingData = (t.bpm <= 0.0 || t.key == "--" || t.key.isEmpty() || t.sections.empty()
+        const bool missingData = (t.bpm <= 0.0 || t.beatDetectorVersion != BeatDetector::version
+                                  || t.key == "--" || t.key.isEmpty() || t.sections.empty()
                                   || t.analysisVersion != TrackStructureAnalyzer::version);
         if (forceReanalyze || missingData)
         {

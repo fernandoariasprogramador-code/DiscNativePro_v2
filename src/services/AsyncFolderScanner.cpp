@@ -204,8 +204,10 @@ bool AsyncFolderScanner::processAudioFile(const juce::File& file, const juce::Fi
                     cachedMeta.bpm = folderMeta.bpm;
                 if ((cachedMeta.key.isEmpty() || cachedMeta.key == "--") && folderMeta.key.isNotEmpty())
                     cachedMeta.key = folderMeta.key;
-                if (cachedMeta.gridFirstBeatOffset <= 0.0 && folderMeta.gridFirstBeatOffset > 0.0)
-                    cachedMeta.gridFirstBeatOffset = folderMeta.gridFirstBeatOffset;
+                if (cachedMeta.firstBeatOffset < 0.0 && folderMeta.firstBeatOffset >= 0.0)
+                    cachedMeta.firstBeatOffset = folderMeta.firstBeatOffset;
+                if (cachedMeta.beatDetectorVersion == 0 && folderMeta.beatDetectorVersion > 0)
+                    cachedMeta.beatDetectorVersion = folderMeta.beatDetectorVersion;
                 if (cachedMeta.sections.empty() && !folderMeta.sections.empty())
                 {
                     cachedMeta.sections = folderMeta.sections;
@@ -238,6 +240,8 @@ bool AsyncFolderScanner::processAudioFile(const juce::File& file, const juce::Fi
         outItem.structureSignature = cachedMeta.structureSignature;
         outItem.sections = cachedMeta.sections;
         // Auto-DJ: análisis estructural portable si existe
+        outItem.beatDetectorVersion = cachedMeta.beatDetectorVersion;
+        outItem.firstBeatOffset = cachedMeta.firstBeatOffset;
         outItem.analysisVersion = cachedMeta.analysisVersion;
         outItem.introType = cachedMeta.introType;
         outItem.mixInSeconds = cachedMeta.mixInSeconds;

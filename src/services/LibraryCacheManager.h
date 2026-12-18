@@ -17,6 +17,8 @@ public:
     bool getTrack(const juce::File& file, CachedTrackMetadata& outMeta);
     void storeTrack(const juce::File& file, const CachedTrackMetadata& meta, bool autoSave = false);
     void updateBpmAndKey(const juce::File& file, double bpm, const juce::String& key, double duration = 0.0);
+    void updateBeatAnalysis(const juce::File& file, double bpm, double firstBeatOffset,
+                            int beatDetectorVer, double duration = 0.0);
     void updateGrid(const juce::File& file, double gridBpm, double gridFirstBeatOffset);
     void updateSections(const juce::File& file, const std::vector<TrackSection>& sections,
                         double bpm, double firstBeatOffset);
@@ -40,6 +42,7 @@ public:
 
     void loadCache();
     void saveCache();
+    void setCacheFileOverrideForTests(const juce::File& file);
 
     size_t getCachedCount();
     // P26: todas las pistas indexadas (para el precálculo en lote de stems).
@@ -77,6 +80,7 @@ private:
 
     std::mutex cacheMutex;
     std::unordered_map<juce::String, CachedTrackMetadata> cache; // Key: Canonical Full Path
+    juce::File cacheFileOverride;
     bool isDirty { false };
     std::unique_ptr<SaveWorker> saveWorker;
 

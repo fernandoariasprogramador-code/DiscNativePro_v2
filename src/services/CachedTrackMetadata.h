@@ -14,12 +14,14 @@ struct CachedTrackMetadata
     juce::String album;
     double duration { 0.0 };
     double bpm { 0.0 };
+    double firstBeatOffset { -1.0 }; // Offset auto-detectado por BeatDetector (< 0 = sin analizar)
+    int beatDetectorVersion { 0 };
     juce::String key;
     // Valoración personal por pista (0 = sin valorar; 1–5 estrellas).
     int rating { 0 };
-    // P16: beat grid corregido a mano. gridBpm <= 0 = sin corrección.
+    // P16: beat grid corregido a mano. gridBpm <= 0 / gridFirstBeatOffset < 0 = sin corrección manual.
     double gridBpm { 0.0 };
-    double gridFirstBeatOffset { 0.0 };
+    double gridFirstBeatOffset { -1.0 };
     // P27: hotcues persistentes por pista (segundos; 0 = vacío). F1: 8 slots.
     std::array<double, 8> hotCues {};
     juce::int64 lastModifiedTime { 0 };

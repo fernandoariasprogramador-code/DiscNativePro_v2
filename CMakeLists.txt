@@ -660,14 +660,16 @@ if(DISCNATIVEPRO_BUILD_TESTS)
     target_sources(autodj_test PRIVATE
         tools/autodj_test/autodj_test.cpp
         tools/autodj_test/compilationtime.cpp
+        src/audio/BeatDetector.cpp
         src/audio/TrackStructureAnalyzer.cpp
         src/audio/SectionAnalyzer.cpp
         src/audio/KeyDetector.cpp
         src/audio/AutomixTransitionPlan.cpp
+        src/services/LibraryCacheManager.cpp
         src/services/PortableCacheManager.cpp
     )
     target_include_directories(autodj_test PRIVATE src)
-    target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0)
+    target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0 DISCNATIVEPRO_HEADLESS_TEST=1)
     target_link_libraries(autodj_test PRIVATE
         juce::juce_audio_basics
         juce::juce_audio_formats

@@ -1362,6 +1362,8 @@ void UsbLibraryView::updateTrackMetadataFromGate(const juce::File& file, const C
                 if (meta.key.isNotEmpty() && meta.key != "--") t.key = meta.key;
                 if (!meta.sections.empty()) t.sections = meta.sections;
                 if (meta.structureSignature.isNotEmpty()) t.structureSignature = meta.structureSignature;
+                if (meta.beatDetectorVersion > 0) t.beatDetectorVersion = meta.beatDetectorVersion;
+                if (meta.firstBeatOffset >= 0.0) t.firstBeatOffset = meta.firstBeatOffset;
                 if (meta.analysisVersion > 0)
                 {
                     t.analysisVersion = meta.analysisVersion;

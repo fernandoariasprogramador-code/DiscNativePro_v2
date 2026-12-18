@@ -74,8 +74,14 @@ bool FolderCacheStore::readEntry(const juce::File& audioFile, CachedTrackMetadat
     outMeta.album = entry->getProperty("album").toString();
     outMeta.duration = static_cast<double>(entry->getProperty("duration"));
     outMeta.bpm = static_cast<double>(entry->getProperty("bpm"));
-    outMeta.gridFirstBeatOffset = static_cast<double>(entry->getProperty("firstBeatOffset"));
-    outMeta.sectionsOffset = outMeta.gridFirstBeatOffset;
+    const auto beatVerVar = entry->getProperty("beatDetectorVersion");
+    outMeta.beatDetectorVersion = (beatVerVar.isInt() || beatVerVar.isInt64())
+                                      ? juce::jmax(0, static_cast<int>(beatVerVar))
+                                      : 0;
+    const auto offsetVar = entry->getProperty("firstBeatOffset");
+    if (offsetVar.isInt() || offsetVar.isInt64() || offsetVar.isDouble())
+        outMeta.firstBeatOffset = juce::jmax(0.0, static_cast<double>(offsetVar));
+    outMeta.sectionsOffset = outMeta.firstBeatOffset >= 0.0 ? outMeta.firstBeatOffset : 0.0;
     outMeta.sectionsBpm = outMeta.bpm;
     outMeta.key = entry->getProperty("key").toString();
     outMeta.structureSignature = entry->getProperty("structureSignature").toString();
@@ -146,7 +152,10 @@ bool FolderCacheStore::writeEntry(const juce::File& audioFile, const CachedTrack
     entryObj->setProperty("album", meta.album);
     entryObj->setProperty("duration", meta.duration);
     entryObj->setProperty("bpm", meta.bpm);
-    entryObj->setProperty("firstBeatOffset", meta.gridFirstBeatOffset);
+    entryObj->setProperty("beatDetectorVersion", meta.beatDetectorVersion);
+    entryObj->setProperty("firstBeatOffset", meta.firstBeatOffset >= 0.0
+                                                 ? meta.firstBeatOffset
+                                                 : juce::jmax(0.0, meta.gridFirstBeatOffset));
     entryObj->setProperty("key", meta.key);
     entryObj->setProperty("structureSignature", meta.structureSignature);
 

@@ -56,6 +56,11 @@ public:
                   const juce::File& rootOverride = {});
     bool storeTrack(const juce::File& audioFile, const CachedTrackMetadata& meta,
                     bool immediateFlush = false, const juce::File& rootOverride = {});
+    bool updateBeatAnalysis(const juce::File& audioFile, double bpm, double firstBeatOffset,
+                            int beatDetectorVer, double duration = 0.0,
+                            const juce::File& rootOverride = {});
+    bool updateGrid(const juce::File& audioFile, double gridBpm, double gridFirstBeatOffset,
+                    const juce::File& rootOverride = {});
     bool updateTrackStructure(const juce::File& audioFile, const TrackStructureResult& structure,
                               double duration = 0.0, const juce::File& rootOverride = {});
     bool updateManualMixOut(const juce::File& audioFile, bool isManualOverride,
@@ -116,6 +121,7 @@ private:
     void flushDirtyVolumes(bool forceEvenIfSmallBatch);
 
     std::mutex mutex;
+    std::mutex diskWriteMutex;
     std::unordered_map<juce::String, VolumeCacheState> volumes; // Key: canonical volume root path
     std::vector<juce::File> explicitPortableRoots;
     std::unique_ptr<SaveWorker> saveWorker;

@@ -1,6 +1,8 @@
 #include "LibraryCacheManager.h"
 #include "../audio/SectionAnalyzer.h"
+#if !defined(DISCNATIVEPRO_HEADLESS_TEST)
 #include "StemSeparationService.h"
+#endif
 #include <limits>
 
 namespace
@@ -12,6 +14,9 @@ namespace
 // saveCache() del worker de A3 la persiste corregida.
 juce::String normalizeStemsDir(const juce::String& stored)
 {
+#if defined(DISCNATIVEPRO_HEADLESS_TEST)
+    return stored;
+#else
     if (stored.isEmpty())
         return stored;
 
@@ -24,6 +29,7 @@ juce::String normalizeStemsDir(const juce::String& stored)
 
     return StemSeparationService::stemsRoot().getFullPathName()
          + stored.substring(legacy.length());
+#endif
 }
 } // namespace
 
@@ -90,11 +96,28 @@ void LibraryCacheManager::SaveWorker::run()
 
 juce::File LibraryCacheManager::getCacheFile() const
 {
+    {
+        if (cacheFileOverride != juce::File())
+        {
+            auto parent = cacheFileOverride.getParentDirectory();
+            if (!parent.isDirectory())
+                parent.createDirectory();
+            return cacheFileOverride;
+        }
+    }
     auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
         .getChildFile("DiscNativePro");
     if (!appData.isDirectory())
         appData.createDirectory();
     return appData.getChildFile("library_cache.json");
+}
+
+void LibraryCacheManager::setCacheFileOverrideForTests(const juce::File& file)
+{
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    cacheFileOverride = file;
+    cache.clear();
+    isDirty = false;
 }
 
 size_t LibraryCacheManager::getCachedCount()
@@ -156,6 +179,25 @@ void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMe
         if (existing != cache.end() && existing->second.lastModifiedTime == meta.lastModifiedTime
             && existing->second.fileSizeBytes == meta.fileSizeBytes)
         {
+            if (updated.beatDetectorVersion == 0 && existing->second.beatDetectorVersion > 0)
+            {
+                updated.beatDetectorVersion = existing->second.beatDetectorVersion;
+                if (updated.firstBeatOffset < 0.0 && existing->second.firstBeatOffset >= 0.0)
+                    updated.firstBeatOffset = existing->second.firstBeatOffset;
+            }
+            if (updated.firstBeatOffset < 0.0 && existing->second.firstBeatOffset >= 0.0)
+                updated.firstBeatOffset = existing->second.firstBeatOffset;
+            if (updated.gridBpm <= 0.0 && existing->second.gridBpm > 0.0)
+                updated.gridBpm = existing->second.gridBpm;
+            if (updated.gridFirstBeatOffset < 0.0 && existing->second.gridFirstBeatOffset >= 0.0)
+                updated.gridFirstBeatOffset = existing->second.gridFirstBeatOffset;
+            if (updated.rating == 0 && existing->second.rating > 0)
+                updated.rating = existing->second.rating;
+            for (size_t i = 0; i < updated.hotCues.size(); ++i)
+            {
+                if (updated.hotCues[i] <= 0.0 && existing->second.hotCues[i] > 0.0)
+                    updated.hotCues[i] = existing->second.hotCues[i];
+            }
             if (updated.sections.empty())
             {
                 updated.sections = existing->second.sections;
@@ -194,6 +236,13 @@ void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMe
                 updated.vocalInMixWindow = existing->second.vocalInMixWindow;
                 updated.noMixZones = existing->second.noMixZones;
                 updated.energyProfile = existing->second.energyProfile;
+            }
+            else if (existing->second.mixOutManualOverride && !updated.mixOutManualOverride)
+            {
+                updated.mixOutManualOverride = true;
+                updated.manualMixOutSeconds = existing->second.manualMixOutSeconds;
+                if (updated.manualMixOutSeconds > 0.0)
+                    updated.mixOutSeconds = updated.manualMixOutSeconds;
             }
         }
         cache[path] = std::move(updated);
@@ -237,6 +286,42 @@ void LibraryCacheManager::updateBpmAndKey(const juce::File& file, double bpm, co
 
     if (updated)
         requestSave(); // A3
+}
+
+void LibraryCacheManager::updateBeatAnalysis(const juce::File& file, double bpm, double firstBeatOffset,
+                                             int beatDetectorVer, double duration)
+{
+    auto path = file.getFullPathName();
+    bool updated = false;
+
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(path);
+        if (it == cache.end())
+        {
+            CachedTrackMetadata meta;
+            meta.title = file.getFileNameWithoutExtension();
+            meta.duration = 0.0;
+            meta.lastModifiedTime = file.getLastModificationTime().toMilliseconds();
+            meta.fileSizeBytes = file.getSize();
+            it = cache.emplace(path, std::move(meta)).first;
+        }
+        if (bpm > 0.0)
+            it->second.bpm = bpm;
+        if (firstBeatOffset >= 0.0)
+            it->second.firstBeatOffset = firstBeatOffset;
+        if (beatDetectorVer > 0)
+            it->second.beatDetectorVersion = beatDetectorVer;
+        if (duration > 0.0)
+            it->second.duration = duration;
+        // Strict manual override protection: never touch gridBpm, gridFirstBeatOffset,
+        // rating, hotCues, manualMixOutSeconds, mixOutManualOverride, autoCues, magicOn.
+        isDirty = true;
+        updated = true;
+    }
+
+    if (updated)
+        requestSave();
 }
 
 void LibraryCacheManager::updateGrid(const juce::File& file, double gridBpm, double gridFirstBeatOffset)
@@ -601,12 +686,41 @@ void LibraryCacheManager::loadCache()
                 meta.album = itemObj->getProperty("album").toString();
                 meta.duration = finiteNumber(itemObj->getProperty("duration")) ? static_cast<double>(itemObj->getProperty("duration")) : 0.0;
                 meta.bpm = finiteNumber(itemObj->getProperty("bpm")) ? static_cast<double>(itemObj->getProperty("bpm")) : 0.0;
+                const auto& beatVerVar = itemObj->getProperty("beatDetectorVersion");
+                meta.beatDetectorVersion = (beatVerVar.isInt() || beatVerVar.isInt64())
+                                               ? juce::jmax(0, static_cast<int>(beatVerVar))
+                                               : 0;
+                const auto& firstBeatVar = itemObj->getProperty("firstBeatOffset");
+                meta.firstBeatOffset = finiteNumber(firstBeatVar)
+                                           ? static_cast<double>(firstBeatVar)
+                                           : -1.0;
                 meta.key = itemObj->getProperty("key").toString();
                 meta.rating = juce::jlimit(0, 5, static_cast<int>(itemObj->getProperty("rating")));
                 meta.lastModifiedTime = static_cast<juce::int64>(itemObj->getProperty("modTime"));
                 meta.fileSizeBytes = static_cast<juce::int64>(itemObj->getProperty("size"));
                 meta.gridBpm = finiteNumber(itemObj->getProperty("gridBpm")) ? static_cast<double>(itemObj->getProperty("gridBpm")) : 0.0;
-                meta.gridFirstBeatOffset = finiteNumber(itemObj->getProperty("gridOffset")) ? static_cast<double>(itemObj->getProperty("gridOffset")) : 0.0;
+                const auto& gridOffsetVar = itemObj->getProperty("gridOffset");
+                const double parsedGridOffset = finiteNumber(gridOffsetVar) ? static_cast<double>(gridOffsetVar) : -1.0;
+                if (meta.beatDetectorVersion > 0)
+                {
+                    meta.gridFirstBeatOffset = parsedGridOffset;
+                }
+                else
+                {
+                    // Legacy migration: prior scanner versions wrote auto-detected offset into
+                    // "gridOffset" with gridBpm == 0. Keep gridBpm > 0 entries as protected manual
+                    // overrides, and demote legacy auto-offsets (gridBpm <= 0) into firstBeatOffset.
+                    if (meta.gridBpm > 0.0)
+                    {
+                        meta.gridFirstBeatOffset = parsedGridOffset;
+                    }
+                    else
+                    {
+                        if (meta.firstBeatOffset < 0.0 && parsedGridOffset >= 0.0)
+                            meta.firstBeatOffset = parsedGridOffset;
+                        meta.gridFirstBeatOffset = -1.0;
+                    }
+                }
                 if (auto* hcArr = itemObj->getProperty("hotCues").getArray())
                 {
                     // F1: las cachés viejas de 4 cues cargan y completan con 0.
@@ -889,6 +1003,8 @@ void LibraryCacheManager::saveCache()
         itemObj->setProperty("album", meta.album);
         itemObj->setProperty("duration", meta.duration);
         itemObj->setProperty("bpm", meta.bpm);
+        itemObj->setProperty("beatDetectorVersion", meta.beatDetectorVersion);
+        itemObj->setProperty("firstBeatOffset", meta.firstBeatOffset);
         itemObj->setProperty("key", meta.key);
         itemObj->setProperty("rating", meta.rating);
         itemObj->setProperty("modTime", meta.lastModifiedTime);

@@ -1,14 +1,17 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_core/juce_core.h>
+#include "audio/BeatDetector.h"
 #include "audio/TrackStructureAnalyzer.h"
 #include "audio/AutomixTransitionEngine.h"
 #include "audio/AutomixPhaseMath.h"
 #include "audio/AutomixCrossfadeMath.h"
+#include "services/LibraryCacheManager.h"
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <random>
 #include <vector>
 
 namespace
@@ -643,6 +646,294 @@ int main()
         }
         check(maxAbsDrift < 0.003 && signFlips == 0,
               "AutomixPhaseMath: continuous lock tracks drift < 3 ms with zero sign chatter");
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. BeatDetector DSP — Casos 1, 2, 3 (limpio, comprimido con voces, sin pulso)
+    // -------------------------------------------------------------------------
+    {
+        auto circularPhaseErr = [](double measured, double expected, double period) -> double
+        {
+            double diff = std::fmod(measured - expected, period);
+            if (diff > period * 0.5)
+                diff -= period;
+            if (diff < -period * 0.5)
+                diff += period;
+            return std::abs(diff);
+        };
+
+        auto synthRealKick = [](double t, double offsetSec, double beatInterval) -> double
+        {
+            if (t < offsetSec)
+                return 0.0;
+            const double local = std::fmod(t - offsetSec, beatInterval);
+            if (local < 0.0 || local > 0.14)
+                return 0.0;
+            // Pitch-swept club kick (140 Hz -> 55 Hz) + exponential decay
+            const double env = std::exp(-local * 26.0);
+            const double freq = 55.0 + 85.0 * std::exp(-local * 38.0);
+            const double phase = juce::MathConstants<double>::twoPi * (55.0 * local + (85.0 / 38.0) * (1.0 - std::exp(-local * 38.0)));
+            juce::ignoreUnused(freq);
+            return 0.85 * env * std::sin(phase);
+        };
+
+        // Caso 1: Kicks limpios (87.0, 126.4, 128.0, 128.7, 174.0 BPM)
+        struct CleanCase { double bpm; double offsetSec; };
+        const std::vector<CleanCase> cleanCases = {
+            { 87.0,  0.110 },
+            { 126.4, 0.075 },
+            { 128.0, 0.213 },
+            { 128.7, 0.042 },
+            { 174.0, 0.155 }
+        };
+
+        for (size_t idx = 0; idx < cleanCases.size(); ++idx)
+        {
+            const auto& tc = cleanCases[idx];
+            const double period = 60.0 / tc.bpm;
+            const juce::File wavFile = tempRoot.getChildFile("beat_clean_" + juce::String(static_cast<int>(idx)) + ".wav");
+            check(writeSyntheticWav(wavFile, 32.0, [&](double t) {
+                return static_cast<float>(synthRealKick(t, tc.offsetSec, period));
+            }), "BeatDetector Case 1 WAV generation");
+
+            std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(wavFile));
+            check(reader != nullptr, "BeatDetector Case 1 WAV reader");
+            if (reader != nullptr)
+            {
+                const auto res = BeatDetector::analyze(reader.get());
+                const double bpmErr = std::abs(res.bpm - tc.bpm);
+                const double phaseErr = circularPhaseErr(res.offset, tc.offsetSec, period);
+                check(bpmErr <= 0.1 && phaseErr <= 0.008,
+                      ("BeatDetector Case 1 (" + juce::String(tc.bpm, 1) + " BPM)").toRawUTF8(),
+                      juce::String::formatted("(got %.2f BPM, err=%.3f; offset=%.4fs, expected=%.4fs, err=%.1fms)",
+                                              res.bpm, bpmErr, res.offset, tc.offsetSec, phaseErr * 1000.0));
+            }
+        }
+
+        // Caso 2: Mezcla comercial comprimida/limitada simulada
+        // Bombos 60-90 Hz + bajo sostenido 55 Hz + voces/melodia fuerte 400 Hz - 4 kHz + compresion/limitacion tanh
+        const std::vector<CleanCase> compressedCases = {
+            { 126.4, 0.088 },
+            { 128.0, 0.175 }
+        };
+        for (size_t idx = 0; idx < compressedCases.size(); ++idx)
+        {
+            const auto& tc = compressedCases[idx];
+            const double period = 60.0 / tc.bpm;
+            const juce::File wavFile = tempRoot.getChildFile("beat_compressed_" + juce::String(static_cast<int>(idx)) + ".wav");
+            std::mt19937 rng(42u + static_cast<unsigned>(idx));
+            std::uniform_real_distribution<double> uni(-1.0, 1.0);
+            double lpNoise = 0.0;
+
+            check(writeSyntheticWav(wavFile, 32.0, [&](double t) {
+                const double kick = synthRealKick(t, tc.offsetSec, period);
+                const double sustainedBass = 0.28 * std::sin(juce::MathConstants<double>::twoPi * 55.0 * t);
+                const double vocalLead = 0.72 * (0.5 + 0.5 * std::sin(juce::MathConstants<double>::twoPi * 2.3 * t))
+                                       * (std::sin(juce::MathConstants<double>::twoPi * 620.0 * t)
+                                          + 0.7 * std::sin(juce::MathConstants<double>::twoPi * 1550.0 * t)
+                                          + 0.5 * std::sin(juce::MathConstants<double>::twoPi * 2900.0 * t));
+                lpNoise = 0.75 * lpNoise + 0.25 * uni(rng);
+                const double highNoise = 0.35 * (uni(rng) - lpNoise); // 1-4 kHz energy
+                const double raw = kick + sustainedBass + vocalLead + highNoise;
+                // Heavy mastering limiting/compression (squashes broadband RMS crest factor)
+                return static_cast<float>(0.92 * std::tanh(3.8 * raw));
+            }), "BeatDetector Case 2 WAV generation");
+
+            std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(wavFile));
+            check(reader != nullptr, "BeatDetector Case 2 WAV reader");
+            if (reader != nullptr)
+            {
+                const auto res = BeatDetector::analyze(reader.get());
+                const double bpmErr = std::abs(res.bpm - tc.bpm);
+                const double phaseErr = circularPhaseErr(res.offset, tc.offsetSec, period);
+                check(bpmErr <= 0.1 && phaseErr <= 0.008,
+                      ("BeatDetector Case 2 compressed mix (" + juce::String(tc.bpm, 1) + " BPM)").toRawUTF8(),
+                      juce::String::formatted("(got %.2f BPM, err=%.3f; offset=%.4fs, expected=%.4fs, err=%.1fms)",
+                                              res.bpm, bpmErr, res.offset, tc.offsetSec, phaseErr * 1000.0));
+            }
+        }
+
+        // Caso 3: Sin pulso / silencio -> debe retornar bpm == 0.0 (nunca inventar 124 BPM)
+        {
+            const juce::File silenceWav = tempRoot.getChildFile("beat_silence.wav");
+            check(writeSyntheticWav(silenceWav, 16.0, [](double) { return 0.0f; }),
+                  "BeatDetector Case 3 silence WAV");
+            std::unique_ptr<juce::AudioFormatReader> rSil(fm.createReaderFor(silenceWav));
+            const auto resSil = BeatDetector::analyze(rSil.get());
+            check(resSil.bpm == 0.0, "BeatDetector Case 3: silence returns 0.0 BPM",
+                  juce::String::formatted("(got %.2f)", resSil.bpm));
+
+            const juce::File droneWav = tempRoot.getChildFile("beat_drone.wav");
+            check(writeSyntheticWav(droneWav, 16.0, [](double t) {
+                return static_cast<float>(0.45 * std::sin(juce::MathConstants<double>::twoPi * 70.0 * t)
+                                          + 0.35 * std::sin(juce::MathConstants<double>::twoPi * 440.0 * t));
+            }), "BeatDetector Case 3 drone WAV");
+            std::unique_ptr<juce::AudioFormatReader> rDrone(fm.createReaderFor(droneWav));
+            const auto resDrone = BeatDetector::analyze(rDrone.get());
+            check(resDrone.bpm == 0.0, "BeatDetector Case 3: continuous drone returns 0.0 BPM",
+                  juce::String::formatted("(got %.2f)", resDrone.bpm));
+
+            const juce::File noiseWav = tempRoot.getChildFile("beat_noise.wav");
+            std::mt19937 noiseRng(1337u);
+            std::uniform_real_distribution<float> noiseDist(-0.5f, 0.5f);
+            check(writeSyntheticWav(noiseWav, 20.0, [&](double) { return noiseDist(noiseRng); }),
+                  "BeatDetector Case 3 white noise WAV");
+            std::unique_ptr<juce::AudioFormatReader> rNoise(fm.createReaderFor(noiseWav));
+            const auto resNoise = BeatDetector::analyze(rNoise.get());
+            check(resNoise.bpm == 0.0, "BeatDetector Case 3: stationary white noise returns 0.0 BPM",
+                  juce::String::formatted("(got %.2f)", resNoise.bpm));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Migracion de cache y proteccion estricta de overrides manuales (Caso 4)
+    // -------------------------------------------------------------------------
+    {
+        const juce::File cacheDir = tempRoot.getChildFile("CacheMigration");
+        cacheDir.createDirectory();
+        const juce::File manualAudio = cacheDir.getChildFile("manual_override.wav");
+        const juce::File autoAudio = cacheDir.getChildFile("auto_track.wav");
+        writeSyntheticWav(manualAudio, 12.0, [](double) { return 0.0f; });
+        writeSyntheticWav(autoAudio, 12.0, [](double) { return 0.0f; });
+
+        const juce::File localCacheJson = cacheDir.getChildFile("library_cache.json");
+
+        // Construir library_cache.json legado (sin beatDetectorVersion):
+        // - manualAudio con gridBpm > 0, gridOffset >= 0, rating, hotCues y manualMixOutSeconds
+        // - autoAudio con gridBpm = 0 y gridOffset legado de v1
+        {
+            auto root = std::make_unique<juce::DynamicObject>();
+
+            auto makeLegacyEntry = [](const juce::File& f, double bpm, double gridBpm, double gridOffset,
+                                      int rating, double hc0, double manualMixOut)
+            {
+                auto o = std::make_unique<juce::DynamicObject>();
+                o->setProperty("title", f.getFileNameWithoutExtension());
+                o->setProperty("artist", "Test");
+                o->setProperty("album", "Test");
+                o->setProperty("duration", 12.0);
+                o->setProperty("bpm", bpm);
+                o->setProperty("key", "8A");
+                o->setProperty("rating", rating);
+                o->setProperty("modTime", f.getLastModificationTime().toMilliseconds());
+                o->setProperty("size", f.getSize());
+                o->setProperty("gridBpm", gridBpm);
+                o->setProperty("gridOffset", gridOffset);
+                juce::Array<juce::var> hc;
+                hc.add(hc0);
+                for (int i = 1; i < 8; ++i) hc.add(0.0);
+                o->setProperty("hotCues", hc);
+                o->setProperty("analysisVersion", 2);
+                o->setProperty("introType", "beat");
+                o->setProperty("mixInSeconds", 2.0);
+                o->setProperty("mixOutSeconds", manualMixOut > 0.0 ? manualMixOut : 8.0);
+                o->setProperty("mixOutManualOverride", manualMixOut > 0.0);
+                o->setProperty("manualMixOutSeconds", manualMixOut);
+                return o;
+            };
+
+            root->setProperty(manualAudio.getFullPathName(),
+                              juce::var(makeLegacyEntry(manualAudio, 124.0, 129.5, 0.180, 5, 1.25, 9.5).release()));
+            root->setProperty(autoAudio.getFullPathName(),
+                              juce::var(makeLegacyEntry(autoAudio, 119.3, 0.0, 0.099, 3, 2.50, 0.0).release()));
+
+            localCacheJson.replaceWithText(juce::JSON::toString(juce::var(root.release()), true));
+        }
+
+        auto& lcm = LibraryCacheManager::getInstance();
+        lcm.setCacheFileOverrideForTests(localCacheJson);
+        lcm.loadCache();
+
+        CachedTrackMetadata mBefore, aBefore;
+        check(lcm.getTrack(manualAudio, mBefore) && mBefore.beatDetectorVersion == 0,
+              "Cache Migration: legacy manual entry loaded with beatDetectorVersion == 0");
+        check(lcm.getTrack(autoAudio, aBefore) && aBefore.gridFirstBeatOffset < 0.0
+              && std::abs(aBefore.firstBeatOffset - 0.099) < 1e-6,
+              "Cache Migration: legacy auto entry demotes gridOffset (gridBpm==0) to firstBeatOffset");
+
+        // Simular recalculo en segundo plano v2
+        lcm.updateBeatAnalysis(manualAudio, 128.0, 0.055, BeatDetector::version, 12.0);
+        lcm.updateBeatAnalysis(autoAudio, 127.0, 0.012, BeatDetector::version, 12.0);
+        lcm.saveCache();
+
+        // Recargar desde disco y validar persistencia y proteccion
+        lcm.setCacheFileOverrideForTests(localCacheJson);
+        lcm.loadCache();
+
+        CachedTrackMetadata mAfter, aAfter;
+        check(lcm.getTrack(manualAudio, mAfter), "Cache Migration: manual entry reloaded from disk");
+        check(mAfter.beatDetectorVersion == BeatDetector::version
+              && std::abs(mAfter.bpm - 128.0) < 1e-6
+              && std::abs(mAfter.firstBeatOffset - 0.055) < 1e-6
+              && std::abs(mAfter.gridBpm - 129.5) < 1e-6
+              && std::abs(mAfter.gridFirstBeatOffset - 0.180) < 1e-6
+              && mAfter.rating == 5
+              && std::abs(mAfter.hotCues[0] - 1.25) < 1e-6
+              && mAfter.mixOutManualOverride
+              && std::abs(mAfter.manualMixOutSeconds - 9.5) < 1e-6,
+              "Cache Migration (Local): protects gridBpm, gridOffset, rating, hotCues and manualMixOutSeconds");
+
+        check(lcm.getTrack(autoAudio, aAfter), "Cache Migration: auto entry reloaded from disk");
+        check(aAfter.beatDetectorVersion == BeatDetector::version
+              && std::abs(aAfter.bpm - 127.0) < 1e-6
+              && std::abs(aAfter.firstBeatOffset - 0.012) < 1e-6
+              && aAfter.gridBpm == 0.0
+              && aAfter.gridFirstBeatOffset < 0.0
+              && aAfter.rating == 3
+              && std::abs(aAfter.hotCues[0] - 2.50) < 1e-6,
+              "Cache Migration (Local): updates auto track BPM/offset and preserves rating/hotCues");
+
+        // Portable USB cache (.DiscNativePro/analysis_cache.json)
+        auto& pcm = PortableCacheManager::getInstance();
+        pcm.clearMemory();
+        const juce::File usbTestRoot = tempRoot.getChildFile("USB_BeatMig");
+        const juce::File usbTrack = usbTestRoot.getChildFile("Sets").getChildFile("club.wav");
+        writeSyntheticWav(usbTrack, 14.0, [](double) { return 0.0f; });
+        pcm.registerPortableRoot(usbTestRoot);
+
+        CachedTrackMetadata uMeta;
+        uMeta.title = "Club";
+        uMeta.duration = 14.0;
+        uMeta.bpm = 123.0;
+        uMeta.firstBeatOffset = 0.095;
+        uMeta.beatDetectorVersion = 0;
+        uMeta.gridBpm = 126.4;
+        uMeta.gridFirstBeatOffset = 0.142;
+        uMeta.rating = 4;
+        uMeta.hotCues[2] = 6.5;
+        uMeta.analysisVersion = 2;
+        uMeta.introType = "beat";
+        uMeta.mixInSeconds = 1.0;
+        uMeta.mixOutSeconds = 10.5;
+        uMeta.mixOutManualOverride = true;
+        uMeta.manualMixOutSeconds = 10.5;
+        pcm.storeTrack(usbTrack, uMeta, true, usbTestRoot);
+
+        const bool usbUpdated = pcm.updateBeatAnalysis(usbTrack, 126.4, 0.018, BeatDetector::version, 14.0, usbTestRoot);
+        check(usbUpdated, "Cache Migration (USB): updateBeatAnalysis returned true");
+        pcm.flushVolume(usbTestRoot);
+        const juce::String usbJson = PortableCacheManager::getCacheFileForRoot(usbTestRoot).loadFileAsString();
+        pcm.clearMemory();
+        pcm.registerPortableRoot(usbTestRoot);
+
+        CachedTrackMetadata uAfter;
+        check(pcm.getTrack(usbTrack, uAfter, usbTestRoot), "Cache Migration (USB): reloaded from .DiscNativePro/analysis_cache.json");
+        check(uAfter.beatDetectorVersion == BeatDetector::version
+              && std::abs(uAfter.bpm - 126.4) < 1e-6
+              && std::abs(uAfter.firstBeatOffset - 0.018) < 1e-6
+              && std::abs(uAfter.gridBpm - 126.4) < 1e-6
+              && std::abs(uAfter.gridFirstBeatOffset - 0.142) < 1e-6
+              && uAfter.rating == 4
+              && std::abs(uAfter.hotCues[2] - 6.5) < 1e-6
+              && uAfter.mixOutManualOverride
+              && std::abs(uAfter.manualMixOutSeconds - 10.5) < 1e-6,
+              "Cache Migration (USB): protects gridBpm, gridOffset, rating, hotCues and manualMixOutSeconds",
+              juce::String::formatted("(ver=%d bpm=%.2f off=%.3f gBpm=%.2f gOff=%.3f rat=%d hc2=%.2f man=%d manSec=%.2f)\n%s",
+                                      uAfter.beatDetectorVersion, uAfter.bpm, uAfter.firstBeatOffset,
+                                      uAfter.gridBpm, uAfter.gridFirstBeatOffset, uAfter.rating,
+                                      uAfter.hotCues[2], uAfter.mixOutManualOverride ? 1 : 0,
+                                      uAfter.manualMixOutSeconds, usbJson.toRawUTF8()));
+        pcm.clearMemory();
     }
 
     tempRoot.deleteRecursively();

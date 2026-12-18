@@ -34,6 +34,8 @@ struct TrackItem
     juce::String structureSignature;
     std::vector<TrackSection> sections;
     // Auto-DJ: análisis estructural persistente
+    int beatDetectorVersion { 0 };
+    double firstBeatOffset { -1.0 };
     int analysisVersion { 0 };
     juce::String introType { "beat" };
     double mixInSeconds { 0.0 };
