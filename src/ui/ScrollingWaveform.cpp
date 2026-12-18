@@ -2,6 +2,7 @@
 #include "../audio/AudioEngine.h"
 #include "../services/WaveformTheme.h"
 #include "../services/LanguageManager.h"
+#include "../services/PerfMonitor.h"
 #include "UiPalette.h"
 #include <algorithm>
 #include <cmath>
@@ -275,9 +276,17 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         g.drawHorizontalLine(static_cast<int>(centerY), area.getX(), area.getRight());
     }
 
-    // 2. Barras 3 bandas con indice fraccional + interpolacion (anti-peine,
-    // patron VerticalWaveform). Orden: graves -> medios -> agudos.
+    // 2. Barras 3 bandas agrupadas en RectangleList por banda para emitir solo
+    // 3 llamadas fillRectList por deck (en lugar de cientos de setColour/fillRect por frame).
     const float stepPixels = 2.0f;
+    const int expectedBars = static_cast<int>(width / stepPixels) + 4;
+    lowRects.clear();
+    midRects.clear();
+    highRects.clear();
+    lowRects.ensureStorageAllocated(expectedBars);
+    midRects.ensureStorageAllocated(expectedBars);
+    highRects.ensureStorageAllocated(expectedBars);
+
     for (float x = area.getX(); x < area.getRight(); x += stepPixels)
     {
         const double trackTime = currentPos + (double)(x - centerX) / (double)pixelsPerSecond;
@@ -301,28 +310,38 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
             const float hMid  = juce::jmax(1.0f, midV * maxHalf * 0.80f);
             const float hHigh = juce::jmax(0.8f, highV * maxHalf * 0.60f);
 
-            g.setColour(WaveformTheme::low(deckIndex));
-            g.fillRect(x, centerY - hLow, stepPixels, hLow * 2.0f);
-
-            g.setColour(WaveformTheme::mid(deckIndex));
-            g.fillRect(x, centerY - hMid, stepPixels, hMid * 2.0f);
-
-            g.setColour(WaveformTheme::high(deckIndex));
-            g.fillRect(x, centerY - hHigh, stepPixels, hHigh * 2.0f);
+            lowRects.addWithoutMerging({ x, centerY - hLow, stepPixels, hLow * 2.0f });
+            midRects.addWithoutMerging({ x, centerY - hMid, stepPixels, hMid * 2.0f });
+            highRects.addWithoutMerging({ x, centerY - hHigh, stepPixels, hHigh * 2.0f });
         }
         else
         {
             const float dir = invert ? 1.0f : -1.0f;
-
-            g.setColour(WaveformTheme::low(deckIndex));
-            g.fillRect(x, baselineY, stepPixels, dir * lowV * height * 0.9f * 0.85f);
-
-            g.setColour(WaveformTheme::mid(deckIndex));
-            g.fillRect(x, baselineY, stepPixels, dir * midV * height * 0.9f * 0.75f);
-
-            g.setColour(WaveformTheme::high(deckIndex));
-            g.fillRect(x, baselineY, stepPixels, dir * highV * height * 0.9f * 0.65f);
+            auto normRect = [stepPixels](float rx, float base, float delta) {
+                return (delta >= 0.0f)
+                    ? juce::Rectangle<float>(rx, base, stepPixels, delta)
+                    : juce::Rectangle<float>(rx, base + delta, stepPixels, -delta);
+            };
+            lowRects.addWithoutMerging(normRect(x, baselineY, dir * lowV * height * 0.9f * 0.85f));
+            midRects.addWithoutMerging(normRect(x, baselineY, dir * midV * height * 0.9f * 0.75f));
+            highRects.addWithoutMerging(normRect(x, baselineY, dir * highV * height * 0.9f * 0.65f));
         }
+    }
+
+    if (!lowRects.isEmpty())
+    {
+        g.setColour(WaveformTheme::low(deckIndex));
+        g.fillRectList(lowRects);
+    }
+    if (!midRects.isEmpty())
+    {
+        g.setColour(WaveformTheme::mid(deckIndex));
+        g.fillRectList(midRects);
+    }
+    if (!highRects.isEmpty())
+    {
+        g.setColour(WaveformTheme::high(deckIndex));
+        g.fillRectList(highRects);
     }
 
     // 3. Region de loop (P40): activo = relleno + bordes claros; definido
@@ -484,6 +503,7 @@ void ScrollingWaveform::drawPhaseIndicator(juce::Graphics& g, juce::Rectangle<fl
 
 void ScrollingWaveform::paint(juce::Graphics& g)
 {
+    PERF_SCOPE(PerfMetricId::ScrollingWaveformPaint);
     auto bounds = getLocalBounds().toFloat();
     const float halfH = std::floor(bounds.getHeight() * 0.5f);
 

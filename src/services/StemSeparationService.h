@@ -42,6 +42,7 @@ public:
     // Snapshot sin locks ni disco para la UI (paint): identidad por hash del
     // path en proceso y progreso atomico del motor.
     bool isProcessingPath (const juce::String& fullPath) const;
+    bool isProcessingAny() const { return uiProcessingHash.load(std::memory_order_relaxed) != 0; }
     float getProgressForPath (const juce::String& fullPath) const;
 
     // true si la build incluye el modelo htdemucs (resultado cacheado).

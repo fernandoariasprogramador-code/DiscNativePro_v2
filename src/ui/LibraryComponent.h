@@ -116,6 +116,7 @@ public:
     void setQueueMessage(const juce::String& message);
     void setSmartBusy(bool busy);
     bool isSmartBusy() const { return smartBusy || automixGateBusy; }
+    int getBackgroundQueueCount() const;
     void startAutomixFromActiveFolder(bool useAI);
     void ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks, bool useAI);
     void cancelAutomixAnalysisGate();

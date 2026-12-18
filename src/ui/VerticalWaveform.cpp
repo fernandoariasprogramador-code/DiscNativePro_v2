@@ -2,6 +2,7 @@
 #include "../audio/AudioEngine.h"
 #include "../services/WaveformTheme.h"
 #include "../services/LanguageManager.h"
+#include "../services/PerfMonitor.h"
 #include <cmath>
 #include "UiPalette.h"
 
@@ -344,6 +345,7 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
 
 void VerticalWaveform::paint(juce::Graphics& g)
 {
+    PERF_SCOPE(PerfMetricId::VerticalWaveformPaint);
     auto bounds = getLocalBounds().toFloat();
     float width = bounds.getWidth();
     float height = bounds.getHeight();

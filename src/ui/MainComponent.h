@@ -89,6 +89,7 @@ private:
     juce::Component::SafePointer<juce::DialogWindow> settingsWindow;
     juce::Component::SafePointer<juce::DialogWindow> gridWindow; // P16: editor de beat grid
     juce::Component::SafePointer<juce::DialogWindow> welcomeWindow; // P36: aviso de bienvenida
+    juce::Component::SafePointer<juce::DialogWindow> perfMonitorWindow;
     std::unique_ptr<juce::TooltipWindow> tooltipWindow;
 
     // Automix orchestration state
@@ -128,6 +129,7 @@ private:
     void startSmartAutomixFromBatch(const std::vector<TrackItem>& analyzedTracks, bool useAI);
     void triggerAiMixNow();
     void openSettings(int targetTab = 0);
+    void openPerfMonitor();
     void openGridEditor(int deckIndex);
     // P45 (Notion #21): editor de beat grid sobre cualquier DeckPlayer
     // (bandeja real o deck de previsualización del motor).

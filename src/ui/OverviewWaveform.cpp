@@ -2,6 +2,7 @@
 #include "../audio/AudioEngine.h"
 #include "../audio/TrackStructureAnalyzer.h"
 #include "../services/WaveformTheme.h"
+#include "../services/PerfMonitor.h"
 #include "UiPalette.h"
 #include <algorithm>
 #include <cmath>
@@ -299,6 +300,7 @@ void OverviewWaveform::updateWaveform()
 
 void OverviewWaveform::paint(juce::Graphics& g)
 {
+    PERF_SCOPE(PerfMetricId::OverviewWaveformPaint);
     auto bounds = getLocalBounds().toFloat();
     const float width = bounds.getWidth();
     const float height = bounds.getHeight();

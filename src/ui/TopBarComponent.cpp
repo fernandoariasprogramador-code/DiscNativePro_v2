@@ -80,7 +80,9 @@ TopBarComponent::TopBarComponent()
     ramLabel.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(22, 24, 32));
     ramLabel.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(37, 40, 51));
     ramLabel.setJustificationType(juce::Justification::centred);
-    ramLabel.setTooltip("Consumo de memoria RAM de DiscNativePro en tiempo real");
+    ramLabel.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    ramLabel.addMouseListener(this, false);
+    ramLabel.setTooltip("Consumo de memoria RAM de DiscNativePro en tiempo real (clic para abrir Monitor de Rendimiento)");
     addAndMakeVisible(ramLabel);
 
     layoutBadge.setIcon(LucideIcons::IconType::CircleDot, 12.0f);
@@ -119,6 +121,16 @@ TopBarComponent::TopBarComponent()
     };
     addAndMakeVisible(layoutBadge);
 
+    perfButton.setIcon(LucideIcons::IconType::Activity, 13.0f);
+    perfButton.setText("PERF");
+    perfButton.setFontSize(10.0f);
+    perfButton.setCustomColours(juce::Colour::fromRGB(24, 26, 32),
+                                juce::Colours::white,
+                                juce::Colour::fromRGB(142, 149, 165),
+                                juce::Colour::fromRGB(45, 50, 65));
+    perfButton.onClick = [this]() { if (onPerfClicked) onPerfClicked(); };
+    addAndMakeVisible(perfButton);
+
     settingsButton.setIcon(LucideIcons::IconType::Settings, 15.0f);
     settingsButton.setCustomColours(juce::Colour::fromRGB(24, 26, 32),
                                    juce::Colours::white,
@@ -143,8 +155,18 @@ TopBarComponent::TopBarComponent()
 
 TopBarComponent::~TopBarComponent()
 {
+    ramLabel.removeMouseListener(this);
     LanguageManager::getInstance().removeListener(this);
     stopTimer();
+}
+
+void TopBarComponent::mouseUp(const juce::MouseEvent& event)
+{
+    if (event.eventComponent == &ramLabel && event.mouseWasClicked())
+    {
+        if (onPerfClicked)
+            onPerfClicked();
+    }
 }
 
 void TopBarComponent::languageChanged()
@@ -154,7 +176,9 @@ void TopBarComponent::languageChanged()
 
 void TopBarComponent::refreshLanguage()
 {
-    ramLabel.setTooltip(LanguageManager::trUtf8("Consumo de memoria RAM de DiscNativePro en tiempo real", "Real-time RAM usage of DiscNativePro"));
+    ramLabel.setTooltip(LanguageManager::trUtf8("Consumo de memoria RAM de DiscNativePro en tiempo real (clic para Monitor de Rendimiento)",
+                                                "Real-time RAM usage of DiscNativePro (click for Performance Monitor)"));
+    perfButton.setTooltip(LanguageManager::trUtf8("Abrir Monitor de Rendimiento", "Open Performance Monitor"));
     settingsButton.setTooltip(LanguageManager::trUtf8("Preferencias", "Preferences"));
     fullscreenButton.setTooltip(LanguageManager::trUtf8("Pantalla Completa", "Fullscreen"));
     recButton.setTooltip(LanguageManager::trUtf8("Grabar Sesión (⌘R / Ctrl+R)", "Record Session (⌘R / Ctrl+R)"));
@@ -373,6 +397,8 @@ void TopBarComponent::resized()
     fullscreenButton.setBounds(area.removeFromRight(32).reduced(0, 2));
     area.removeFromRight(4);
     settingsButton.setBounds(area.removeFromRight(32).reduced(0, 2));
+    area.removeFromRight(4);
+    perfButton.setBounds(area.removeFromRight(62).reduced(0, 2));
     area.removeFromRight(6);
     clockLabel.setBounds(area.removeFromRight(80).reduced(0, 3));
     area.removeFromRight(6);

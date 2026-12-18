@@ -59,6 +59,11 @@ public:
 
     // Synchronous search (safe to call on background thread)
     static std::vector<YouTubeSearchResult> search(const juce::String& query);
+    static std::vector<YouTubeSearchResult> searchPublic(const juce::String& query);
+
+    // Busca el mejor tema para Radio IA / Auto-DJ filtrando duración [120s, 420s]
+    // y descartando directos/sets largos/#shorts. Seguro para hilo de fondo.
+    static YouTubeSearchResult searchRadioTrack(const juce::String& artist, const juce::String& title);
 
     // Asynchronous search (triggers onComplete on Message Thread)
     static void searchAsync(const juce::String& query,
@@ -87,7 +92,6 @@ public:
     static void prefetchAudienceSignals(const juce::String& videoId);
 
 private:
-    static std::vector<YouTubeSearchResult> searchPublic(const juce::String& query);
     static std::vector<YouTubeSearchResult> searchOfficialApi(const juce::String& query, const juce::String& apiKey);
 
     static juce::File getSettingsFile();

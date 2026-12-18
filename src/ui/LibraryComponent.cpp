@@ -13,6 +13,7 @@
 #include "../services/FolderCacheStore.h"
 #include "../services/StemSeparationService.h"
 #include "../services/PlaylistStore.h"
+#include "../services/PerfMonitor.h"
 #include "../audio/AudioEngine.h"
 #include "../audio/SampleTrackGenerator.h"
 #include "../audio/BeatDetector.h"
@@ -1381,6 +1382,12 @@ public:
         notify();
     }
 
+    int getPendingCount() const
+    {
+        const juce::ScopedLock sl(queueLock);
+        return static_cast<int>(pendingFiles.size());
+    }
+
     void run() override
     {
         while (!threadShouldExit())
@@ -1669,6 +1676,10 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     };
     youtubeView->onOpenSettings = [this]() {
         if (onOpenSettings) onOpenSettings(5);
+    };
+    youtubeView->onAddTracksToAutomix = [this](const std::vector<TrackItem>& ytLocalItems) {
+        if (!ytLocalItems.empty())
+            addToAutomixQueue(ytLocalItems);
     };
     addChildComponent(*youtubeView);
 
@@ -3065,6 +3076,8 @@ void LibraryComponent::updateActiveTrackContext(const CurrentTrackContext& ctx)
         }
         aiMatchView->updateActiveTrack(enriched);
     }
+    if (youtubeView != nullptr)
+        youtubeView->setActiveTrackContext(ctx);
 }
 
 void LibraryComponent::filterTracks(const juce::String& query)
@@ -3253,6 +3266,7 @@ void LibraryComponent::paintRowBackground(juce::Graphics& g, int rowNumber, int 
 
 void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool /*rowIsSelected*/)
 {
+    PERF_SCOPE(PerfMetricId::LibraryTablePaint);
     if (rowNumber < 0 || rowNumber >= (int)filteredTracks.size())
         return;
 
@@ -4139,7 +4153,42 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
                 }
             }
         }
-        // 3. Fallback: if it's a valid local file dropped
+        // 3. Fallback: if it's a cached YouTube drag ("yt:<id>\t...") or valid local file dropped
+        if (!found && trimmed.startsWith("yt:"))
+        {
+            juce::StringArray cols;
+            cols.addTokens(trimmed.substring(3), "\t", "");
+            const juce::String vid = cols.size() > 0 ? cols[0].trim() : juce::String();
+            const juce::String ytTitle = cols.size() > 1 ? cols[1].trim() : juce::String();
+            const juce::String ytArtist = cols.size() > 2 ? cols[2].trim() : juce::String();
+            const juce::File cachedYt = YouTubeAudioDownloader::getInstance().getCachedAudioFile(vid);
+            if (cachedYt.existsAsFile())
+            {
+                TrackItem ti;
+                ti.id = juce::String(juce::Random::getSystemRandom().nextInt());
+                ti.file = cachedYt;
+                ti.title = ytTitle.isNotEmpty() ? ytTitle : cachedYt.getFileNameWithoutExtension();
+                ti.artist = ytArtist.isNotEmpty() ? ytArtist : "YouTube";
+                ti.album = "YouTube Cache";
+                ti.bpm = 0.0;
+                ti.key = "--";
+                CachedTrackMetadata meta;
+                if (LibraryCacheManager::getInstance().getTrack(cachedYt, meta))
+                {
+                    if (meta.bpm >= 40.0) ti.bpm = meta.bpm;
+                    if (meta.key.isNotEmpty()) ti.key = meta.key;
+                    if (meta.duration > 0.0) ti.duration = meta.duration;
+                }
+                if (ti.duration <= 0.0)
+                {
+                    if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(cachedYt)))
+                        ti.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
+                }
+                if (ti.duration <= 0.0 || ti.duration >= 60.0)
+                    tracksToAdd.push_back(std::move(ti));
+                found = true;
+            }
+        }
         if (!found)
         {
             juce::File f(trimmed);
@@ -5031,5 +5080,17 @@ void LibraryComponent::updateAnalyzeProgress(int done, int remaining)
                                  + juce::String(done) + LanguageManager::trUtf8(" pistas)", " tracks)"),
                                  juce::dontSendNotification);
     }
+}
+
+int LibraryComponent::getBackgroundQueueCount() const
+{
+    int count = 0;
+    if (bpmScanner != nullptr)
+        count += bpmScanner->getPendingCount();
+    if (isFolderSyncing)
+        ++count;
+    if (automixPrepThread != nullptr && automixPrepThread->isThreadRunning())
+        ++count;
+    return count;
 }
 

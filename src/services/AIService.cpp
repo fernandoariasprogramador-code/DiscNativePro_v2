@@ -2,6 +2,7 @@
 #include "YouTubeService.h"
 #include "SecretStore.h"
 #include "LanguageManager.h"
+#include "PerfMonitor.h"
 #include "../audio/AudioEngine.h"
 #include <juce_events/juce_events.h>
 #include <algorithm>
@@ -1124,8 +1125,10 @@ bool AIService::executeChatRequest(AIProvider provider,
                                      int maxTokens,
                                      juce::String& outRawResponse,
                                      juce::String& outError,
-                                     int& outStatusCode)
+                                     int& outStatusCode,
+                                     bool expectJsonArray)
 {
+    PERF_SCOPE(PerfMetricId::AiServiceRequest);
     outRawResponse = {};
     outError = {};
     outStatusCode = 0;
@@ -1179,13 +1182,13 @@ bool AIService::executeChatRequest(AIProvider provider,
     {
         endpoint = "https://api.openai.com/v1/chat/completions";
         extraHeaders = "Authorization: Bearer " + apiKey;
-        populateOpenAIChatPayload(true, 0.0);
+        populateOpenAIChatPayload(!expectJsonArray, expectJsonArray ? 0.25 : 0.0);
     }
     else if (provider == AIProvider::DeepSeek)
     {
         endpoint = "https://api.deepseek.com/chat/completions";
         extraHeaders = "Authorization: Bearer " + apiKey;
-        populateOpenAIChatPayload(true, 0.0);
+        populateOpenAIChatPayload(!expectJsonArray, expectJsonArray ? 0.25 : 0.0);
     }
     else if (provider == AIProvider::Claude)
     {
@@ -2172,4 +2175,478 @@ void AIService::resolveLocalMatches(std::vector<AIRecommendation>& recs,
             }
         }
     }
+}
+
+namespace
+{
+juce::String stripDiacriticsLower(const juce::String& input)
+{
+    static const struct { const char* from; const char* to; } map[] = {
+        { "á", "a" }, { "à", "a" }, { "ä", "a" }, { "â", "a" },
+        { "é", "e" }, { "è", "e" }, { "ë", "e" }, { "ê", "e" },
+        { "í", "i" }, { "ì", "i" }, { "ï", "i" }, { "î", "i" },
+        { "ó", "o" }, { "ò", "o" }, { "ö", "o" }, { "ô", "o" },
+        { "ú", "u" }, { "ù", "u" }, { "ü", "u" }, { "û", "u" },
+        { "ñ", "n" }, { "ç", "c" }
+    };
+    auto s = input.toLowerCase().trim();
+    for (const auto& p : map)
+        s = s.replace(juce::String::fromUTF8(p.from), p.to);
+    return s;
+}
+
+bool extractEnvelopeTextContent(const juce::String& rawJson,
+                                  juce::String& outText,
+                                  bool& outTruncated,
+                                  juce::String& outError)
+{
+    outText.clear();
+    outTruncated = false;
+
+    auto parsed = juce::JSON::parse(rawJson);
+    if (parsed.isArray())
+    {
+        outText = rawJson;
+        return true;
+    }
+    if (!parsed.isObject())
+    {
+        outError = LanguageManager::trUtf8("Respuesta no válida del servidor de IA.",
+                                           "Invalid response from AI server.");
+        return false;
+    }
+
+    if (parsed.hasProperty("candidates"))
+    {
+        auto candidates = parsed["candidates"];
+        if (candidates.isArray() && candidates.size() > 0)
+        {
+            auto first = candidates[0];
+            if (first["finishReason"].toString().toUpperCase() == "MAX_TOKENS")
+                outTruncated = true;
+            if (first.hasProperty("content") && first["content"].hasProperty("parts"))
+            {
+                auto parts = first["content"]["parts"];
+                if (parts.isArray())
+                {
+                    for (int p = 0; p < parts.size(); ++p)
+                        outText += parts[p]["text"].toString();
+                }
+            }
+        }
+    }
+    else if (parsed.hasProperty("choices"))
+    {
+        auto choices = parsed["choices"];
+        if (choices.isArray() && choices.size() > 0)
+        {
+            auto first = choices[0];
+            if (first["finish_reason"].toString().toLowerCase() == "length")
+                outTruncated = true;
+            if (first.hasProperty("message") && first["message"].hasProperty("content"))
+                outText = first["message"]["content"].toString();
+        }
+    }
+    else if (parsed.hasProperty("content"))
+    {
+        auto content = parsed["content"];
+        if (content.isArray())
+        {
+            for (int c = 0; c < content.size(); ++c)
+            {
+                if (content[c]["type"].toString() == "text" || content[c].hasProperty("text"))
+                    outText += content[c]["text"].toString();
+            }
+        }
+        if (parsed["stop_reason"].toString().toLowerCase() == "max_tokens")
+            outTruncated = true;
+    }
+    else if (parsed.hasProperty("recommendations") || parsed.hasProperty("tracks") || parsed.hasProperty("playlist"))
+    {
+        outText = rawJson;
+    }
+
+    if (outText.isEmpty())
+    {
+        if (parsed.hasProperty("error"))
+        {
+            const auto& errProp = parsed["error"];
+            if (errProp.isString())
+                outError = errProp.toString();
+            else if (errProp.isObject())
+                outError = errProp["message"].toString();
+        }
+        if (outError.isEmpty())
+        {
+            outError = LanguageManager::trUtf8("No se pudo interpretar el contenido generado por la IA.",
+                                               "Could not interpret the AI-generated content.");
+        }
+        return false;
+    }
+    return true;
+}
+
+juce::String buildRadioPlaylistPrompt(const juce::String& userRequestText,
+                                      const CurrentTrackContext& seed,
+                                      int targetCount)
+{
+    juce::String prompt;
+    prompt << juce::String::fromUTF8(
+        "Actúa como un DJ profesional programador de sets en vivo y radio continua.\n");
+
+    if (userRequestText.trim().isNotEmpty())
+    {
+        prompt << juce::String::fromUTF8("PEDIDO EN VIVO DEL DJ: \"") << userRequestText.trim() << "\"\n";
+        prompt << juce::String::fromUTF8(
+            "Reglas para el pedido:\n"
+            "- TOLERANCIA ORTOGRÁFICA: interpreta y corrige automáticamente nombres de artistas, canciones o géneros mal escritos "
+            "(ej: 'daddy yankye' -> 'Daddy Yankee', 'wising' -> 'Wisin', 'carol g' -> 'Karol G', 'regeton' -> 'Reggaeton').\n"
+            "- REPARTO EQUILIBRADO Y HITS: si el pedido menciona varios artistas, reparte las ")
+               << juce::String(targetCount)
+               << juce::String::fromUTF8(" canciones de forma equilibrada entre ellos, priorizando sus éxitos más conocidos, escuchados y bailables de pista.\n");
+    }
+    else
+    {
+        prompt << juce::String::fromUTF8(
+            "MODO RADIO IA (semilla actual): genera una continuación coherente del set actual sin pedido manual.\n");
+    }
+
+    if (seed.title.isNotEmpty() || seed.artist.isNotEmpty() || seed.bpm > 0.0)
+    {
+        prompt << juce::String::fromUTF8("PISTA ACTIVA EN CABINA (anclaje de mezcla):\n");
+        if (seed.title.isNotEmpty())
+            prompt << "- Título: \"" << seed.title << "\"\n";
+        if (seed.artist.isNotEmpty())
+            prompt << "- Artista: \"" << seed.artist << "\"\n";
+        if (seed.bpm > 0.0)
+        {
+            const double lowBpm = seed.bpm * 0.91;
+            const double highBpm = seed.bpm * 1.09;
+            prompt << "- BPM activo real: " << juce::String(seed.bpm, 1)
+                   << juce::String::fromUTF8(" -> PRIORIZA canciones cuyo tempo real esté dentro de ±8-10% (aprox. ")
+                   << juce::String(lowBpm, 0) << "-" << juce::String(highBpm, 0)
+                   << juce::String::fromUTF8(" BPM) y mantén coherencia de energía y vibra de pista (evita baladas lentas o saltos bruscos).\n");
+        }
+        if (seed.key.isNotEmpty() && seed.key != "--" && seed.key != "YT")
+            prompt << "- Tonalidad Camelot activa: " << seed.key << " (prioriza compatibilidad armónica cuando sea posible).\n";
+    }
+
+    if (seed.audienceAlsoPlays.size() > 0)
+    {
+        prompt << juce::String::fromUTF8("- Co-ocurrencias reales de audiencia: ");
+        const int maxRel = std::min(seed.audienceAlsoPlays.size(), 8);
+        for (int i = 0; i < maxRel; ++i)
+        {
+            if (i > 0) prompt << " | ";
+            prompt << "\"" << seed.audienceAlsoPlays[i] << "\"";
+        }
+        prompt << "\n";
+    }
+
+    if (seed.recentTracks.size() > 0)
+    {
+        prompt << juce::String::fromUTF8("- HISTORIAL RECIENTE (PROHIBIDO repetir estas canciones): ");
+        const int maxRecent = std::min(seed.recentTracks.size(), 15);
+        for (int i = 0; i < maxRecent; ++i)
+        {
+            if (i > 0) prompt << " | ";
+            prompt << "\"" << seed.recentTracks[i] << "\"";
+        }
+        prompt << "\n";
+    }
+
+    prompt << juce::String::fromUTF8("\nCANTIDAD EXACTA REQUERIDA: ") << juce::String(targetCount) << " canciones.\n";
+    prompt << juce::String::fromUTF8(
+        "GÉNERO NORMALIZADO OBLIGATORIO: el campo \"genre\" DEBE ser EXACTAMENTE uno de estos valores:\n"
+        "\"House\", \"Tech House\", \"Reggaeton\", \"Cumbia\", \"Cachengue\", \"Pop\", \"Hip-Hop\", \"Electronica\", \"Rock\", \"80s-90s\", \"Otros\".\n\n"
+        "FORMATO DE SALIDA ESTRICTO:\n"
+        "Devuelve ÚNICAMENTE un array JSON válido (sin markdown, sin ``` y sin texto antes ni después):\n"
+        "[\n"
+        "  {\"artist\": \"Daddy Yankee\", \"title\": \"Gasolina\", \"genre\": \"Reggaeton\"}\n"
+        "]\n");
+    return prompt;
+}
+} // namespace
+
+juce::String AIService::normalizeRadioGenre(const juce::String& rawGenre)
+{
+    const auto g = stripDiacriticsLower(rawGenre);
+    if (g.isEmpty())
+        return "Otros";
+
+    if (g == "tech house" || g == "techhouse" || g.contains("tech house") || g.contains("latin tech") || g.contains("minimal tech"))
+        return "Tech House";
+    if (g == "house" || g.contains("afro house") || g.contains("deep house") || g.contains("progressive house")
+        || g.contains("funky house") || g.contains("piano house") || g.contains("tropical house") || g.contains("house"))
+        return "House";
+    if (g == "reggaeton" || g.contains("reggaeton") || g.contains("regueton") || g.contains("perreo")
+        || g.contains("dembow") || g.contains("urbano") || g.contains("latin urban"))
+        return "Reggaeton";
+    if (g == "cumbia" || g.contains("cumbia"))
+        return "Cumbia";
+    if (g == "cachengue" || g.contains("cachengue") || g.contains("rkt") || g.contains("turreo")
+        || g.contains("cuarteto") || g.contains("guaracha") || g.contains("fiesta"))
+        return "Cachengue";
+    if (g == "hip-hop" || g.contains("hip-hop") || g.contains("hip hop") || g.contains("rap") || g.contains("trap"))
+        return "Hip-Hop";
+    if (g == "electronica" || g.contains("electron") || g.contains("edm") || g.contains("techno")
+        || g.contains("trance") || g.contains("electro") || g.contains("dance") || g.contains("dubstep") || g.contains("drum"))
+        return "Electronica";
+    if (g == "80s-90s" || g.contains("80s") || g.contains("90s") || g.contains("retro") || g.contains("disco") || g.contains("classic"))
+        return "80s-90s";
+    if (g == "rock" || g.contains("rock") || g.contains("indie") || g.contains("punk") || g.contains("metal"))
+        return "Rock";
+    if (g == "pop" || g.contains("pop") || g.contains("synth") || g.contains("latino"))
+        return "Pop";
+
+    return "Otros";
+}
+
+std::vector<RadioPlaylistCandidate> AIService::parseRadioPlaylistJson(const juce::String& rawText,
+                                                                      juce::String& outError)
+{
+    std::vector<RadioPlaylistCandidate> list;
+    juce::String cleanText = rawText.trim();
+    if (cleanText.startsWith("```json"))
+    {
+        cleanText = cleanText.substring(7);
+        if (cleanText.endsWith("```"))
+            cleanText = cleanText.dropLastCharacters(3).trim();
+    }
+    else if (cleanText.startsWith("```"))
+    {
+        cleanText = cleanText.substring(3);
+        if (cleanText.endsWith("```"))
+            cleanText = cleanText.dropLastCharacters(3).trim();
+    }
+    cleanText = cleanText.trim();
+
+    const int openBracket = cleanText.indexOf("[");
+    const int openBrace = cleanText.indexOf("{");
+    int start = -1;
+    juce::String closeCh;
+    if (openBracket >= 0 && (openBrace < 0 || openBracket < openBrace))
+    {
+        start = openBracket;
+        closeCh = "]";
+    }
+    else if (openBrace >= 0)
+    {
+        start = openBrace;
+        closeCh = "}";
+    }
+    if (start > 0)
+        cleanText = cleanText.substring(start).trim();
+    const int end = (start >= 0) ? cleanText.lastIndexOf(closeCh) : -1;
+    if (end > 0)
+        cleanText = cleanText.substring(0, end + 1).trim();
+
+    auto parsed = juce::JSON::parse(cleanText);
+    juce::var items;
+    if (parsed.isArray())
+        items = parsed;
+    else if (parsed.isObject())
+    {
+        if (parsed.hasProperty("tracks")) items = parsed["tracks"];
+        else if (parsed.hasProperty("playlist")) items = parsed["playlist"];
+        else if (parsed.hasProperty("recommendations")) items = parsed["recommendations"];
+    }
+
+    if (!items.isArray() || items.size() == 0)
+    {
+        outError = LanguageManager::trUtf8("Formato JSON de Radio IA no reconocido.",
+                                           "Unrecognized AI Radio JSON format.");
+        return list;
+    }
+
+    for (int i = 0; i < items.size(); ++i)
+    {
+        auto it = items[i];
+        if (!it.isObject())
+            continue;
+        RadioPlaylistCandidate c;
+        c.artist = it["artist"].toString().trim();
+        c.title = it["title"].toString().trim();
+        c.genre = normalizeRadioGenre(it["genre"].toString());
+        if (c.title.isNotEmpty() && c.artist.isNotEmpty())
+            list.push_back(std::move(c));
+    }
+
+    if (list.empty())
+    {
+        outError = LanguageManager::trUtf8("La lista de Radio IA está vacía.",
+                                           "AI Radio playlist is empty.");
+    }
+    return list;
+}
+
+void AIService::requestRadioPlaylistAsync(
+    const juce::String& userRequestText,
+    const CurrentTrackContext& activeDeckSeed,
+    int requestedCount,
+    std::function<void(const std::vector<RadioPlaylistCandidate>&, const juce::String&)> onComplete)
+{
+    const int targetCount = (requestedCount <= 0) ? 7 : juce::jlimit(1, 24, requestedCount);
+    const auto provider = getProvider();
+    const auto apiKey = getApiKey(provider);
+    const auto localEndpoint = getLocalEndpoint();
+    auto modelName = getModel(provider).trim();
+    if (!isValidModelName(modelName))
+        modelName = getDefaultModel(provider);
+
+    std::thread([userRequestText, activeDeckSeed, targetCount, provider, apiKey, modelName, localEndpoint, onComplete]() {
+        CurrentTrackContext enriched = activeDeckSeed;
+        if (userRequestText.trim().isEmpty() && enriched.videoId.isNotEmpty())
+        {
+            auto signals = YouTubeService::getAudienceSignals(enriched.videoId);
+            enriched.audienceAlsoPlays = signals.related;
+            enriched.videoTags = signals.tags;
+        }
+
+        std::vector<RadioPlaylistCandidate> candidates;
+        juce::String lastError;
+        const bool canCallLlm = (provider == AIProvider::Local) || apiKey.isNotEmpty();
+
+        if (canCallLlm)
+        {
+            bool apiError = false;
+            const auto basePrompt = buildRadioPlaylistPrompt(userRequestText, enriched, targetCount);
+            for (int attempt = 0; attempt < 2 && candidates.empty() && !apiError; ++attempt)
+            {
+                const auto promptText = (attempt == 0)
+                    ? basePrompt
+                    : (basePrompt + juce::String::fromUTF8("\nResponde SOLO el array JSON [{\"artist\":\"...\",\"title\":\"...\",\"genre\":\"...\"}], sin markdown."));
+                juce::String rawResponse;
+                int statusCode = 0;
+                if (!executeChatRequest(provider, apiKey, modelName, localEndpoint,
+                                        promptText, 1600, rawResponse, lastError, statusCode, true))
+                {
+                    break;
+                }
+
+                juce::String envelopeText;
+                bool truncated = false;
+                auto envelope = juce::JSON::parse(rawResponse);
+                apiError = envelope.isObject()
+                    && (envelope.hasProperty("error") || envelope["type"].toString() == "error" || statusCode >= 400);
+                if (!extractEnvelopeTextContent(rawResponse, envelopeText, truncated, lastError))
+                {
+                    if (apiError)
+                        break;
+                    continue;
+                }
+
+                candidates = parseRadioPlaylistJson(envelopeText, lastError);
+                if (candidates.empty() && truncated)
+                    lastError = LanguageManager::trUtf8("Respuesta truncada de IA.", "Truncated AI response.");
+            }
+        }
+        else
+        {
+            lastError = LanguageManager::trUtf8("Clave API de IA no configurada.", "AI API key not configured.");
+        }
+
+        // Fallback determinístico si no hay API key o falló la IA
+        if (candidates.empty())
+        {
+            const juce::String req = userRequestText.trim();
+            if (req.isNotEmpty())
+            {
+                juce::StringArray tokens;
+                tokens.addTokens(req, ",;/", "\"");
+                tokens.trim();
+                tokens.removeEmptyStrings();
+                if (tokens.isEmpty())
+                    tokens.add(req);
+
+                const auto inferredGenre = normalizeRadioGenre(req);
+                for (int i = 0; i < targetCount; ++i)
+                {
+                    const auto q = tokens[i % tokens.size()];
+                    const auto yt = YouTubeService::searchPublic(q + " official audio");
+                    for (const auto& r : yt)
+                    {
+                        if (r.durationSeconds < 120 || r.durationSeconds > 420)
+                            continue;
+                        if (isTrackInRecentHistory(r.title, r.artist, juce::File(), enriched.recentTracks))
+                            continue;
+                        bool dup = false;
+                        for (const auto& ex : candidates)
+                        {
+                            if (matchesLocalTrack(ex.title, ex.artist, juce::File(), r.title, r.artist))
+                            {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup)
+                            continue;
+                        RadioPlaylistCandidate c;
+                        c.artist = r.artist;
+                        c.title = r.title;
+                        c.genre = inferredGenre;
+                        candidates.push_back(std::move(c));
+                        break;
+                    }
+                }
+            }
+            else if (enriched.audienceAlsoPlays.size() > 0)
+            {
+                const auto inferredGenre = normalizeRadioGenre(enriched.folder);
+                for (const auto& rel : enriched.audienceAlsoPlays)
+                {
+                    if ((int)candidates.size() >= targetCount)
+                        break;
+                    auto parts = juce::StringArray::fromTokens(rel, "—-", "");
+                    RadioPlaylistCandidate c;
+                    if (parts.size() >= 2)
+                    {
+                        c.title = parts[0].trim();
+                        c.artist = parts[1].trim();
+                    }
+                    else
+                    {
+                        c.title = rel.trim();
+                        c.artist = enriched.artist.isNotEmpty() ? enriched.artist : "Various";
+                    }
+                    c.genre = inferredGenre;
+                    if (c.title.isNotEmpty() && !isTrackInRecentHistory(c.title, c.artist, juce::File(), enriched.recentTracks))
+                        candidates.push_back(std::move(c));
+                }
+            }
+            if (!candidates.empty())
+                lastError.clear();
+        }
+
+        // Filtrar historial reciente y deduplicar candidatos
+        if (!candidates.empty())
+        {
+            std::vector<RadioPlaylistCandidate> clean;
+            clean.reserve(candidates.size());
+            for (const auto& c : candidates)
+            {
+                if (enriched.recentTracks.size() > 0
+                    && isTrackInRecentHistory(c.title, c.artist, juce::File(), enriched.recentTracks))
+                    continue;
+                bool dup = false;
+                for (const auto& prev : clean)
+                {
+                    if (matchesLocalTrack(prev.title, prev.artist, juce::File(), c.title, c.artist))
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup)
+                    clean.push_back(c);
+            }
+            if (!clean.empty())
+                candidates = std::move(clean);
+        }
+
+        juce::MessageManager::callAsync([onComplete, candidates = std::move(candidates), lastError]() {
+            if (onComplete)
+                onComplete(candidates, lastError);
+        });
+    }).detach();
 }

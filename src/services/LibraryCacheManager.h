@@ -15,6 +15,7 @@ public:
     static LibraryCacheManager& getInstance();
 
     bool getTrack(const juce::File& file, CachedTrackMetadata& outMeta);
+    bool findTrackByYoutubeVideoId(const juce::String& videoId, juce::File& outFile, CachedTrackMetadata* outMeta = nullptr);
     void storeTrack(const juce::File& file, const CachedTrackMetadata& meta, bool autoSave = false);
     void updateBpmAndKey(const juce::File& file, double bpm, const juce::String& key, double duration = 0.0);
     void updateBeatAnalysis(const juce::File& file, double bpm, double firstBeatOffset,

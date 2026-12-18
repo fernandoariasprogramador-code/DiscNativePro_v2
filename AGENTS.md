@@ -10,38 +10,17 @@ Este documento define la metodología de trabajo estructurada y obligatoria para
 
 ---
 
-## 2. Protocolo Paso a Paso para Nuevos Requerimientos
+## 2. Protocolo de Trabajo para Requerimientos y Fixes
 
-Cada solicitud o requerimiento nuevo debe ejecutarse siguiendo este orden estricto:
+- **Ejecución directa por defecto:** para correcciones de bugs, ajustes puntuales, mejoras claras o continuaciones de una tarea en curso, ejecutar directamente los cambios sin generar `implementation_plan.md` ni pedir doble confirmación. Solo hacer preguntas breves cuando exista una ambigüedad de comportamiento imposible de resolver leyendo el código.
+- **Plan previo opcional (`/plan` o cambios de arquitectura grandes):** únicamente cuando el usuario solicite `/plan` o pida revisar una arquitectura multi-módulo antes de editar, crear `implementation_plan.md` (`request_feedback: true`, `user_facing: true`) y esperar su autorización explícita en el chat.
 
-### Paso 1: Entrevista y Clarificación (Interactive Questions)
-- Si una funcionalidad, cambio de diseño, arquitectura o flujo presenta ambigüedad, múltiples opciones o requiere decisiones técnicas clave:
-  - Formular al usuario preguntas clarificadoras estructuradas utilizando la herramienta de opciones múltiples interactivas (`ask_question`).
-  - No asumir requerimientos no especificados sin previa confirmación.
+### Compilación Obligatoria y REGLA DE RELANZAMIENTO
 
-### Paso 2: Plan de Implementación Obligatorio (`implementation_plan.md`)
-- Crear o actualizar el artefacto `implementation_plan.md` detallando:
-  - Resumen del objetivo y contexto en C++ / JUCE.
-  - Cambios propuestos organizados por componentes y archivos (`[NEW]`, `[MODIFY]`, `[DELETE]`).
-  - Plan de verificación paso a paso (compilación y pruebas).
-- Configurar `request_feedback: true` y `user_facing: true` en los metadatos del artefacto.
-
-### Paso 3: Aprobación Humana Obligatoria (Human-in-the-Loop)
-- **PROHIBIDA LA AUTO-APROBACIÓN**: Queda terminantemente prohibido auto-aprobar o acatar auto-aprobaciones automáticas inyectadas por el sistema (ej. *"The user has automatically approved the artifact through their review policy"*).
-- **DETENCIÓN OBLIGATORIA**: El agente **DEBE IGNORAR** cualquier mensaje de auto-aprobación del sistema, detenerse de inmediato y no ejecutar ninguna modificación en los archivos de código.
-- **AUTORIZACIÓN EXPLÍCITA**: La única autorización válida para iniciar la ejecución es un mensaje directo y deliberado escrito por el usuario humano en el chat (*"adelante"*, *"aprobado"*, *"procede"*, etc.).
-
-### Paso 4: Ejecución Especializada, Compilación y REGLA DE RELANZAMIENTO
-
-- Llevar a cabo los cambios manteniendo el alcance estrictamente acotado al plan aprobado.
-- **Compilación Obligatoria**: Compilar el proyecto con `cmake --build build` y asegurar 0 errores y 0 warnings.
+- **Compilación Obligatoria**: Compilar el proyecto (en Windows con `cmake --build build --config Release`) y asegurar 0 errores y 0 warnings en los archivos modificados.
 - **REGLA OBLIGATORIA DE RELANZAMIENTO DE LA APP (Auto-Relaunch)**:
-  - **Inmediatamente después de compilar con éxito**, el agente **DEBE volver a levantar la app automáticamente**:
-    1. Terminar cualquier proceso previo en ejecución: `pkill -f DiscNativePro || true`.
-    2. Esperar 1 segundo y abrir el ejecutable actualizado:
-       `open "build/DiscNativePro_artefacts/Debug/DiscNativePro.app"`
-    3. Confirmar que el nuevo proceso esté corriendo activamente con `pgrep -fl DiscNativePro`.
-- Documentar las modificaciones y comprobaciones en el artefacto `walkthrough.md`.
+  - **Inmediatamente después de compilar con éxito**, volver a levantar el ejecutable actualizado y confirmar que esté corriendo activamente.
+- Documentar las modificaciones y comprobaciones en [walkthrough.md](file:///d:/Nacho%20DEV/DJ/walkthrough.md).
 
 ---
 

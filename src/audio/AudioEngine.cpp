@@ -1,5 +1,6 @@
 #include "AudioEngine.h"
 #include "AutomixPhaseMath.h"
+#include "../services/PerfMonitor.h"
 #if JUCE_WINDOWS
 #include "MediaFoundationAudioFormat_win.h"
 #endif
@@ -244,6 +245,10 @@ AudioEngine::AudioEngine()
 
     // Curva de crossfader Automix IA (por defecto Club / Full-Center)
     djMixer.setAutomixCrossfaderCurve(getAutomixCrossfaderCurveSetting());
+
+    deck1.setRenderPerfMetric(PerfMetricId::Deck1Render);
+    deck2.setRenderPerfMetric(PerfMetricId::Deck2Render);
+    previewDeck.setRenderPerfMetric(PerfMetricId::Count); // no mezclar preview en stats de Deck 1/2
 }
 
 AudioEngine::~AudioEngine()
@@ -272,7 +277,9 @@ bool AudioEngine::openDefaultAudioDevice()
     if (!err.isEmpty() || !hasInputs)
     {
         if (!err.isEmpty())
+        {
             DBG("Audio device error (con entradas): " << err);
+        }
 
         deviceManager.closeAudioDevice();
         err = deviceManager.initialiseWithDefaultDevices(0, 4);
@@ -524,6 +531,8 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     if (outputChannelData == nullptr || numOutputChannels == 0 || numSamples <= 0)
         return;
 
+    PERF_SCOPE(PerfMetricId::AudioCallbackTotal);
+
     // Los IIR del EQ y el limiter dejan denormales en pasajes silenciosos; en x86
     // eso multiplica el coste de un bloque por 10-100x. Los filtros de color ya
     // hacen snapToZero, pero el resto del camino no.
@@ -537,9 +546,12 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     // 0. Auto-DJ Slam Cut atómico (mismo bloque: pausa A, arranca B y conmuta crossfader)
     processAtomicSlamCut();
 
-    // 0b. Controlador de fase (P3-bis): una sola evaluacion por bloque, sin allocs.
-    //     Escribe pitchBend (aditivo) o publica un seek; los decks ya lo consumen abajo.
-    processPhaseAlign();
+    // 0b. Controlador continuo de BPM + fase (P3-bis) y retorno suave pos-transición
+    const double blockDtSec = (currentSampleRate > 0.0)
+                                  ? (static_cast<double>(numSamples) / currentSampleRate)
+                                  : (512.0 / 44100.0);
+    processPhaseAlign(blockDtSec);
+    processPitchGlides(blockDtSec);
 
     const auto samplerTiming = [](const DeckPlayer& deck) {
         SamplerBank::DeckTiming timing;
@@ -595,7 +607,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     djMixer.setDeckBpm(1, static_cast<float>(deck2.getBpm()));
     djMixer.setDeckBeatPhase(0, deck1.getBeatPhase());
     djMixer.setDeckBeatPhase(1, deck2.getBeatPhase());
-    djMixer.process(deck1Buffer, deck2Buffer, masterBuffer, cueBuffer, numSamples);
+    {
+        PERF_SCOPE(PerfMetricId::DjMixerProcess);
+        djMixer.process(deck1Buffer, deck2Buffer, masterBuffer, cueBuffer, numSamples);
+    }
 
     // 2b. Sampler al master post-crossfader (entra a la grabación)
     samplerBank.process(masterBuffer, numSamples, currentSampleRate, samplerDecks);
@@ -613,7 +628,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     }
 
     // 2d. Limiter master (siempre activo): limita salida + grabación + emisión.
-    masterLimiter.process(masterBuffer, numSamples);
+    {
+        PERF_SCOPE(PerfMetricId::MasterLimiterProcess);
+        masterLimiter.process(masterBuffer, numSamples);
+    }
 
     // 3. Push to master recorder + broadcast (lock-free, zero allocation)
     audioRecorder.pushAudioBlock(masterBuffer, numSamples);
@@ -779,13 +797,19 @@ double AudioEngine::normalizeBpmTo(double bpm, double referenceBpm)
 {
     if (bpm <= 0.0 || referenceBpm <= 0.0)
         return bpm;
+
+    // Priorizar x1 dentro de rango DJ razonable (±12 %) antes de considerar x2 / ÷2 (nunca x4 / ÷4)
+    if (std::abs((bpm - referenceBpm) / referenceBpm) <= 0.12)
+        return bpm;
+
     double best = bpm;
     double bestDiff = std::abs(best - referenceBpm);
-    const double candidates[] = { bpm, bpm * 2.0, bpm / 2.0, bpm * 4.0, bpm / 4.0 };
-    for (double cand : candidates)
+    for (double factor : { 2.0, 0.5 })
     {
-        if (cand < 30.0 || cand > 300.0) continue;
-        double diff = std::abs(cand - referenceBpm);
+        const double cand = bpm * factor;
+        if (cand < 30.0 || cand > 300.0)
+            continue;
+        const double diff = std::abs(cand - referenceBpm);
         if (diff < bestDiff - 1e-9)
         {
             bestDiff = diff;
@@ -1081,7 +1105,10 @@ void AudioEngine::setCrossfader(float val, bool fromAutomix)
         automixManualXfOverride.store(true, std::memory_order_release);
     }
 
-    if (tempoBlendActive.load() && !automixPhaseLockActive.load(std::memory_order_acquire)
+    if (tempoBlendActive.load()
+        && !automixPhaseLockActive.load(std::memory_order_acquire)
+        && !automixTransitionActive.load(std::memory_order_acquire)
+        && !automixSessionActive.load(std::memory_order_acquire)
         && deck1.isLoaded() && deck2.isLoaded())
     {
         CrossfaderZone currentZone = (val <= -0.75f) ? CrossfaderZone::Deck1
@@ -1116,7 +1143,11 @@ void AudioEngine::setCrossfader(float val, bool fromAutomix)
 
 void AudioEngine::applyTempoBlend(float val)
 {
-    if (!tempoBlendActive.load() || automixPhaseLockActive.load(std::memory_order_acquire)) return;
+    if (!tempoBlendActive.load()
+        || automixPhaseLockActive.load(std::memory_order_acquire)
+        || automixTransitionActive.load(std::memory_order_acquire)
+        || automixSessionActive.load(std::memory_order_acquire))
+        return;
     if (!deck1.isLoaded() || !deck2.isLoaded()) return;
 
     double b1 = deck1.getOriginalBpm();
@@ -1177,8 +1208,12 @@ void AudioEngine::armAutomixPhaseLock(int masterDeckIndex, int slaveDeckIndex)
     const int safeMaster = (masterDeckIndex == 0) ? 0 : 1;
     const int safeSlave = (slaveDeckIndex == safeMaster) ? (safeMaster == 0 ? 1 : 0)
                                                          : (slaveDeckIndex == 0 ? 0 : 1);
+    cancelPitchGlide(0);
+    cancelPitchGlide(1);
     automixAppliedNudgeVal = 0.0f;
     automixSilentSeekCount = 0;
+    automixSilentSeekSettleBlocks = 0;
+    automixPhasePi.reset();
     automixMasterDeck.store(safeMaster, std::memory_order_release);
     automixSlaveDeck.store(safeSlave, std::memory_order_release);
     automixPhaseLockActive.store(true, std::memory_order_release);
@@ -1191,9 +1226,46 @@ void AudioEngine::disarmAutomixPhaseLock()
     automixMasterDeck.store(-1, std::memory_order_release);
     automixAppliedNudgeVal = 0.0f;
     automixSilentSeekCount = 0;
+    automixSilentSeekSettleBlocks = 0;
+    automixPhasePi.reset();
     // Solo liberar pitchBend en el entrante; nunca tocar el saliente
     if (slaveIdx == 0 || slaveIdx == 1)
         getDeck(slaveIdx).setPitchBend(0.0f);
+}
+
+void AudioEngine::startPitchGlideToZero(int deckIndex, float ratePercentPerSec)
+{
+    if (deckIndex != 0 && deckIndex != 1)
+        return;
+    // PROHIBIDO iniciar retorno mientras siga activo el lock o una transición Automix
+    if (automixPhaseLockActive.load(std::memory_order_acquire)
+        || automixTransitionActive.load(std::memory_order_acquire))
+        return;
+
+    const size_t idx = static_cast<size_t>(deckIndex);
+    auto& deck = getDeck(deckIndex);
+    if (!deck.isLoaded() || std::abs(deck.getPitchPercent()) <= 0.005f)
+    {
+        pitchGlideToZeroActive[idx].store(false, std::memory_order_release);
+        return;
+    }
+
+    pitchGlideRatePerSec[idx].store(juce::jlimit(0.1f, 5.0f, ratePercentPerSec), std::memory_order_relaxed);
+    pitchGlideToZeroActive[idx].store(true, std::memory_order_release);
+}
+
+void AudioEngine::cancelPitchGlide(int deckIndex)
+{
+    if (deckIndex != 0 && deckIndex != 1)
+        return;
+    pitchGlideToZeroActive[static_cast<size_t>(deckIndex)].store(false, std::memory_order_release);
+}
+
+bool AudioEngine::isPitchGlideActive(int deckIndex) const
+{
+    if (deckIndex != 0 && deckIndex != 1)
+        return false;
+    return pitchGlideToZeroActive[static_cast<size_t>(deckIndex)].load(std::memory_order_acquire);
 }
 
 void AudioEngine::armPhaseAlign(int masterDeckIndex, bool automixWithoutTempoBlend)
@@ -1295,10 +1367,48 @@ void AudioEngine::processAtomicSlamCut()
     slamCutCompleted.store(true, std::memory_order_release);
 }
 
-void AudioEngine::processPhaseAlign()
+void AudioEngine::processPitchGlides(double blockDtSec)
 {
+    if (automixPhaseLockActive.load(std::memory_order_acquire)
+        || automixTransitionActive.load(std::memory_order_acquire))
+        return;
+
+    for (int d = 0; d < 2; ++d)
+    {
+        const size_t idx = static_cast<size_t>(d);
+        if (!pitchGlideToZeroActive[idx].load(std::memory_order_acquire))
+            continue;
+
+        auto& deck = getDeck(d);
+        if (!deck.isLoaded())
+        {
+            pitchGlideToZeroActive[idx].store(false, std::memory_order_release);
+            continue;
+        }
+        if (!deck.isPlaying())
+            continue;
+
+        if (!deck.isKeylock())
+            deck.setKeylock(true);
+
+        const float curPct = deck.getPitchPercent();
+        const float rate = pitchGlideRatePerSec[idx].load(std::memory_order_relaxed);
+        const float nextPct = AutomixPhaseMath::stepPitchGlideTowardsZero(curPct, blockDtSec, rate);
+        deck.setPitchPercent(nextPct);
+        if (std::abs(nextPct) <= 0.002f)
+        {
+            deck.setPitchPercent(0.0f);
+            pitchGlideToZeroActive[idx].store(false, std::memory_order_release);
+        }
+    }
+}
+
+void AudioEngine::processPhaseAlign(double blockDtSec)
+{
+    PERF_SCOPE(PerfMetricId::PhaseAlignProcess);
+
     // --- Reglas 1-3 exclusivas de Automix IA: arranque t=0, Master/Slave fijo e inmutable,
-    //     sin umbrales de crossfader ni Idle, activo hasta que automixMasterDeck se pare. ---
+    //     seguimiento continuo de BPM en slave sin tocar master ni retornar hasta !master.isPlaying(). ---
     if (automixPhaseLockActive.load(std::memory_order_acquire))
     {
         const int masterIdx = automixMasterDeck.load(std::memory_order_acquire);
@@ -1320,6 +1430,8 @@ void AudioEngine::processPhaseAlign()
             automixSlaveDeck.store(-1, std::memory_order_release);
             automixAppliedNudgeVal = 0.0f;
             automixSilentSeekCount = 0;
+            automixSilentSeekSettleBlocks = 0;
+            automixPhasePi.reset();
             slaveDeck.setPitchBend(0.0f);
             return;
         }
@@ -1327,17 +1439,37 @@ void AudioEngine::processPhaseAlign()
         if (!slaveDeck.isLoaded() || !slaveDeck.isPlaying())
             return;
 
+        // Nunca deslizar a 0 % mientras siga activo el solapamiento Automix
+        cancelPitchGlide(masterIdx);
+        cancelPitchGlide(slaveIdx);
+
         if (masterDeck.isScratching() || slaveDeck.isScratching())
             return;
 
-        // Excepción: pitch clampeado o BPM faltante -> liberar bend sin forzar lock ni tocar saliente
-        if (slaveDeck.isPitchClamped() || masterDeck.getBpm() <= 0.0 || slaveDeck.getBpm() <= 0.0)
+        // Seguimiento continuo de BPM en B respecto al BPM efectivo actual de A (sin tocar jamás A)
+        const double masterBpmNow = masterDeck.getBpm();
+        const double slaveOrigNow = slaveDeck.getOriginalBpm();
+        if (masterBpmNow > 0.0 && slaveOrigNow > 0.0)
+        {
+            const float targetPitchPct = AutomixPhaseMath::computeTargetPitchPercent(
+                masterBpmNow, slaveOrigNow, slaveDeck.getPitchRange());
+            if (std::abs(targetPitchPct - slaveDeck.getPitchPercent()) > 0.001f)
+                slaveDeck.setPitchPercent(targetPitchPct);
+        }
+
+        // Excepción: pitch clampeado fuera de alcance real (> 2 BPM) o BPM faltante -> liberar bend sin tocar saliente
+        const double normMasterBpm = AutomixPhaseMath::normalizeMasterBpmForSlave(
+            masterBpmNow, slaveOrigNow, slaveDeck.getPitchRange());
+        const bool outOfReachClamp = slaveDeck.isPitchClamped()
+                                  && std::abs(slaveDeck.getBpm() - normMasterBpm) > 2.0;
+        if (outOfReachClamp || masterDeck.getBpm() <= 0.0 || slaveDeck.getBpm() <= 0.0)
         {
             if (std::abs(automixAppliedNudgeVal) > 1e-6f || std::abs(slaveDeck.getPitchBend()) > 1e-6f)
             {
                 slaveDeck.setPitchBend(0.0f);
                 automixAppliedNudgeVal = 0.0f;
             }
+            automixPhasePi.reset();
             return;
         }
 
@@ -1355,6 +1487,11 @@ void AudioEngine::processPhaseAlign()
         // Seek silencioso exacto mientras slaveDeck siga inaudible en el lado del master (PreAligning)
         const float xf = currentCrossfaderVal.load(std::memory_order_acquire);
         const bool slaveInaudible = (slaveIdx == 0) ? (xf >= phaseSilentXf) : (xf <= -phaseSilentXf);
+        if (slaveInaudible && automixSilentSeekSettleBlocks > 0)
+        {
+            --automixSilentSeekSettleBlocks;
+            return;
+        }
         if (slaveInaudible && errorAbs > AutomixPhaseMath::kAutomixSilentReanchorSec && automixSilentSeekCount < 6)
         {
             if (std::abs(automixAppliedNudgeVal) > 1e-7f)
@@ -1369,14 +1506,16 @@ void AudioEngine::processPhaseAlign()
                                                ? ((60.0 / slaveFileBpm) / beatInterval)
                                                : 1.0;
                 slaveDeck.seekRelative(deltaReal * scaleToFile, false);
+                automixSilentSeekSettleBlocks = 2;
+                automixPhasePi.reset();
             }
             ++automixSilentSeekCount;
             return;
         }
 
-        // Lazo continuo bloque a bloque hasta !masterDeck.isPlaying(), sin Idle ni inversión Master/Slave,
-        // con zona muerta + amortiguación suave cerca de 0 ms para evitar vibración.
-        const float nudge = AutomixPhaseMath::computePhaseNudge(error, beatInterval, true);
+        // Lazo PI continuo bloque a bloque hasta !masterDeck.isPlaying(), sin Idle ni inversión Master/Slave,
+        // con zona muerta fina (<= 1.2 ms) para mantener empate sin vibrar.
+        const float nudge = AutomixPhaseMath::computePhaseNudgePI(error, beatInterval, blockDtSec, automixPhasePi);
         if (std::abs(static_cast<double>(nudge) - static_cast<double>(automixAppliedNudgeVal)) > 1e-7
             || std::abs(static_cast<double>(slaveDeck.getPitchBend()) - static_cast<double>(nudge)) > 1e-6)
         {

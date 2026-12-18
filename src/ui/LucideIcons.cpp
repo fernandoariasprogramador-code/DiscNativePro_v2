@@ -595,6 +595,18 @@ juce::Path LucideIcons::getPath(IconType icon)
             p.closeSubPath();
             break;
         }
+
+        case IconType::Activity:
+        {
+            // Onda de actividad / pulso de rendimiento ("activity" de Lucide)
+            p.startNewSubPath(2.0f, 12.0f);
+            p.lineTo(6.0f, 12.0f);
+            p.lineTo(9.0f, 3.0f);
+            p.lineTo(15.0f, 21.0f);
+            p.lineTo(18.0f, 12.0f);
+            p.lineTo(22.0f, 12.0f);
+            break;
+        }
     }
 
     return p;

@@ -12,6 +12,7 @@
 #include "TrackSection.h"
 #include "TrackStructureAnalyzer.h"
 #include "KeyDetector.h"
+#include "../services/PerfMonitor.h"
 
 class StretchAdapter; // PIMPL: signalsmith-stretch (pesado) no contamina los TUs que incluyen esto
 class TwoStemEngine;  // P25: motor 2-stem (declaración adelantada, PIMPL igual)
@@ -29,6 +30,10 @@ public:
     void prepareToPlay(int samplesPerBlockExpected, double sampleRate) override;
     void releaseResources() override;
     void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override;
+
+    void setRenderPerfMetric(PerfMetricId id) noexcept { renderPerfMetric = id; }
+    size_t getStems4RamBytes() const noexcept { return stems4RamBytes.load(std::memory_order_relaxed); }
+    size_t getStems2RamBytes() const noexcept { return stems2RamBytes.load(std::memory_order_relaxed); }
 
     // Transport controls
     void play();
@@ -547,6 +552,9 @@ private:
     std::atomic<bool> stems2ModelOk { false };
     std::atomic<bool> stems4ModelOk { false };
     std::atomic<bool> autoActivate4StemOnReady { false };
+    PerfMetricId renderPerfMetric { PerfMetricId::Deck1Render };
+    std::atomic<size_t> stems4RamBytes { 0 };
+    std::atomic<size_t> stems2RamBytes { 0 };
 
     bool startStems2FromCursor(bool persistCache = true);
     void stopStems2Worker();

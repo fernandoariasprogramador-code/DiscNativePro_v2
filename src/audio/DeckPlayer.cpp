@@ -439,6 +439,7 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         stemsReady.store(false);
         for (auto& b : stemBuffers)
             b.setSize(2, 0, false, false, true);
+        stems4RamBytes.store(0, std::memory_order_relaxed);
 
         // P25: el streaming 2-stem de la pista anterior también fuera.
         stems2Active.store(false);
@@ -452,6 +453,7 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         autoActivate4StemOnReady.store(false);
         for (auto& b : stems2CacheBuf)
             b.setSize(2, 0, false, false, true);
+        stems2RamBytes.store(0, std::memory_order_relaxed);
 
         loaded.store(true);
     }
@@ -921,6 +923,8 @@ void DeckPlayer::releaseResources()
 
 void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill)
 {
+    PERF_SCOPE(renderPerfMetric);
+
     if (!loaded.load() || externalAudioActive.load())
     {
         bufferToFill.clearActiveBufferRegion();
@@ -1833,11 +1837,16 @@ void DeckPlayer::startStemsLoad(const juce::String& dir, int generation)
         publishIfCurrent(shared, generation, [this, local = std::move(bufs), srs,
                                              vocal = std::move(vocalEnv)]() mutable
         {
+            size_t totalBytes = 0;
             for (int s = 0; s < 4; ++s)
             {
                 stemBuffers[s] = std::move(local[(size_t)s]);
                 stemSampleRate[s] = srs[(size_t)s];
+                totalBytes += static_cast<size_t>(stemBuffers[s].getNumChannels())
+                            * static_cast<size_t>(stemBuffers[s].getNumSamples())
+                            * sizeof(float);
             }
+            stems4RamBytes.store(totalBytes, std::memory_order_relaxed);
             stemsInRam.store(true);
             publishVocalActivity(std::move(vocal));
         });
@@ -1941,6 +1950,14 @@ bool DeckPlayer::loadStems2Cache(const juce::File& cacheDir)
         publishVocalActivity(vocalActivityFromBuffer(stems2CacheBuf[0]));
 
     stems2Cached.store(true); // publicado al final: el callback ve buffers completos
+    {
+        size_t totalBytes = 0;
+        for (const auto& b : stems2CacheBuf)
+            totalBytes += static_cast<size_t>(b.getNumChannels())
+                        * static_cast<size_t>(b.getNumSamples())
+                        * sizeof(float);
+        stems2RamBytes.store(totalBytes, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -2032,6 +2049,12 @@ bool DeckPlayer::startStems2FromCursor(bool persistCache)
         s2WriteEnd44.store(start44);
         stems2Covered.store(false);
         stems2Engaged.store(true);
+        size_t ringBytes = 0;
+        for (const auto& r : stems2Ring)
+            ringBytes += static_cast<size_t>(r.getNumChannels())
+                       * static_cast<size_t>(r.getNumSamples())
+                       * sizeof(float);
+        stems2RamBytes.store(ringBytes, std::memory_order_relaxed);
     }
 
     startStems2Stream(std::move(sepReader), currentFile, start44,
@@ -2061,8 +2084,11 @@ void DeckPlayer::stopStems2Worker()
         stems2Engaged.store(false);
         stems2Covered.store(false);
         if (drained)
+        {
             for (auto& ring : stems2Ring)
                 ring.setSize(2, 0, false, false, true);
+            stems2RamBytes.store(0, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -2171,6 +2197,7 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
     auto shared = analysis;
     stems2Pool.addJob([this, shared, reader, audioFile, startOrigin44, generation, abortSeq, persistCache]() mutable
     {
+        PERF_SCOPE(PerfMetricId::TwoStemWorker);
         auto isCurrent = [&shared, generation, abortSeq, this]()
         {
             return shared->alive.load() && shared->generation.load() == generation

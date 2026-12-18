@@ -1,3 +1,28 @@
+# Walkthrough — Base Limpia `c4f2cc7` + Radio IA Contenida en `YouTubeLibraryView` + `PerfMonitor` (2026-12-18)
+
+## Objetivo
+Revertir el proyecto limpiamente al commit `c4f2cc7` (con el motor Automix local y de carpeta activa intacto), re-aplicar el **Monitor de Rendimiento (`PerfMonitor` / `PerfMonitorComponent`)** y las optimizaciones de `KeyDetector` / `ScrollingWaveform`, e implementar **Radio IA de YouTube exclusivamente dentro de `YouTubeLibraryView`** (descarga a carpeta temporal sin modificar la cola ni la lógica de Automix).
+
+## Cambios Realizados
+
+### 1. Reversión limpia a `c4f2cc7` para Automix Local / Carpeta / Deck
+- Restaurados a `c4f2cc7` sin alteraciones: `AutomixTransitionEngine`, `AutomixTransitionPlan`, `DeckComponent`, `CenterColumnComponent`, `MixerComponent`, `Ddj200ConsoleComponent`, `AiMixControlPanel`, `FolderTreeComponent`, la lógica de cola/carpeta de `LibraryComponent` y la orquestación Automix de `MainComponent`.
+
+### 2. Monitor de Rendimiento (`PerfMonitor`) y Optimizaciones DSP / UI
+- [PerfMonitor.h](file:///d:/Nacho%20DEV/DJ/src/services/PerfMonitor.h), [PerfMonitor.cpp](file:///d:/Nacho%20DEV/DJ/src/services/PerfMonitor.cpp), [PerfMonitorComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.h), [PerfMonitorComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.cpp), [TopBarComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/TopBarComponent.h) / [TopBarComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/TopBarComponent.cpp): botón `PERF`, `ramLabel` clickeable y ventana flotante no modal a 2 Hz (`OK X.X%`, CPU proceso, RAM RSS + Stems, colas, `Reiniciar picos` y `Copiar reporte`).
+- [KeyDetector.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/KeyDetector.cpp): lectura secuencial única por bloques en memoria (`monoSamples`) para eliminar ~1.300 seeks aleatorios por pista.
+- [ScrollingWaveform.h](file:///d:/Nacho%20DEV/DJ/src/ui/ScrollingWaveform.h) / [ScrollingWaveform.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ScrollingWaveform.cpp): agrupación por bandas mediante `juce::RectangleList<float>::fillRectList`.
+
+### 3. Radio IA y Carpeta Temporal Contenidos en `YouTubeLibraryView`
+- [YouTubeLibraryView.h](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.h) / [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp): barra compacta de **Radio IA** (`radioPromptBox`, selector `3/5/10/20`, botón **`Radio IA`**) que consulta [AIService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/AIService.cpp), resuelve con `YouTubeService::searchRadioTrack(...)` en [YouTubeService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.cpp), muestra los temas en la tabla de YouTube y los descarga en segundo plano a la carpeta caché temporal (`YouTubeAudioDownloader::downloadAudioAsync(..., cacheOnly = true)`).
+- Opción de **guardar en disco por género** (`Descargas/AI_Radio/<Género>/`) al pulsar un ítem en `Listo`, y carga manual opcional a bandejas (`1`/`2`) o **`+ Automix`** / drag-and-drop desde `YouTubeLibraryView` hacia [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) como archivos locales desde la caché temporal.
+
+## Verificación
+- **Compilación Release:** `cmake --build build --config Release` -> **0 errores y 0 warnings** en los archivos tocados/nuevos.
+- **Tests (`autodj_test.exe`):** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+
+---
+
 # Walkthrough — Renombrado visible DiscPro → DiscNativePro
 
 ## Objetivo
@@ -6321,3 +6346,57 @@ el medido con S3 (0.8 % / ~20 MB).
   entrada «Acceso denegado / separaciones que no aparecen» con la ruta vieja y la migración.
 - `README.md`: mismos cambios en los bullets de Stems, con la línea «Desde v1.6.1».
 - `CMakeLists.txt`: `project(... VERSION 1.6.1)` y el comentario de P70.
+
+
+---
+
+## Fix Automix: Preservación estricta del plato saliente (`outDeck`) + Re-planificación ante BPM/offset asíncrono y settle de alineación silenciosa
+
+### Causa raíz identificada
+1. **`AutomixTransitionEngine` no observaba el BPM/offset del plato en reproducción (`outDeck`)**: en `State::MonitoringOutDeck`, solo se vigilaban `lastInBpmObserved` y `lastInStructureObserved` de `deckB`. Con `BeatDetector::version = 2` (análisis asíncrono cuando la pista aún no tiene caché v2), si Automix arrancaba mientras `outDeck` (`deckA`) aún mostraba `120.0 BPM` iniciales y luego publicaba su BPM real, `deckB` quedaba bloqueado en el pitch calculado contra `120.0 BPM`.
+2. **`AudioEngine::applyTempoBlend` y `setCrossfader`**: si `tempoBlendActive` estaba activo en configuración o sesión, solo se bloqueaba con `!automixPhaseLockActive`, pudiendo modificar ambos decks (`deck1`/`deck2`) antes del lock o durante transiciones sin lock (`forceCut`/`SlamCut`).
+3. **Alineación silenciosa en `PreAligning` sin settle**: `automixSilentSeekCount` (< 6) podía consumir los re-anclajes en callbacks consecutivos antes de que `applyPendingSeek()` y `StretchAdapter::reanchorWithPreRoll` aplicaran el seek pendiente.
+
+### Cambios realizados
+- **[AutomixTransitionEngine.h](file:///d:/Nacho%20DEV/DJ/src/audio/AutomixTransitionEngine.h)** y **[AutomixTransitionEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AutomixTransitionEngine.cpp)**:
+  - Monitoreo continuo de `outDeck` (`lastOutBpmObserved`, `lastOutOffsetObserved`, `lastOutStructureObserved`) además de `inDeck` (`lastInBpmObserved`, `lastInOffsetObserved`, `lastInStructureObserved`) durante `MonitoringOutDeck`.
+  - Cuando cambia cualquiera de esos valores (incluyendo análisis asíncrono o edición de grid), se re-ejecuta `refreshPlanForMonitoring()` actualizando **únicamente** `deckB` (`setKeylock(true)` y `setPitchPercent`) hacia el BPM más cercano sin tocar jamás `deckA` (`outDeck`).
+  - Activación de `audioEngine.setAutomixSessionActive(true)` al monitorear y liberación al detener/finalizar.
+- **[AudioEngine.h](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.h)** y **[AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp)**:
+  - Bloqueo explícito de `applyTempoBlend` y del auto-armado de `TempoBlend` en `setCrossfader` mientras `automixSessionActive` o `automixTransitionActive` estén activos, impidiendo cualquier modificación del plato saliente.
+  - Incorporado `automixSilentSeekSettleBlocks` (espera de 2 bloques de audio tras cada `seekRelative` en `PreAligning`) para medir la fase recién estabilizada en `processPhaseAlign`.
+- **[autodj_test.cpp](file:///d:/Nacho%20DEV/DJ/tools/autodj_test/autodj_test.cpp)**:
+  - Agregados casos `AutomixRule` (entrante más lento `122 -> 128`, más rápido `134 -> 128`, half-time `66*2=132 -> 128`, double-time `176/2=88 -> 92`, verificando `deckAPitchPercent == 0.0f` siempre) y tests de `PerfMonitor`.
+
+### Verificación
+- **Build Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: 0 errores y 0 warnings en todos los archivos modificados.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+- **Cache del proyecto**: sincronizada con `python .agents/scripts/update_cache.py --incremental`.
+
+
+---
+
+## Control continuo de BPM + Fase durante toda la transición Automix IA
+
+### Diagnóstico raíz encontrado en el código
+1. **`pitchPercent` calculado una sola vez (sin seguimiento continuo de `master.getBpm()`)**: `AutomixTransitionEngine` fijaba `deckBPitchPercent` al iniciar `PreAligning` (`L430`), y ni `AutomixTransitionEngine::update()` ni `AudioEngine::processPhaseAlign()` recalculaban el `pitchPercent` de `slaveDeck` frente a variaciones de `masterDeck.getBpm()` durante `PreAligning` y `Crossfading`.
+2. **Lazo puramente proporcional sin término integral ni tracking ante clamping leve**: `processPhaseAlign()` solo aplicaba `computePhaseNudge` (P puro con banda muerta de 1.2 ms), y si `slaveDeck.isPitchClamped()` se activaba incluso por décimas, abortaba por completo el `automixPhaseLockActive`. Asimismo, `AutomixTransitionEngine::Crossfading` (`L561`) usaba `deckA.getOriginalBpm()` en lugar de `deckA.getBpm()` para la ventana de Bass-Swap.
+3. **Ausencia de orden estricto stop-A → disarm → pitch glide pos-parada**: `finishTransition()` desarmaba `disarmPhaseAlign()` antes de pausar `deckA`, y no realizaba un retorno gradual (*pitch glide*) hacia `0 %` con Key Lock ON una vez detenido el plato saliente.
+4. **`AudioEngine::normalizeBpmTo` incluía factores `×4`/`÷4` sin prioridad `×1`**.
+
+### Cambios implementados
+- **[AutomixPhaseMath.h](file:///d:/Nacho%20DEV/DJ/src/audio/AutomixPhaseMath.h#L107-L202)**:
+  - Añadidos `normalizeMasterBpmForSlave` y `computeTargetPitchPercent` (prioridad `×1` antes de `×2`/`÷2`, sin `×4`/`÷4`), `AutomixPhasePiState` + `computePhaseNudgePI` (controlador PI con zona muerta fina `1.2 ms`, autoridad integral `±1.5 %` anti-windup y límite `±5 %`) y `stepPitchGlideTowardsZero` (`0.75 %/s`).
+- **[AudioEngine.h](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.h#L128-L131)** y **[AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp#L1318-L1472)**:
+  - Seguimiento continuo en tiempo real de `targetPitchPct` en `processPhaseAlign(blockDtSec)` cuando `|delta| > 0.001 %` sin tocar nunca `automixMasterDeck`, más lazo PI continuo hasta `!masterDeck.isPlaying()`.
+  - `processPitchGlides(blockDtSec)` lock-free ejecutado solo cuando no hay transición ni phase-lock activos, devolviendo suavemente a `0 %` con Key Lock ON a `0.75 %/s`.
+  - `normalizeBpmTo` prioriza `×1` (dentro de `±12 %`) y excluye `×4`/`÷4`.
+- **[AutomixTransitionEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AutomixTransitionEngine.cpp#L279-L312)**:
+  - `finishTransition()` pausa primero `deckA` (`!masterDeck.isPlaying()`), luego desarma `disarmPhaseAlign()`, restaura neutralidad e inicia `audioEngine.startPitchGlideToZero(inDeck, 0.75f)` únicamente cuando A ya está detenido.
+  - Cancela glides pendientes al preparar `PreAligning`/`SlamCut` y usa `deckA.getBpm()` en la ventana del Bass-Swap.
+- **[autodj_test.cpp](file:///d:/Nacho%20DEV/DJ/tools/autodj_test/autodj_test.cpp#L1072-L1220)**:
+  - Agregada suite `AutomixContinuousSync` simulando 24 beats con desfase inicial de `80 ms` y rampa de BPM en `master` (`124.0 → 126.2 BPM`), validando `master` intocable, `|bpmDiff| < 0.05 BPM` y error de fase `< 3 ms` en `10 %`, `50 %`, `80 %` y `98 %`, y pitch glide pos-parada a `0 %`.
+
+### Verificación
+- **Compilación Release**: `cmake --build build --config Release --target DiscNativePro autodj_test` → **0 errores, 0 warnings** en los archivos tocados.
+- **Tests (`autodj_test.exe`)**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.

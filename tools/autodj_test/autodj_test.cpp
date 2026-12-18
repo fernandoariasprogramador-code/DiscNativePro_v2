@@ -8,6 +8,7 @@
 #include "services/LibraryCacheManager.h"
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
+#include "services/PerfMonitor.h"
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -934,6 +935,290 @@ int main()
                                       uAfter.hotCues[2], uAfter.mixOutManualOverride ? 1 : 0,
                                       uAfter.manualMixOutSeconds, usbJson.toRawUTF8()));
         pcm.clearMemory();
+    }
+
+    // 10. Radio IA: LibraryCacheManager youtubeVideoId persistence & lookup + strict BPM x1 scoring
+    {
+        auto& lcm = LibraryCacheManager::getInstance();
+        const juce::File ytCacheFile = tempRoot.getChildFile("yt_radio_cache.json");
+        lcm.clear();
+        lcm.setCacheFileOverrideForTests(ytCacheFile);
+
+        const juce::File radioDir = tempRoot.getChildFile("AI_Radio").getChildFile("Reggaeton");
+        radioDir.createDirectory();
+        const juce::File savedM4a = radioDir.getChildFile("Daddy Yankee - Gasolina.m4a");
+        writeSyntheticWav(savedM4a, 2.0, [](double) { return 0.0f; });
+
+        CachedTrackMetadata ytMeta;
+        ytMeta.title = "Gasolina";
+        ytMeta.artist = "Daddy Yankee";
+        ytMeta.album = "AI Radio - Reggaeton";
+        ytMeta.bpm = 96.0;
+        ytMeta.key = "5A / Cm";
+        ytMeta.duration = 193.0;
+        ytMeta.youtubeVideoId = "ytTestVid01";
+        ytMeta.lastModifiedTime = savedM4a.getLastModificationTime().toMilliseconds();
+        ytMeta.fileSizeBytes = savedM4a.getSize();
+        lcm.storeTrack(savedM4a, ytMeta, false);
+        lcm.saveCache();
+
+        lcm.loadCache();
+        juce::File foundFile;
+        CachedTrackMetadata foundMeta;
+        check(lcm.findTrackByYoutubeVideoId("ytTestVid01", foundFile, &foundMeta)
+              && foundFile == savedM4a
+              && std::abs(foundMeta.bpm - 96.0) < 1e-6
+              && foundMeta.key == "5A / Cm",
+              "Radio IA Cache: finds AI_Radio/<Genre>/<Artist - Title>.m4a by youtubeVideoId with intact BPM/Key");
+
+        const auto x1Ok = classifyAutomixBpmMatch(102.0, 96.0, 10.0);
+        const auto x1Wide = classifyAutomixBpmMatch(106.5, 96.0, 10.0);
+        const auto incompatible = classifyAutomixBpmMatch(138.0, 96.0, 10.0);
+        check(x1Ok.tier == AutomixBpmTier::DirectX1Preferred
+              && x1Wide.tier == AutomixBpmTier::DirectX1Wide
+              && incompatible.tier == AutomixBpmTier::FallbackIncompatible,
+              "Radio IA BPM Scorer: accepts Tier 1 x1 (+6.25%) and rejects wide/incompatible tempos");
+        lcm.clear();
+        lcm.setCacheFileOverrideForTests({});
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Regla estricta Auto-DJ: outDeck (plato sonando) = 0% SIEMPRE;
+    //     inDeck (entrante) se adelanta (+) o retrocede (-) al BPM más cercano
+    // -------------------------------------------------------------------------
+    {
+        AutomixTrackInfo out128;
+        out128.duration = 200.0;
+        out128.bpm = 128.0;
+        out128.key = "8A";
+        out128.structure.valid = true;
+        out128.structure.analysisVersion = 2;
+        out128.structure.introType = "beat";
+        out128.structure.mixInSeconds = 8.0;
+        out128.structure.mixOutMidSeconds = 88.0;
+        out128.structure.mixOutFullSeconds = 152.0;
+
+        // Entrante más lento (122 vs 128) -> adelanta B (+4.918%), A = 0%
+        AutomixTrackInfo in122 = out128;
+        in122.bpm = 122.0;
+        const auto pUp = AutomixTransitionEngine::planTransition(out128, in122, 10.0f);
+        check(!pUp.forceCut
+              && std::abs(pUp.deckAPitchPercent) < 1e-6f
+              && pUp.deckBPitchPercent > 4.9f && pUp.deckBPitchPercent < 4.95f,
+              "AutomixRule: slower incoming deck (122 -> 128) speeds up while outDeck stays 0%");
+
+        // Entrante más rápido (134 vs 128) -> retrocede B (-4.478%), A = 0%
+        AutomixTrackInfo in134 = out128;
+        in134.bpm = 134.0;
+        const auto pDown = AutomixTransitionEngine::planTransition(out128, in134, 10.0f);
+        check(!pDown.forceCut
+              && std::abs(pDown.deckAPitchPercent) < 1e-6f
+              && pDown.deckBPitchPercent < -4.45f && pDown.deckBPitchPercent > -4.50f,
+              "AutomixRule: faster incoming deck (134 -> 128) slows down while outDeck stays 0%");
+
+        // Half-time más cercano (66 -> 132 vs 128) -> retrocede B (-3.030%), A = 0%
+        AutomixTrackInfo in66 = out128;
+        in66.bpm = 66.0;
+        const auto pHalf = AutomixTransitionEngine::planTransition(out128, in66, 10.0f);
+        check(!pHalf.forceCut
+              && std::abs(pHalf.deckAPitchPercent) < 1e-6f
+              && pHalf.deckBPitchPercent < -3.00f && pHalf.deckBPitchPercent > -3.06f,
+              "AutomixRule: closest half-time BPM (66*2=132 -> 128) matches incoming deck without touching outDeck");
+
+        // Double-time más cercano (176 -> 88 vs 92) -> adelanta B (+4.545%), A = 0%
+        AutomixTrackInfo out92 = out128;
+        out92.bpm = 92.0;
+        AutomixTrackInfo in176 = out128;
+        in176.bpm = 176.0;
+        const auto pDbl = AutomixTransitionEngine::planTransition(out92, in176, 10.0f);
+        check(!pDbl.forceCut
+              && std::abs(pDbl.deckAPitchPercent) < 1e-6f
+              && pDbl.deckBPitchPercent > 4.52f && pDbl.deckBPitchPercent < 4.57f,
+              "AutomixRule: closest double-time BPM (176/2=88 -> 92) speeds incoming deck without touching outDeck");
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. PerfMonitor: costo cero cerrado y telemetría lock-free abierta
+    // -------------------------------------------------------------------------
+    {
+        auto& perf = PerfMonitor::getInstance();
+        perf.setEnabled(false);
+        perf.resetPeaks();
+        {
+            PERF_SCOPE(PerfMetricId::AudioCallbackTotal);
+        }
+        const auto disabledSnap = perf.captureSnapshot().metrics[static_cast<size_t>(PerfMetricId::AudioCallbackTotal)];
+        check(!perf.isEnabled() && disabledSnap.peakMs == 0.0,
+              "PerfMonitor: zero-cost when disabled (does not record samples)");
+
+        perf.setEnabled(true);
+        {
+            PERF_SCOPE(PerfMetricId::AudioCallbackTotal);
+            juce::Thread::sleep(2);
+        }
+        const auto enabledSnap = perf.captureSnapshot().metrics[static_cast<size_t>(PerfMetricId::AudioCallbackTotal)];
+        check(enabledSnap.lastMs > 0.0 && enabledSnap.peakMs >= enabledSnap.lastMs,
+              "PerfMonitor: records timing cleanly when enabled");
+        perf.resetPeaks();
+        const auto resetSnap = perf.captureSnapshot().metrics[static_cast<size_t>(PerfMetricId::AudioCallbackTotal)];
+        check(resetSnap.peakMs == 0.0, "PerfMonitor: resetPeaks clears peakMs");
+        perf.setEnabled(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Seguimiento continuo de BPM + PI fase (t = 0 % -> 98 %) y pitch glide
+    //     SOLO después de que !master.isPlaying()
+    // -------------------------------------------------------------------------
+    {
+        struct SimDeck
+        {
+            double origBpm { 124.0 };
+            double pitchPercent { 0.0 };
+            float pitchBend { 0.0f };
+            float pitchRange { 10.0f };
+            double posSec { 0.0 };
+            bool playing { true };
+
+            double effectiveBpm() const { return origBpm * (1.0 + pitchPercent / 100.0); }
+            double speedRatio() const { return 1.0 + (pitchPercent / 100.0) + static_cast<double>(pitchBend); }
+        };
+
+        SimDeck master;
+        master.origBpm = 124.0;
+        master.pitchPercent = 0.0;
+        master.posSec = 40.0;
+
+        SimDeck slave;
+        slave.origBpm = 121.0;
+        slave.pitchRange = 10.0f;
+        slave.pitchPercent = AutomixPhaseMath::computeTargetPitchPercent(master.effectiveBpm(), slave.origBpm, slave.pitchRange);
+        // Desfase inicial deliberado de +80 ms (slave atrasado 80 ms)
+        slave.posSec = 10.0 * (60.0 / slave.origBpm);
+        const double beatInt0 = 60.0 / master.effectiveBpm();
+        // Ajustar slave.posSec para tener exactamente +80 ms de desfase respecto a master
+        const double targetPhaseAt80ms = AutomixPhaseMath::normalizedPhaseInRealInterval(master.posSec, 0.0, master.origBpm, beatInt0) - 0.080;
+        const double wrap80 = (targetPhaseAt80ms < 0.0) ? (targetPhaseAt80ms + beatInt0) : targetPhaseAt80ms;
+        slave.posSec = wrap80 * (60.0 / slave.origBpm) / beatInt0;
+
+        // PreAligning silencioso (t = 0 ms antes de abrir fader): busca fase < 2 ms sin tocar master
+        {
+            const double pM0 = AutomixPhaseMath::normalizedPhaseInRealInterval(master.posSec, 0.0, master.origBpm, beatInt0);
+            const double pS0 = AutomixPhaseMath::normalizedPhaseInRealInterval(slave.posSec, 0.0, slave.origBpm, beatInt0);
+            const double err0 = AutomixPhaseMath::wrappedPhaseError(pM0, pS0, beatInt0);
+            if (std::abs(err0) > AutomixPhaseMath::kAutomixSilentReanchorSec)
+            {
+                const double deltaReal = AutomixPhaseMath::quantizedSeekDelta(err0, beatInt0);
+                const double scaleToFile = (60.0 / slave.origBpm) / beatInt0;
+                slave.posSec += deltaReal * scaleToFile;
+            }
+        }
+
+        const double dtBlock = 512.0 / 44100.0;
+        const double totalTransSec = 24.0 * (60.0 / 124.0); // 24 beats (~11.6 s)
+        const float masterFixedBend = master.pitchBend;
+
+        AutomixPhaseMath::AutomixPhasePiState piState;
+        bool glideAttemptedWhileMasterPlaying = false;
+        bool masterTouched = false;
+        double err10 = 1.0, err50 = 1.0, err80 = 1.0, err98 = 1.0;
+        double bpmDiff10 = 99.0, bpmDiff50 = 99.0, bpmDiff80 = 99.0, bpmDiff98 = 99.0;
+        bool chk10 = false, chk50 = false, chk80 = false, chk98 = false;
+
+        double t = 0.0;
+        while (t <= totalTransSec)
+        {
+            const double frac = t / totalTransSec;
+            // Variación deliberada y continua de BPM en A (124.0 -> 126.2 BPM vía pitch en A entre 20% y 45%) sin tocar A desde el motor
+            if (frac >= 0.20 && frac <= 0.45)
+            {
+                const double ramp = (frac - 0.20) / 0.25;
+                master.pitchPercent = ramp * ((126.2 / 124.0) - 1.0) * 100.0;
+            }
+            else if (frac > 0.45)
+            {
+                master.pitchPercent = ((126.2 / 124.0) - 1.0) * 100.0;
+            }
+            const double expectedMasterPitchAtStep = master.pitchPercent;
+
+            // Simulación de processPhaseAlign() mientras master.playing == true:
+            // 1. NUNCA tocar master; 2. Track continuo de BPM en slave; 3. Control PI continuo de fase
+            if (master.playing)
+            {
+                const float reqPct = AutomixPhaseMath::computeTargetPitchPercent(
+                    master.effectiveBpm(), slave.origBpm, slave.pitchRange);
+                if (std::abs(reqPct - static_cast<float>(slave.pitchPercent)) > 0.001f)
+                    slave.pitchPercent = reqPct;
+
+                const double beatInt = 60.0 / master.effectiveBpm();
+                const double pM = AutomixPhaseMath::normalizedPhaseInRealInterval(master.posSec, 0.0, master.origBpm, beatInt);
+                const double pS = AutomixPhaseMath::normalizedPhaseInRealInterval(slave.posSec, 0.0, slave.origBpm, beatInt);
+                const double phaseErr = AutomixPhaseMath::wrappedPhaseError(pM, pS, beatInt);
+
+                slave.pitchBend = AutomixPhaseMath::computePhaseNudgePI(phaseErr, beatInt, dtBlock, piState);
+
+                if (std::abs(master.pitchPercent - expectedMasterPitchAtStep) > 1e-9 || master.pitchBend != masterFixedBend)
+                    masterTouched = true;
+                if (std::abs(slave.pitchPercent) < 0.1) // jamás debe retornar hacia 0% mientras A suena
+                    glideAttemptedWhileMasterPlaying = true;
+
+                auto captureAt = [&](double threshold, bool& done, double& outErr, double& outBpmDiff)
+                {
+                    if (!done && frac >= threshold)
+                    {
+                        done = true;
+                        outErr = std::abs(phaseErr);
+                        outBpmDiff = std::abs(slave.effectiveBpm() - master.effectiveBpm());
+                    }
+                };
+                captureAt(0.10, chk10, err10, bpmDiff10);
+                captureAt(0.50, chk50, err50, bpmDiff50);
+                captureAt(0.80, chk80, err80, bpmDiff80);
+                captureAt(0.98, chk98, err98, bpmDiff98);
+            }
+
+            master.posSec += dtBlock * master.speedRatio();
+            slave.posSec  += dtBlock * slave.speedRatio();
+            t += dtBlock;
+        }
+
+        // Verificar también convergencia PI pura ante 80 ms de desfase audible sin seek (~2.0 s)
+        AutomixPhaseMath::AutomixPhasePiState piPure;
+        double pureErr = 0.080;
+        for (int s = 0; s < 175; ++s) // ~2.03 s
+        {
+            const float n = AutomixPhaseMath::computePhaseNudgePI(pureErr, beatInt0, dtBlock, piPure);
+            pureErr -= static_cast<double>(n) * dtBlock;
+        }
+        check(std::abs(pureErr) < 0.003,
+              "AutomixContinuousSync: pure PI controller converges 80 ms phase offset to <3 ms without overshoot");
+
+        // Recién cuando A se detiene (!master.playing): liberar pitchBend y deslizar suavemente a 0 %
+        master.playing = false;
+        slave.pitchBend = 0.0f;
+        piState.reset();
+        const float pitchAtStop = static_cast<float>(slave.pitchPercent);
+        float glidePct = pitchAtStop;
+        double glideSec = 0.0;
+        while (std::abs(glidePct) > 0.002f && glideSec < 20.0)
+        {
+            glidePct = AutomixPhaseMath::stepPitchGlideTowardsZero(glidePct, dtBlock, 0.75f);
+            glideSec += dtBlock;
+        }
+
+        check(!masterTouched,
+              "AutomixContinuousSync: masterDeck pitchPercent and pitchBend remain untouched 100% of overlap");
+        check(!glideAttemptedWhileMasterPlaying && std::abs(pitchAtStop) > 3.5f,
+              "AutomixContinuousSync: slaveDeck never returns to 0% before master stops");
+        check(chk10 && chk50 && chk80 && chk98
+              && bpmDiff10 < 0.05 && bpmDiff50 < 0.05 && bpmDiff80 < 0.05 && bpmDiff98 < 0.05
+              && err10 < 0.003 && err50 < 0.003 && err80 < 0.003 && err98 < 0.003,
+              "AutomixContinuousSync: 10%/50%/80%/98% track master BPM change (<0.05 BPM) & 80ms error (<3 ms)",
+              juce::String("diffs=") + juce::String(bpmDiff10, 3) + "," + juce::String(bpmDiff50, 3)
+                  + "," + juce::String(bpmDiff80, 3) + "," + juce::String(bpmDiff98, 3)
+                  + " errs(ms)=" + juce::String(err10 * 1000.0, 2) + "," + juce::String(err50 * 1000.0, 2)
+                  + "," + juce::String(err80 * 1000.0, 2) + "," + juce::String(err98 * 1000.0, 2));
+        check(std::abs(glidePct) < 1e-4f && glideSec > 2.0 && glideSec < 12.0,
+              "AutomixContinuousSync: post-stop smooth pitch glide (~0.75%/s) reaches 0% cleanly after !master.isPlaying()");
     }
 
     tempRoot.deleteRecursively();

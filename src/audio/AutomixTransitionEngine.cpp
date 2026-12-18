@@ -136,6 +136,7 @@ void AutomixTransitionEngine::startMonitoring(int outDeckIdx, int inDeckIdx, con
 
     // Desactivar Tempo Blend para no alterar el BPM del saliente; prohibido tocar pitch/BPM de A.
     audioEngine.setTempoBlend(false);
+    audioEngine.setAutomixSessionActive(true);
 
     lastInBpmObserved = 0.0;
     lastInStructureObserved = false;
@@ -152,6 +153,7 @@ void AutomixTransitionEngine::stop()
     audioEngine.cancelAtomicSlamCut();
     audioEngine.disarmPhaseAlign();
     audioEngine.setAutomixTransitionActive(false);
+    audioEngine.setAutomixSessionActive(false);
     audioEngine.resetAutomixManualXfOverride();
     audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
 
@@ -181,7 +183,11 @@ void AutomixTransitionEngine::refreshPlanForMonitoring()
     recipe.preferredBeats = AudioEngine::getAutomixTransitionBeatsSetting();
     activePlan = planTransition(infoA, infoB, deckB.getPitchRange(), recipe, getMixPointModeSetting());
 
+    lastOutBpmObserved = deckA.getBpm();
+    lastOutOffsetObserved = deckA.getFirstBeatOffset();
+    lastOutStructureObserved = deckA.hasTrackStructure();
     lastInBpmObserved = deckB.getOriginalBpm();
+    lastInOffsetObserved = deckB.getFirstBeatOffset();
     lastInStructureObserved = deckB.hasTrackStructure();
 
     // Prohibido modificar pitch/BPM del saliente (outDeck); preparar KeyLock + BPM únicamente en B
@@ -272,19 +278,29 @@ void AutomixTransitionEngine::restoreNeutralState(int deckIdx)
 
 void AutomixTransitionEngine::finishTransition()
 {
+    auto& deckA = audioEngine.getDeck(outDeck);
+    auto& deckB = audioEngine.getDeck(inDeck);
+    // Regla estricta: detener A ANTES de desarmar phase-lock o permitir retorno de pitch en B
+    if (deckA.isPlaying())
+        deckA.pause();
+
     audioEngine.cancelAtomicSlamCut();
     audioEngine.disarmPhaseAlign();
     audioEngine.setAutomixTransitionActive(false);
+    audioEngine.setAutomixSessionActive(false);
     audioEngine.resetAutomixManualXfOverride();
     audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
-
-    auto& deckA = audioEngine.getDeck(outDeck);
-    if (deckA.isPlaying())
-        deckA.pause();
 
     audioEngine.setCrossfader(targetCrossfader, true);
     restoreNeutralState(outDeck);
     restoreNeutralState(inDeck);
+
+    // Recién después de !deckA.isPlaying(), iniciar glide suave hacia 0 % con Key Lock ON sobre B solo
+    if (deckB.isLoaded() && std::abs(deckB.getPitchPercent()) > 0.01f)
+    {
+        deckB.setKeylock(true);
+        audioEngine.startPitchGlideToZero(inDeck, 0.75f);
+    }
 
     const int completedNewActive = inDeck;
     state = State::Idle;
@@ -313,11 +329,19 @@ void AutomixTransitionEngine::update()
         if (!deckB.isLoaded())
             return;
 
-        // Si el análisis asíncrono de B acaba de llegar mientras B sigue pausado, replanificar
+        // Si el análisis asíncrono (o grid/pitch) de A o B llegó o cambió mientras B espera, replanificar B sin tocar A
+        const double curOutBpm = deckA.getBpm();
+        const double curOutOffset = deckA.getFirstBeatOffset();
+        const bool curOutStruct = deckA.hasTrackStructure();
         const double curInBpm = deckB.getOriginalBpm();
+        const double curInOffset = deckB.getFirstBeatOffset();
         const bool curInStruct = deckB.hasTrackStructure();
         if (!activePlan.valid
-            || std::abs(curInBpm - lastInBpmObserved) > 0.05
+            || std::abs(curOutBpm - lastOutBpmObserved) > 0.02
+            || std::abs(curOutOffset - lastOutOffsetObserved) > 0.002
+            || curOutStruct != lastOutStructureObserved
+            || std::abs(curInBpm - lastInBpmObserved) > 0.02
+            || std::abs(curInOffset - lastInOffsetObserved) > 0.002
             || curInStruct != lastInStructureObserved)
         {
             refreshPlanForMonitoring();
@@ -367,6 +391,8 @@ void AutomixTransitionEngine::update()
 
         if (activePlan.type == AutomixTransitionType::SlamCut || outEnded)
         {
+            audioEngine.cancelPitchGlide(outDeck);
+            audioEngine.cancelPitchGlide(inDeck);
             audioEngine.releaseAiBaseLoop(inDeck);
             const double cutAt = outEnded ? posA : activePlan.mixOutSeconds;
             if (activePlan.useEchoTail && !outEnded)
@@ -388,6 +414,8 @@ void AutomixTransitionEngine::update()
         }
 
         // Preparar bandeja entrante B en silencio con volumen en 0 (crossfader aparcado en A)
+        audioEngine.cancelPitchGlide(outDeck);
+        audioEngine.cancelPitchGlide(inDeck);
         audioEngine.resetAutomixManualXfOverride();
         audioEngine.setAutomixTransitionActive(true);
         audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
@@ -543,7 +571,8 @@ void AutomixTransitionEngine::update()
 
         // Smart Bass-Swap sincronizado al downbeat central (rápido en curva Cut, musical en Smooth/Club)
         const auto activeCurve = audioEngine.getMixer().getAutomixCrossfaderCurve();
-        const double beatSecNow = (deckA.getOriginalBpm() > 40.0) ? (60.0 / deckA.getOriginalBpm()) : 0.5;
+        const double activeBpmA = (deckA.getBpm() > 40.0) ? deckA.getBpm() : deckA.getOriginalBpm();
+        const double beatSecNow = (activeBpmA > 40.0) ? (60.0 / activeBpmA) : 0.5;
         const double activeSwapWin = (activeCurve == AutomixCrossfaderCurve::Cut)
                                          ? juce::jlimit(0.15, 0.35, 0.5 * beatSecNow)
                                          : bassSwapWindowSec;

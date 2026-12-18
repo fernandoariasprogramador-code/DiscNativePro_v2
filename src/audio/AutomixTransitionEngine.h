@@ -122,8 +122,12 @@ private:
     AutomixTransitionRecipe currentRecipe;
     AutomixTransitionPlan activePlan;
 
-    // Estado para detectar si BPM/estructura del deck entrante llegó de forma asíncrona
+    // Estado para detectar si BPM/offset/estructura de cualquiera de los dos decks llegó o cambió
+    double lastOutBpmObserved { 0.0 };
+    double lastOutOffsetObserved { 0.0 };
+    bool lastOutStructureObserved { false };
     double lastInBpmObserved { 0.0 };
+    double lastInOffsetObserved { 0.0 };
     bool lastInStructureObserved { false };
     bool preCueApplied { false };
 

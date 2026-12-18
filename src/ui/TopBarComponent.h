@@ -16,6 +16,7 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void timerCallback() override;
+    void mouseUp(const juce::MouseEvent& event) override;
     void languageChanged() override;
     void refreshLanguage();
 
@@ -41,6 +42,7 @@ public:
     std::function<void(LayoutMode)> onLayoutModeChanged;
     std::function<void()> onSettingsClicked;
     std::function<void()> onFullscreenClicked;
+    std::function<void()> onPerfClicked;
 
 private:
     void updateClock();
@@ -62,6 +64,7 @@ private:
     juce::Label ramLabel;
     juce::Label clockLabel;
     DjButton layoutBadge;
+    DjButton perfButton;
     DjButton settingsButton;
     DjButton fullscreenButton;
 

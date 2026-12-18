@@ -9,6 +9,7 @@
 #include "../audio/AudioEngine.h"
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
+#include "../services/PerfMonitor.h"
 #include <cstdio>
 #include <cmath>
 #include <thread>
@@ -2125,6 +2126,7 @@ void DeckComponent::updateLabels()
 
 void DeckComponent::timerCallback()
 {
+    PERF_SCOPE(PerfMetricId::DeckTimerTick);
     jogWheel.updateAngle();
     if (isVideoMode)
     {

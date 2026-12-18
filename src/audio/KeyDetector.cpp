@@ -1,4 +1,5 @@
 #include "KeyDetector.h"
+#include "../services/PerfMonitor.h"
 #include <juce_dsp/juce_dsp.h>
 #include <cmath>
 #include <vector>
@@ -48,6 +49,7 @@ const char* const kMusicalMajor[12] = {
 constexpr int kFftOrder = 12;
 constexpr int kFftSize = 1 << kFftOrder; // 4096 samples (~93 ms a 44.1 kHz)
 constexpr int kHop = 2048;               // 50% solapamiento para mayor resolución temporal
+constexpr int kReadChunk = 65536;        // lectura secuencial en bloque para evitar miles de seeks
 
 // Colores oficiales de la Rueda Camelot
 const juce::Colour kCamelotColours[12] = {
@@ -210,47 +212,94 @@ struct ChromaScratch
     std::vector<float> fftData = std::vector<float>((size_t)kFftSize * 2, 0.0f);
     std::vector<float> hann = std::vector<float>((size_t)kFftSize, 0.0f);
     std::vector<float> smoothedMag = std::vector<float>((size_t)kFftSize / 2 + 1, 0.0f);
+    std::vector<float> monoSamples;
     juce::AudioBuffer<float> window;
 
-    explicit ChromaScratch(int numChannels) : window(juce::jmax(1, numChannels), kFftSize)
+    explicit ChromaScratch(int numChannels) : window(juce::jmax(1, numChannels), kReadChunk)
     {
         for (int i = 0; i < kFftSize; ++i)
             hann[(size_t)i] = 0.5f - 0.5f * std::cos(2.0f * juce::MathConstants<float>::pi * (float)i / (float)(kFftSize - 1));
     }
 };
 
-// Mezcla los canales del frame en fftData aplicando la ventana de Hann.
-bool loadFrame(juce::AudioFormatReader* reader, ChromaScratch& scratch, juce::int64 pos, int numCh)
+// Lee el rango analizado una única vez de forma secuencial en mono para evitar
+// ~1.300 seeks por pista sobre codecs comprimidos (MP3/M4A/AAC).
+bool readMonoRange(juce::AudioFormatReader* reader, ChromaScratch& scratch,
+                   juce::int64 startSample, juce::int64 numSamples)
 {
-    if (!reader->read(&scratch.window, 0, kFftSize, pos, true, true))
+    if (reader == nullptr || numSamples < kFftSize || startSample < 0)
         return false;
-    for (int i = 0; i < kFftSize; ++i)
+
+    scratch.monoSamples.resize((size_t)numSamples);
+    const int numCh = juce::jmax(1, (int)reader->numChannels);
+    const float invCh = 1.0f / (float)numCh;
+
+    juce::int64 remaining = numSamples;
+    juce::int64 srcPos = startSample;
+    juce::int64 dstPos = 0;
+
+    while (remaining > 0)
     {
-        float s = 0.0f;
-        for (int ch = 0; ch < numCh; ++ch)
-            s += scratch.window.getReadPointer(ch)[i];
-        scratch.fftData[(size_t)i] = (s / (float)juce::jmax(1, numCh)) * scratch.hann[(size_t)i];
+        const int toRead = (int)juce::jmin<juce::int64>(kReadChunk, remaining);
+        if (!reader->read(&scratch.window, 0, toRead, srcPos, true, true))
+            return false;
+
+        float* dst = scratch.monoSamples.data() + dstPos;
+        if (numCh == 1)
+        {
+            std::copy_n(scratch.window.getReadPointer(0), toRead, dst);
+        }
+        else if (numCh == 2)
+        {
+            const float* ch0 = scratch.window.getReadPointer(0);
+            const float* ch1 = scratch.window.getReadPointer(1);
+            for (int i = 0; i < toRead; ++i)
+                dst[i] = 0.5f * (ch0[i] + ch1[i]);
+        }
+        else
+        {
+            for (int i = 0; i < toRead; ++i)
+            {
+                float sum = 0.0f;
+                for (int ch = 0; ch < numCh; ++ch)
+                    sum += scratch.window.getReadPointer(ch)[i];
+                dst[i] = sum * invCh;
+            }
+        }
+
+        srcPos += toRead;
+        dstPos += toRead;
+        remaining -= toRead;
     }
-    scratch.fft.performFrequencyOnlyForwardTransform(scratch.fftData.data(), true);
+
+    return true;
+}
+
+bool loadFrameFromMono(ChromaScratch& scratch, juce::int64 relPos, juce::int64 monoLen)
+{
+    if (relPos < 0 || relPos + kFftSize > monoLen)
+        return false;
+    const float* src = scratch.monoSamples.data() + relPos;
+    const float* hann = scratch.hann.data();
+    float* dst = scratch.fftData.data();
+    for (int i = 0; i < kFftSize; ++i)
+        dst[i] = src[i] * hann[i];
+    scratch.fft.performFrequencyOnlyForwardTransform(dst, true);
     return true;
 }
 
 // PASO 1: histograma de desviaciones en cents sobre picos espectrales locales
 // entre 110 Hz (A2) y 1760 Hz (A6), con un máximo de 32 frames.
-float estimateTuningInRange(juce::AudioFormatReader* reader, ChromaScratch& scratch,
-                            juce::int64 startSample, juce::int64 numSamples)
+float estimateTuningFromMono(double sr, ChromaScratch& scratch, juce::int64 monoLen)
 {
-    const double sr = reader->sampleRate;
-    const int numCh = (int)reader->numChannels;
     std::array<double, 100> tuningHistogram {};
-    juce::int64 pos = startSample;
-    const juce::int64 end = startSample + numSamples;
+    juce::int64 pos = 0;
     int tuningFrames = 0;
 
     const juce::int64 tuneStep = kHop * 4;
-    while (pos + kFftSize <= end && tuningFrames < 32)
+    while (pos + kFftSize <= monoLen && tuningFrames < 32)
     {
-        if (!loadFrame(reader, scratch, pos, numCh))
+        if (!loadFrameFromMono(scratch, pos, monoLen))
             break;
         const float* fftData = scratch.fftData.data();
 
@@ -324,14 +373,12 @@ float estimateTuningInRange(juce::AudioFormatReader* reader, ChromaScratch& scra
 
 // PASO 2 y PASO 3: dual-band chroma con spectral whitening y correlación
 // Sha'ath con ponderación de la tónica en graves.
-KeyAnalysisResult analyzeRange(juce::AudioFormatReader* reader, ChromaScratch& scratch,
-                               juce::int64 startSample, juce::int64 numSamples, float tuningCents)
+KeyAnalysisResult analyzeRangeFromMono(double sr, ChromaScratch& scratch,
+                                       juce::int64 monoLen, float tuningCents)
 {
     KeyAnalysisResult result;
     result.tuningCents = tuningCents;
 
-    const double sr = reader->sampleRate;
-    const int numCh = (int)reader->numChannels;
     const double adjustedA4 = 440.0 * std::pow(2.0, (double)tuningCents / 1200.0);
 
     double bassChroma[12] = { 0.0 };  // 35 Hz - 220 Hz (Tónica del bajo fundamental)
@@ -358,14 +405,13 @@ KeyAnalysisResult analyzeRange(juce::AudioFormatReader* reader, ChromaScratch& s
         lastBin = k;
     }
 
-    juce::int64 pos = startSample;
-    const juce::int64 end = startSample + numSamples;
+    juce::int64 pos = 0;
     int windows = 0;
     constexpr int smoothHalfWin = 16;
 
-    while (pos + kFftSize <= end)
+    while (pos + kFftSize <= monoLen)
     {
-        if (!loadFrame(reader, scratch, pos, numCh))
+        if (!loadFrameFromMono(scratch, pos, monoLen))
             break;
         float* fftData = scratch.fftData.data();
         float* smoothedMag = scratch.smoothedMag.data();
@@ -515,7 +561,10 @@ KeyAnalysisResult analyzeWindowWithScratch(juce::AudioFormatReader* reader, Chro
     if (totalSamples < kFftSize)
         return result;
 
-    return analyzeRange(reader, scratch, startSample, totalSamples, tuningCents);
+    if (!readMonoRange(reader, scratch, startSample, totalSamples))
+        return result;
+
+    return analyzeRangeFromMono(sr, scratch, totalSamples, tuningCents);
 }
 
 KeySectionResult makeKeySection(double startSec, double endSec, int rootPc, bool isMinor,
@@ -537,6 +586,7 @@ KeySectionResult makeKeySection(double startSec, double endSec, int rootPc, bool
 
 KeyAnalysisResult KeyDetector::analyze(juce::AudioFormatReader* reader, double maxSeconds)
 {
+    PERF_SCOPE(PerfMetricId::KeyDetectorAnalyze);
     KeyAnalysisResult result;
     if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0.0)
         return result;
@@ -554,8 +604,11 @@ KeyAnalysisResult KeyDetector::analyze(juce::AudioFormatReader* reader, double m
         return result;
 
     ChromaScratch scratch((int)reader->numChannels);
-    const float tuningCents = estimateTuningInRange(reader, scratch, startSample, totalSamples);
-    return analyzeRange(reader, scratch, startSample, totalSamples, tuningCents);
+    if (!readMonoRange(reader, scratch, startSample, totalSamples))
+        return result;
+
+    const float tuningCents = estimateTuningFromMono(sr, scratch, totalSamples);
+    return analyzeRangeFromMono(sr, scratch, totalSamples, tuningCents);
 }
 
 float KeyDetector::estimateTuningCents(juce::AudioFormatReader* reader)
@@ -575,7 +628,9 @@ float KeyDetector::estimateTuningCents(juce::AudioFormatReader* reader)
         return 0.0f;
 
     ChromaScratch scratch((int)reader->numChannels);
-    return estimateTuningInRange(reader, scratch, startSample, numSamples);
+    if (!readMonoRange(reader, scratch, startSample, numSamples))
+        return 0.0f;
+    return estimateTuningFromMono(sr, scratch, numSamples);
 }
 
 KeyAnalysisResult KeyDetector::analyzeWindow(juce::AudioFormatReader* reader, double startSec,

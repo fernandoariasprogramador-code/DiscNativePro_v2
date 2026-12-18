@@ -1,4 +1,5 @@
 #include "AsyncFolderScanner.h"
+#include "PerfMonitor.h"
 #include "PortableCacheManager.h"
 #include "FolderCacheStore.h"
 #include "../ui/DeckComponent.h"
@@ -58,6 +59,7 @@ void AsyncFolderScanner::cancelScan()
 
 void AsyncFolderScanner::run()
 {
+    PERF_SCOPE(PerfMetricId::FolderScanner);
     uint64_t scanId = currentScanId.load();
 
     if (!rootToScan.isDirectory() || threadShouldExit() || cancelRequested.load())

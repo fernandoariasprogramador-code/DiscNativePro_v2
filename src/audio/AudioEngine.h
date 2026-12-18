@@ -10,6 +10,7 @@
 #include "SamplerBank.h"
 #include "MicChannel.h"
 #include "MasterLimiter.h"
+#include "AutomixPhaseMath.h"
 
 class AudioEngine : public juce::AudioIODeviceCallback,
                     public juce::ChangeListener,
@@ -108,6 +109,7 @@ public:
 
     void setCrossfader(float val, bool fromAutomix = false);
     void setAutomixTransitionActive(bool active) { automixTransitionActive.store(active, std::memory_order_release); }
+    void setAutomixSessionActive(bool active) { automixSessionActive.store(active, std::memory_order_release); }
     void resetAutomixManualXfOverride() { automixManualXfOverride.store(false, std::memory_order_release); }
     bool consumeAutomixManualXfOverride() { return automixManualXfOverride.exchange(false, std::memory_order_acq_rel); }
     void applyTempoBlend(float crossfaderVal);
@@ -127,6 +129,9 @@ public:
     void disarmPhaseAlign();
     void armAutomixPhaseLock(int masterDeckIndex, int slaveDeckIndex);
     void disarmAutomixPhaseLock();
+    void startPitchGlideToZero(int deckIndex, float ratePercentPerSec = 0.75f);
+    void cancelPitchGlide(int deckIndex);
+    bool isPitchGlideActive(int deckIndex) const;
     double getCurrentPhaseErrorSeconds(int masterDeckIndex, int slaveDeckIndex) const;
     bool isPhaseUserOverrideActive() const { return phaseUserOverride.load(std::memory_order_acquire); }
     bool isAutomixPhaseAlignActive() const { return automixPhaseLockActive.load(std::memory_order_acquire); }
@@ -145,6 +150,19 @@ public:
 
     double getSampleRate() const { return currentSampleRate; }
     int getBlockSize() const     { return currentBlockSize; }
+    double getAudioCpuPercent() const { return deviceManager.getCpuUsage() * 100.0; }
+    double getBufferBudgetUs() const
+    {
+        return (currentSampleRate > 0.0 && currentBlockSize > 0)
+            ? (static_cast<double>(currentBlockSize) / currentSampleRate) * 1000000.0
+            : (512.0 / 44100.0) * 1000000.0;
+    }
+    void getStemsRamBreakdownMB(double& out4StemMB, double& out2StemMB) const
+    {
+        constexpr double kToMB = 1.0 / (1024.0 * 1024.0);
+        out4StemMB = static_cast<double>(deck1.getStems4RamBytes() + deck2.getStems4RamBytes()) * kToMB;
+        out2StemMB = static_cast<double>(deck1.getStems2RamBytes() + deck2.getStems2RamBytes()) * kToMB;
+    }
 
     // Audio Output Channel Routing (0 = Ch 1-2, 1 = Ch 3-4)
     void setMasterChannelPair(int pair) { masterChannelPair.store(pair); }
@@ -206,6 +224,7 @@ private:
     std::atomic<bool> autoplayOnLoadEnabled { true };
     std::atomic<float> currentCrossfaderVal { 0.0f };
     std::atomic<bool> automixTransitionActive { false };
+    std::atomic<bool> automixSessionActive { false };
     std::atomic<bool> automixManualXfOverride { false };
     enum class CrossfaderZone { Deck1, Center, Deck2 };
     CrossfaderZone lastCrossfaderZone { CrossfaderZone::Center };
@@ -234,6 +253,10 @@ private:
     std::atomic<int> automixSlaveDeck { -1 };
     float automixAppliedNudgeVal { 0.0f };
     int automixSilentSeekCount { 0 };
+    int automixSilentSeekSettleBlocks { 0 };
+    AutomixPhaseMath::AutomixPhasePiState automixPhasePi {};
+    std::array<std::atomic<bool>, 2> pitchGlideToZeroActive {};
+    std::array<std::atomic<float>, 2> pitchGlideRatePerSec { { 0.75f, 0.75f } };
     juce::uint32 lastUserSeek1 { 0 };
     juce::uint32 lastUserSeek2 { 0 };
 
@@ -246,7 +269,8 @@ private:
     std::atomic<double> slamCutInStartSec { 0.0 };
     std::atomic<float> slamCutTargetXf { 1.0f };
 
-    void processPhaseAlign();
+    void processPhaseAlign(double blockDtSec);
+    void processPitchGlides(double blockDtSec);
     void processAtomicSlamCut();
 
     // Abre el dispositivo por defecto intentando 2 entradas + 4 salidas (mic);

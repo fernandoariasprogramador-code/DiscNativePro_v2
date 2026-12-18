@@ -88,5 +88,10 @@ private:
     std::vector<PendingBadge> pendingBadges;
     void prunePendingBadges();
 
+    // Buffers preasignados para render por lotes con fillRectList (0 allocs en paint)
+    juce::RectangleList<float> lowRects;
+    juce::RectangleList<float> midRects;
+    juce::RectangleList<float> highRects;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ScrollingWaveform)
 };

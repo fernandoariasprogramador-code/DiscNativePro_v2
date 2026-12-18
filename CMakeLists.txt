@@ -167,6 +167,8 @@ target_sources(DiscNativePro
         src/services/SecretStore.cpp
         src/services/LanguageManager.h
         src/services/LanguageManager.cpp
+        src/services/PerfMonitor.h
+        src/services/PerfMonitor.cpp
         src/services/WaveformTheme.h
         src/services/WaveformTheme.cpp
         src/services/UpdateService.h
@@ -259,6 +261,8 @@ target_sources(DiscNativePro
         src/ui/FxPanelComponent.cpp
         src/ui/SamplerPanelComponent.h
         src/ui/SamplerPanelComponent.cpp
+        src/ui/PerfMonitorComponent.h
+        src/ui/PerfMonitorComponent.cpp
         src/ui/MainComponent.h
         src/ui/MainComponent.cpp
         src/ui/CoverArtGenerator.h
@@ -667,6 +671,8 @@ if(DISCNATIVEPRO_BUILD_TESTS)
         src/audio/AutomixTransitionPlan.cpp
         src/services/LibraryCacheManager.cpp
         src/services/PortableCacheManager.cpp
+        src/services/PerfMonitor.h
+        src/services/PerfMonitor.cpp
     )
     target_include_directories(autodj_test PRIVATE src)
     target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0 DISCNATIVEPRO_HEADLESS_TEST=1)

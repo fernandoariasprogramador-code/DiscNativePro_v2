@@ -1,6 +1,7 @@
 #include "JogWheel.h"
 #include "BpmFormat.h"
 #include "CoverArtGenerator.h"
+#include "../services/PerfMonitor.h"
 #include <cmath>
 
 JogWheel::JogWheel(DeckPlayer& player, juce::Colour accentColour)
@@ -141,6 +142,7 @@ bool JogWheel::isEdgeZone(juce::Point<float> pt) const
 
 void JogWheel::paint(juce::Graphics& g)
 {
+    PERF_SCOPE(PerfMetricId::JogWheelPaint);
     auto bounds = getLocalBounds().toFloat();
     // Clamped max ~226px matching Turntable.tsx max-w-[230px]
     float diameter = juce::jmin(226.0f, juce::jmin(bounds.getWidth(), bounds.getHeight()) - 6.0f);

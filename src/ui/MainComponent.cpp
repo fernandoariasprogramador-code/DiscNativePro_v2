@@ -2,6 +2,7 @@
 #include "../audio/SamplerBank.h"
 #include "MidiModalComponent.h"
 #include "SettingsModalComponent.h"
+#include "PerfMonitorComponent.h"
 #include "GridEditorComponent.h"
 #include "WelcomeModalComponent.h"
 #include "CoverArtGenerator.h"
@@ -343,6 +344,11 @@ MainComponent::MainComponent()
         openSettings(0);
     };
 
+    // Performance monitor (non-modal)
+    topBar.onPerfClicked = [this]() {
+        openPerfMonitor();
+    };
+
     addChildComponent(fxPanel);
     fxPanel.setVisible(isFxPanelVisible);
     topBar.setFxActive(isFxPanelVisible);
@@ -644,6 +650,11 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
+    if (perfMonitorWindow != nullptr)
+    {
+        delete perfMonitorWindow.getComponent();
+        perfMonitorWindow = nullptr;
+    }
     QrCodeDjService::getInstance().setListener(nullptr);
     QrCodeDjService::getInstance().stop();
     if (automixEngine != nullptr)
@@ -1785,6 +1796,27 @@ void MainComponent::openSettings(int targetTab)
             settingsWindow->closeButtonPressed();
         }
     };
+}
+
+void MainComponent::openPerfMonitor()
+{
+    if (perfMonitorWindow != nullptr)
+    {
+        perfMonitorWindow->toFront(true);
+        return;
+    }
+
+    auto* modal = new PerfMonitorComponent(audioEngine, library);
+    juce::DialogWindow::LaunchOptions opt;
+    opt.dialogTitle = LanguageManager::trUtf8("Monitor de Rendimiento en Vivo", "Live Performance Monitor");
+    opt.dialogBackgroundColour = juce::Colour::fromRGB(16, 18, 24);
+    opt.content.setOwned(modal);
+    opt.resizable = true;
+    opt.useNativeTitleBar = true;
+    opt.escapeKeyTriggersCloseButton = true;
+    perfMonitorWindow = opt.launchAsync();
+    if (perfMonitorWindow != nullptr)
+        perfMonitorWindow->setResizeLimits(560, 400, 1200, 960);
 }
 
 void MainComponent::showWelcomeDialog()

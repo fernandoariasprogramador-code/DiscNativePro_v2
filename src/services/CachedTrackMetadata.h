@@ -57,4 +57,5 @@ struct CachedTrackMetadata
     bool vocalInMixWindow { false };
     std::vector<NoMixZone> noMixZones;
     std::vector<float> energyProfile;
+    juce::String youtubeVideoId;
 };

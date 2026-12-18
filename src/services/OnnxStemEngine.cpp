@@ -1,4 +1,5 @@
 #include "OnnxStemEngine.h"
+#include "PerfMonitor.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -258,6 +259,7 @@ bool OnnxStemEngine::separate(const juce::File& audioFile, const juce::File& out
                               const CancelFn& shouldCancel,
                               const ActivePlaybackFn& isPlaybackActive)
 {
+    PERF_SCOPE(PerfMetricId::FourStemWorker);
     juce::String err;
     if (!init(&err))
         return false;
