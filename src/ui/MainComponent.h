@@ -97,6 +97,7 @@ private:
     std::vector<TrackItem> automixPlaylist;
     std::vector<AutomixTransitionRecipe> automixRecipes;
     int automixCurrentIndex { -1 };
+    int automixPreloadedIndex { -1 };
     bool automixActive { false };
     int automixActiveDeck { 0 };
     bool smartAutomixBusy { false };
@@ -124,6 +125,7 @@ private:
     void updateAudioOutputForController(); // P82: salida de audio según controladora MIDI conectada
     void startAutomix(const std::vector<TrackItem>& tracks,
                       const std::vector<AutomixTransitionRecipe>& recipes = {});
+    bool loadNextValidAutomixTrack(int startIdx, int targetDeckIdx, int& outLoadedIdx);
     void stopAutomix();
     void onAutomixTransitionDone(int newActiveDeckIdx);
     void startSmartAutomix();

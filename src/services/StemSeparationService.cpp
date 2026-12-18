@@ -1,6 +1,7 @@
 #include "StemSeparationService.h"
 #include "LibraryCacheManager.h"
 #include "OnnxStemEngine.h"
+#include "../audio/ProjectAudioFormats.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
@@ -434,7 +435,7 @@ bool StemSeparationService::maybeEnqueue(const juce::File& audioFile)
     // muestra) que nunca se va a usar.
     {
         juce::AudioFormatManager fmt;
-        fmt.registerBasicFormats();
+        ProjectAudioFormats::registerAll(fmt);
         std::unique_ptr<juce::AudioFormatReader> r(fmt.createReaderFor(audioFile));
         if (r == nullptr)
             return false;

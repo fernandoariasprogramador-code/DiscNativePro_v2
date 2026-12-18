@@ -1,5 +1,6 @@
 #include "OnnxStemEngine.h"
 #include "PerfMonitor.h"
+#include "../audio/ProjectAudioFormats.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -270,7 +271,7 @@ bool OnnxStemEngine::separate(const juce::File& audioFile, const juce::File& out
 
     // ---------- 1. Decodificar a estéreo float ----------
     juce::AudioFormatManager fmt;
-    fmt.registerBasicFormats();
+    ProjectAudioFormats::registerAll(fmt);
     std::unique_ptr<juce::AudioFormatReader> reader(fmt.createReaderFor(audioFile));
     if (reader == nullptr)
         return false;

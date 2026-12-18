@@ -1,4 +1,5 @@
 #include "Mp3Exporter.h"
+#include "ProjectAudioFormats.h"
 
 #include <lame.h>
 #include <vector>
@@ -15,7 +16,7 @@ juce::String encodeWavToMp3(const juce::File& wavFile, const juce::File& outMp3,
         return "No se pudo sobrescribir el MP3 de salida";
 
     juce::AudioFormatManager formatManager;
-    formatManager.registerBasicFormats();
+    ProjectAudioFormats::registerAll(formatManager);
 
     std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(wavFile));
     if (reader == nullptr)

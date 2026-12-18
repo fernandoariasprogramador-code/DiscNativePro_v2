@@ -1,6 +1,7 @@
 #include "YouTubeService.h"
 #include "SecretStore.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -331,7 +332,7 @@ bool YouTubeService::isAudioPlaybackMode()
         if (json.isObject() && json.hasProperty("youtubePlaybackMode"))
             return json["youtubePlaybackMode"].toString().equalsIgnoreCase("audio");
     }
-    return false; // P69: default VIDEO (WebKit) en todas las plataformas
+    return true; // Solo Audio por defecto: pasa directo por DeckPlayer + DjMixer + AutomixTransitionEngine
 }
 
 void YouTubeService::setAudioPlaybackMode(bool audioMode)
@@ -1072,6 +1073,7 @@ YouTubeSearchResult YouTubeService::searchRadioTrack(const juce::String& artist,
 
     if (!hasPopularExtended)
     {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
         auto extRaw = searchPublic(artist.trim() + " " + title.trim() + " extended");
         std::unordered_set<juce::String> seenIds;
         for (const auto& r : raw)

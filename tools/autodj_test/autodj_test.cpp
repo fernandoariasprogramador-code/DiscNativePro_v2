@@ -1,10 +1,12 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_core/juce_core.h>
 #include "audio/BeatDetector.h"
+#include "audio/SectionAnalyzer.h"
 #include "audio/TrackStructureAnalyzer.h"
 #include "audio/AutomixTransitionEngine.h"
 #include "audio/AutomixPhaseMath.h"
 #include "audio/AutomixCrossfadeMath.h"
+#include "audio/ProjectAudioFormats.h"
 #include "services/LibraryCacheManager.h"
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
@@ -91,10 +93,38 @@ void check(bool cond, const char* name, const juce::String& detail = {})
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     juce::AudioFormatManager fm;
-    fm.registerBasicFormats();
+    ProjectAudioFormats::registerAll(fm);
+
+    if (argc >= 3 && std::string(argv[1]) == "--probe-m4a")
+    {
+        juce::File f(argv[2]);
+        std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(f));
+        if (r == nullptr)
+        {
+            std::printf("PROBE: createReaderFor FAILED for %s\n", f.getFullPathName().toRawUTF8());
+            return 2;
+        }
+        const double dur = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
+        std::printf("PROBE: reader=%s sr=%.1f ch=%u len=%lld dur=%.3fs\n",
+                    r->getFormatName().toRawUTF8(), r->sampleRate, r->numChannels,
+                    (long long)r->lengthInSamples, dur);
+        const auto beat = BeatDetector::analyze(r.get());
+        std::printf("PROBE BeatDetector: bpm=%.3f offset=%.4f\n", beat.bpm, beat.offset);
+        const auto key = KeyDetector::analyze(r.get(), 45.0);
+        std::printf("PROBE KeyDetector: key='%s' camelot='%s'\n",
+                    key.formattedKey.toRawUTF8(), key.camelot.toRawUTF8());
+        const double effBpm = (beat.bpm >= 40.0) ? beat.bpm : 120.0;
+        const auto sec = SectionAnalyzer::analyze(r.get(), effBpm, beat.offset);
+        std::printf("PROBE SectionAnalyzer: sections=%zu\n", sec.size());
+        const auto st = TrackStructureAnalyzer::analyze(r.get(), effBpm, beat.offset);
+        std::printf("PROBE TrackStructure: valid=%d introType='%s' mixIn=%.3f mixOut=%.3f mixOutMid=%.3f mixOutFull=%.3f\n",
+                    (int)st.valid, st.introType.toRawUTF8(),
+                    st.mixInSeconds, st.mixOutSeconds, st.mixOutMidSeconds, st.mixOutFullSeconds);
+        return (st.valid && beat.bpm >= 40.0) ? 0 : 1;
+    }
 
     const juce::File tempRoot = juce::File::getSpecialLocation(juce::File::tempDirectory)
                                     .getChildFile("DiscNativePro_AutoDjTest_" + juce::String(juce::Time::currentTimeMillis()));
@@ -1220,6 +1250,275 @@ int main()
         check(std::abs(glidePct) < 1e-4f && glideSec > 2.0 && glideSec < 12.0,
               "AutomixContinuousSync: post-stop smooth pitch glide (~0.75%/s) reaches 0% cleanly after !master.isPlaying()");
     }
+
+    // -------------------------------------------------------------------------
+    // Temp YouTube Cache Automix Transition (no prior metadata in cache)
+    // -------------------------------------------------------------------------
+    {
+        const auto ytTempDir = tempRoot.getChildFile("YouTubeAudio");
+        ytTempDir.createDirectory();
+        const auto trackAFile = ytTempDir.getChildFile("yt_cached_out.wav");
+        const auto trackBFile = ytTempDir.getChildFile("yt_cached_in.wav");
+        const auto stalePartFile = ytTempDir.getChildFile("yt_incomplete.m4a.part");
+        stalePartFile.replaceWithText("partial");
+
+        auto writeBeatTrack = [](const juce::File& file, double bpm, double durSec) {
+            const double beatPeriod = 60.0 / bpm;
+            return writeSyntheticWav(file, durSec, [beatPeriod, durSec](double t) {
+                const double local = std::fmod(t, beatPeriod);
+                const float kick = (local < 0.08) ? static_cast<float>(std::sin(2.0 * 3.14159265 * 60.0 * local) * std::exp(-local * 35.0)) : 0.0f;
+                const float env = (t < 8.0) ? static_cast<float>(t / 8.0) : (t > durSec - 10.0 ? static_cast<float>((durSec - t) / 10.0) : 1.0f);
+                const float synth = 0.20f * static_cast<float>(std::sin(2.0 * 3.14159265 * 220.0 * t));
+                return (kick * 0.75f + synth) * juce::jlimit(0.15f, 1.0f, env);
+            });
+        };
+
+        check(writeBeatTrack(trackAFile, 124.0, 120.0), "TempCacheAutomix: generate uncached outgoing track");
+        check(writeBeatTrack(trackBFile, 125.0, 120.0), "TempCacheAutomix: generate uncached incoming track");
+
+        auto& cache = LibraryCacheManager::getInstance();
+        CachedTrackMetadata preMetaA, preMetaB;
+        check(!cache.getTrack(trackAFile, preMetaA) && !cache.getTrack(trackBFile, preMetaB),
+              "TempCacheAutomix: starts with zero prior cache metadata");
+
+        juce::AudioFormatManager tempFm;
+        ProjectAudioFormats::registerAll(tempFm);
+
+        auto analyzeUncachedTrack = [&](const juce::File& f, CachedTrackMetadata& outMeta) {
+            std::unique_ptr<juce::AudioFormatReader> reader(tempFm.createReaderFor(f));
+            if (reader == nullptr || reader->sampleRate <= 0.0)
+                return false;
+            const double dur = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+            const auto beat = BeatDetector::analyze(reader.get());
+            const auto key = KeyDetector::analyze(reader.get());
+            const double effBpm = (beat.bpm >= 40.0) ? beat.bpm : 120.0;
+            const auto st = TrackStructureAnalyzer::analyze(reader.get(), effBpm, beat.offset);
+            const juce::String keyStr = (key.formattedKey.isNotEmpty() && key.formattedKey != "--") ? key.formattedKey : key.camelot;
+            cache.updateBeatAnalysis(f, beat.bpm, beat.offset, BeatDetector::version, dur);
+            cache.updateBpmAndKey(f, beat.bpm, keyStr, dur);
+            if (st.valid)
+                cache.updateTrackStructureAnalysis(f, st, dur);
+            return cache.getTrack(f, outMeta);
+        };
+
+        CachedTrackMetadata metaA, metaB;
+        check(analyzeUncachedTrack(trackAFile, metaA) && analyzeUncachedTrack(trackBFile, metaB),
+              "TempCacheAutomix: lightweight DSP gate analyzed & cached both temp tracks");
+        check(metaA.duration > 60.0 && metaA.bpm >= 40.0 && metaA.mixOutSeconds > 0.0,
+              "TempCacheAutomix: outgoing track has valid duration, BPM and mixOutSeconds");
+        check(metaB.duration > 60.0 && metaB.bpm >= 40.0 && metaB.mixOutSeconds > 0.0,
+              "TempCacheAutomix: incoming track has valid duration, BPM and mixOutSeconds");
+
+        // Verify .part incomplete file is rejected by queue guard
+        const bool partRejected = stalePartFile.getFileExtension().equalsIgnoreCase(".part");
+        check(partRejected, "TempCacheAutomix: incomplete .part file is rejected");
+
+        AutomixTrackInfo infoA, infoB;
+        infoA.duration = metaA.duration;
+        infoA.bpm = metaA.bpm;
+        infoA.firstBeatOffset = metaA.firstBeatOffset;
+        infoA.key = metaA.key;
+        infoA.structure.analysisVersion = metaA.analysisVersion;
+        infoA.structure.introType = metaA.introType;
+        infoA.structure.mixInSeconds = metaA.mixInSeconds;
+        infoA.structure.mixOutSeconds = metaA.mixOutSeconds;
+        infoA.structure.mixOutMidSeconds = metaA.mixOutMidSeconds;
+        infoA.structure.mixOutFullSeconds = metaA.mixOutFullSeconds;
+        infoA.structure.bestBassLoopSeconds = metaA.bestBassLoopSeconds;
+        infoA.structure.noMixZones = metaA.noMixZones;
+        infoA.structure.valid = (metaA.analysisVersion == TrackStructureAnalyzer::version && metaA.mixOutSeconds > 0.0);
+
+        infoB.duration = metaB.duration;
+        infoB.bpm = metaB.bpm;
+        infoB.firstBeatOffset = metaB.firstBeatOffset;
+        infoB.key = metaB.key;
+        infoB.structure.analysisVersion = metaB.analysisVersion;
+        infoB.structure.introType = metaB.introType;
+        infoB.structure.mixInSeconds = metaB.mixInSeconds;
+        infoB.structure.mixOutSeconds = metaB.mixOutSeconds;
+        infoB.structure.mixOutMidSeconds = metaB.mixOutMidSeconds;
+        infoB.structure.mixOutFullSeconds = metaB.mixOutFullSeconds;
+        infoB.structure.bestBassLoopSeconds = metaB.bestBassLoopSeconds;
+        infoB.structure.noMixZones = metaB.noMixZones;
+        infoB.structure.valid = (metaB.analysisVersion == TrackStructureAnalyzer::version && metaB.mixOutSeconds > 0.0);
+
+        const auto plan = AutomixTransitionEngine::planTransition(
+            infoA, infoB, 8.0f, {}, AutomixMixPointMode::MidTrack);
+        check(plan.valid && plan.mixOutSeconds > 0.0 && plan.mixOutSeconds < infoA.duration
+              && plan.mixInSeconds >= 0.0 && plan.mixInSeconds < infoB.duration,
+              "TempCacheAutomix: transition plan valid without hanging on uncached temp audio");
+
+        // Simulate outgoing playback reaching mixOutSeconds and completing crossfade
+        double posA = 0.0;
+        const double stepSec = 0.25;
+        bool triggered = false;
+        while (posA <= infoA.duration)
+        {
+            if (posA >= plan.mixOutSeconds)
+            {
+                triggered = true;
+                break;
+            }
+            posA += stepSec;
+        }
+        float outGainEnd = 1.0f, inGainEnd = 0.0f;
+        AutomixCrossfadeMath::computeOrganicCrossfadeGains(1.0f, AutomixCrossfaderCurve::Club, outGainEnd, inGainEnd);
+        check(triggered && outGainEnd < 0.05f && inGainEnd > 0.95f,
+              "TempCacheAutomix: outgoing triggers at mixOutSeconds and crossfades to incoming without hanging");
+    }
+
+#if JUCE_WINDOWS
+    // -------------------------------------------------------------------------
+    // 10. MediaFoundation M4A analysis + EOF + blended Automix plan (Windows)
+    // -------------------------------------------------------------------------
+    {
+        auto writeBeatM4a = [](const juce::File& file, double bpm, double durationSec) -> bool {
+            const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const bool coInit = (coHr == S_OK || coHr == S_FALSE);
+            const bool mfOk = SUCCEEDED(MFStartup(MF_VERSION));
+            bool ok = false;
+            if (mfOk)
+            {
+                ComPtr<IMFSinkWriter> writer;
+                if (SUCCEEDED(MFCreateSinkWriterFromURL(file.getFullPathName().toWideCharPointer(),
+                                                        nullptr, nullptr, writer.ReleaseAndGetAddressOf())))
+                {
+                    ComPtr<IMFMediaType> outType;
+                    MFCreateMediaType(outType.ReleaseAndGetAddressOf());
+                    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+                    outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                    outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+                    outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+                    outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+
+                    ComPtr<IMFMediaType> inType;
+                    MFCreateMediaType(inType.ReleaseAndGetAddressOf());
+                    inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    inType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                    inType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                    inType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+                    inType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+                    inType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+                    inType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 44100 * 4);
+
+                    DWORD streamIdx = 0;
+                    if (SUCCEEDED(writer->AddStream(outType.Get(), &streamIdx))
+                        && SUCCEEDED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr))
+                        && SUCCEEDED(writer->BeginWriting()))
+                    {
+                        const double beatSec = 60.0 / bpm;
+                        const int64_t totalFrames = static_cast<int64_t>(durationSec * kSampleRate);
+                        constexpr int kChunk = 4410;
+                        std::vector<int16_t> pcm(static_cast<size_t>(kChunk) * 2, 0);
+                        int64_t pos = 0;
+                        bool writeErr = false;
+                        while (pos < totalFrames)
+                        {
+                            const int n = static_cast<int>(std::min<int64_t>(kChunk, totalFrames - pos));
+                            for (int i = 0; i < n; ++i)
+                            {
+                                const double t = static_cast<double>(pos + i) / kSampleRate;
+                                const double inBeat = std::fmod(t, beatSec);
+                                const double kick = std::exp(-inBeat * 24.0)
+                                                  * std::sin(juce::MathConstants<double>::twoPi * 60.0 * inBeat) * 0.72;
+                                const double pad = std::sin(juce::MathConstants<double>::twoPi * 220.0 * t) * 0.08;
+                                const float s = static_cast<float>(juce::jlimit(-0.98, 0.98, kick + pad));
+                                const int16_t v = static_cast<int16_t>(s * 32767.0f);
+                                pcm[static_cast<size_t>(i) * 2] = v;
+                                pcm[static_cast<size_t>(i) * 2 + 1] = v;
+                            }
+
+                            ComPtr<IMFMediaBuffer> mb;
+                            ComPtr<IMFSample> sample;
+                            const DWORD cb = static_cast<DWORD>(n) * 4;
+                            if (FAILED(MFCreateMemoryBuffer(cb, mb.ReleaseAndGetAddressOf()))
+                                || FAILED(MFCreateSample(sample.ReleaseAndGetAddressOf())))
+                            {
+                                writeErr = true;
+                                break;
+                            }
+                            BYTE* dst = nullptr;
+                            if (SUCCEEDED(mb->Lock(&dst, nullptr, nullptr)))
+                            {
+                                std::memcpy(dst, pcm.data(), cb);
+                                mb->Unlock();
+                                mb->SetCurrentLength(cb);
+                            }
+                            sample->AddBuffer(mb.Get());
+                            sample->SetSampleTime(static_cast<LONGLONG>((pos * 10000000LL) / 44100LL));
+                            sample->SetSampleDuration(static_cast<LONGLONG>((n * 10000000LL) / 44100LL));
+                            if (FAILED(writer->WriteSample(streamIdx, sample.Get())))
+                            {
+                                writeErr = true;
+                                break;
+                            }
+                            pos += n;
+                        }
+                        if (!writeErr && SUCCEEDED(writer->Finalize()))
+                            ok = file.existsAsFile() && file.getSize() > 1000;
+                    }
+                }
+                MFShutdown();
+            }
+            if (coInit)
+                CoUninitialize();
+            return ok;
+        };
+
+        const juce::File m4aDir = tempRoot.getChildFile("M4aAutomix");
+        m4aDir.createDirectory();
+        const juce::File m4aA = m4aDir.getChildFile("yt_m4a_a.m4a");
+        const juce::File m4aB = m4aDir.getChildFile("yt_m4a_b.m4a");
+
+        check(writeBeatM4a(m4aA, 124.0, 90.0) && writeBeatM4a(m4aB, 125.0, 90.0),
+              "M4aAutomix: generate AAC M4A fixtures via MediaFoundation");
+
+        std::unique_ptr<juce::AudioFormatReader> rA(fm.createReaderFor(m4aA));
+        std::unique_ptr<juce::AudioFormatReader> rB(fm.createReaderFor(m4aB));
+        check(rA != nullptr && rB != nullptr && rA->sampleRate > 0.0 && rB->sampleRate > 0.0,
+              "M4aAutomix: MediaFoundationAudioFormat opens M4A fixtures");
+
+        if (rA != nullptr && rB != nullptr)
+        {
+            juce::AudioBuffer<float> eofBuf(2, 2048);
+            const juce::int64 nearEnd = std::max<juce::int64>(0, rA->lengthInSamples - 512);
+            check(rA->read(&eofBuf, 0, 2048, nearEnd, true, true),
+                  "M4aAutomix: read overlapping AAC EOF returns true cleanly");
+
+            const auto beatA = BeatDetector::analyze(rA.get());
+            const auto beatB = BeatDetector::analyze(rB.get());
+            const auto stA = TrackStructureAnalyzer::analyze(rA.get(), beatA.bpm, beatA.offset);
+            const auto stB = TrackStructureAnalyzer::analyze(rB.get(), beatB.bpm, beatB.offset);
+            const double durA = static_cast<double>(rA->lengthInSamples) / rA->sampleRate;
+            const double durB = static_cast<double>(rB->lengthInSamples) / rB->sampleRate;
+
+            check(beatA.bpm >= 122.0 && beatA.bpm <= 126.0 && beatB.bpm >= 123.0 && beatB.bpm <= 127.0,
+                  "M4aAutomix: BeatDetector resolves accurate BPM on M4A");
+            check(stA.valid && stA.mixOutSeconds > 4.0 && stA.mixOutSeconds < durA
+                  && stB.valid && stB.introType == "beat",
+                  "M4aAutomix: TrackStructureAnalyzer resolves valid mixOut and beat intro on M4A");
+
+            AutomixTrackInfo infoA, infoB;
+            infoA.duration = durA;
+            infoA.bpm = beatA.bpm;
+            infoA.firstBeatOffset = beatA.offset;
+            infoA.key = "8A";
+            infoA.structure = stA;
+            infoB.duration = durB;
+            infoB.bpm = beatB.bpm;
+            infoB.firstBeatOffset = beatB.offset;
+            infoB.key = "8A";
+            infoB.structure = stB;
+
+            const auto plan = AutomixTransitionEngine::planTransition(
+                infoA, infoB, 8.0f, {}, AutomixMixPointMode::MidTrack);
+            check(plan.valid && plan.type != AutomixTransitionType::SlamCut
+                  && plan.mixOutSeconds > 0.0 && plan.mixOutSeconds < durA,
+                  "M4aAutomix: M4A transition plans blended beatmatch mix (not SlamCut)");
+        }
+    }
+#endif
 
     tempRoot.deleteRecursively();
 

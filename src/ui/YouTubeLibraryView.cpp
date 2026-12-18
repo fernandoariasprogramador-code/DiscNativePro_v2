@@ -5,7 +5,9 @@
 #include "../services/LibraryCacheManager.h"
 #include "UiPalette.h"
 #include <algorithm>
+#include <chrono>
 #include <thread>
+#include <unordered_set>
 
 namespace
 {
@@ -477,44 +479,63 @@ void YouTubeLibraryView::performRadioAiSearch(const juce::String& requestText)
                 return;
             }
 
-            safeThis->statusLabel.setText(LanguageManager::trUtf8(
-                "Resolviendo temas en YouTube...",
-                "Resolving tracks on YouTube..."), juce::dontSendNotification);
+            safeThis->searchResults.clear();
+            safeThis->table.updateContent();
+            safeThis->table.repaint();
+            safeThis->statusLabel.setText(
+                LanguageManager::trUtf8("Buscando 0 / ", "Searching 0 / ")
+                    + juce::String(targetCount) + "...",
+                juce::dontSendNotification);
 
             std::thread([safeThis, gen, cancel, candidates, targetCount]() {
-                std::vector<YouTubeSearchResult> resolved;
-                std::unordered_map<juce::String, juce::String> genresMap;
+                std::unordered_set<juce::String> seenIds;
+                int resolvedCount = 0;
 
                 for (const auto& c : candidates)
                 {
                     if (cancel->load())
                         return;
-                    if (static_cast<int>(resolved.size()) >= targetCount)
+                    if (resolvedCount >= targetCount)
                         break;
 
                     auto yt = YouTubeService::searchRadioTrack(c.artist, c.title);
-                    if (yt.id.isEmpty())
-                        continue;
+                    if (cancel->load())
+                        return;
 
-                    if (genresMap.find(yt.id) == genresMap.end())
+                    if (yt.id.isNotEmpty() && seenIds.insert(yt.id).second)
                     {
-                        genresMap[yt.id] = c.genre;
-                        resolved.push_back(std::move(yt));
+                        ++resolvedCount;
+                        const int currentCount = resolvedCount;
+                        const juce::String genre = c.genre;
+                        juce::MessageManager::callAsync([safeThis, gen, cancel, yt = std::move(yt),
+                                                         genre, currentCount, targetCount]() mutable {
+                            if (safeThis == nullptr || safeThis->radioGeneration != gen || cancel->load())
+                                return;
+
+                            safeThis->radioGenresByVideoId[yt.id] = genre;
+                            safeThis->searchResults.push_back(std::move(yt));
+                            safeThis->table.updateContent();
+                            safeThis->table.repaint();
+                            safeThis->statusLabel.setText(
+                                LanguageManager::trUtf8("Buscando ", "Searching ")
+                                    + juce::String(currentCount) + " / " + juce::String(targetCount) + "...",
+                                juce::dontSendNotification);
+                        });
+                    }
+
+                    // Pacing anti-rate-limit (250-350 ms) entre consultas, cancelable al instante.
+                    if (resolvedCount < targetCount)
+                    {
+                        for (int s = 0; s < 6 && !cancel->load(); ++s)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 }
 
-                juce::MessageManager::callAsync([safeThis, gen, cancel, resolved = std::move(resolved),
-                                                 genresMap = std::move(genresMap)]() mutable {
+                juce::MessageManager::callAsync([safeThis, gen, cancel]() {
                     if (safeThis == nullptr || safeThis->radioGeneration != gen || cancel->load())
                         return;
 
                     safeThis->isSearching = false;
-                    safeThis->searchResults = std::move(resolved);
-                    for (const auto& kv : genresMap)
-                        safeThis->radioGenresByVideoId[kv.first] = kv.second;
-                    safeThis->table.updateContent();
-                    safeThis->table.repaint();
-
                     if (safeThis->searchResults.empty())
                     {
                         safeThis->statusLabel.setText(LanguageManager::trUtf8(

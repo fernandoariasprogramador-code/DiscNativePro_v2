@@ -504,17 +504,33 @@ MainComponent::MainComponent()
             stopAutomix();
             return;
         }
-        int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
-        int nextIndex = automixCurrentIndex + 1;
+        const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+        const int searchStart = automixCurrentIndex + 1;
         automixRecipes.clear();
-        if (nextIndex >= 0 && nextIndex < (int)automixPlaylist.size())
+
+        if (searchStart >= 0 && searchStart < static_cast<int>(automixPlaylist.size()))
         {
-            if (freeDeck == 0)
-                deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+            const auto& freePlayer = audioEngine.getDeck(freeDeck);
+            // Si ya está precargada la misma pista válida en el plato libre, no recargarla en caliente.
+            if (automixPreloadedIndex >= searchStart
+                && automixPreloadedIndex < static_cast<int>(automixPlaylist.size())
+                && freePlayer.isLoaded()
+                && freePlayer.getCurrentFile() == automixPlaylist[static_cast<size_t>(automixPreloadedIndex)].file)
+            {
+                return;
+            }
+
+            int loadedIdx = -1;
+            if (loadNextValidAutomixTrack(searchStart, freeDeck, loadedIdx))
+            {
+                automixPreloadedIndex = loadedIdx;
+                if (automixEngine != nullptr)
+                    automixEngine->startMonitoring(automixActiveDeck, freeDeck);
+            }
             else
-                deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
-            if (automixEngine != nullptr)
-                automixEngine->startMonitoring(automixActiveDeck, freeDeck);
+            {
+                automixPreloadedIndex = -1;
+            }
         }
     };
     library.onOpenSettings = [this](int targetTab) {
@@ -932,6 +948,14 @@ void MainComponent::timerCallback()
         return;
 
     automixEngine->update();
+
+    // Si solo quedaba 1 pista válida en reproducción (sin entrante precargada) y ya terminó, cerrar Automix limpio.
+    if (automixPreloadedIndex < 0
+        && !automixEngine->isActive()
+        && !audioEngine.getDeck(automixActiveDeck).isPlaying())
+    {
+        stopAutomix();
+    }
 }
 
 bool MainComponent::keyPressed(const juce::KeyPress& key)
@@ -1201,6 +1225,35 @@ void MainComponent::toggleSamplerPanel()
     resized();
 }
 
+bool MainComponent::loadNextValidAutomixTrack(int startIdx, int targetDeckIdx, int& outLoadedIdx)
+{
+    outLoadedIdx = -1;
+    auto& targetComp = (targetDeckIdx == 0) ? deck1 : deck2;
+    auto& targetPlayer = audioEngine.getDeck(targetDeckIdx);
+
+    for (int idx = std::max(0, startIdx); idx < static_cast<int>(automixPlaylist.size()); ++idx)
+    {
+        const auto& candidate = automixPlaylist[static_cast<size_t>(idx)];
+        if (!candidate.file.existsAsFile()
+            || candidate.file.getFileExtension().equalsIgnoreCase(".part")
+            || candidate.file.getSize() <= 0)
+        {
+            juce::Logger::writeToLog("Automix: saltando pista inválida o no descargada (" + candidate.title + ")");
+            continue;
+        }
+
+        targetComp.loadAudioFile(candidate.file, DeckComponent::LoadOrigin::Automix);
+        if (targetPlayer.isLoaded() && !targetComp.isVideoModeActive())
+        {
+            outLoadedIdx = idx;
+            return true;
+        }
+
+        juce::Logger::writeToLog("Automix: error al cargar pista en bandeja, saltando (" + candidate.file.getFileName() + ")");
+    }
+    return false;
+}
+
 void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
                                  const std::vector<AutomixTransitionRecipe>& recipes)
 {
@@ -1212,13 +1265,14 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
 
     automixPlaylist = tracks;
     automixRecipes = recipes;
+    automixPreloadedIndex = -1;
     automixActive = true;
 
     // Regla 4: desactivar Tempo Blend para nunca alterar la velocidad de la pista saliente A
     audioEngine.setTempoBlend(false);
 
-    bool d1Playing = deck1.isPlaying() || deck1.isVideoPlayingActive() || audioEngine.getDeck(0).isPlaying();
-    bool d2Playing = deck2.isPlaying() || deck2.isVideoPlayingActive() || audioEngine.getDeck(1).isPlaying();
+    const bool d1AudioPlaying = audioEngine.getDeck(0).isLoaded() && audioEngine.getDeck(0).isPlaying();
+    const bool d2AudioPlaying = audioEngine.getDeck(1).isLoaded() && audioEngine.getDeck(1).isPlaying();
 
     auto recipeAt = [&](int idx) -> AutomixTransitionRecipe {
         if (idx >= 0 && idx < static_cast<int>(automixRecipes.size()))
@@ -1226,47 +1280,63 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
         return {};
     };
 
-    if (d1Playing || d2Playing)
+    if (d1AudioPlaying || d2AudioPlaying)
     {
         int playingDeck = 0;
-        if (d2Playing && !d1Playing)
+        if (d2AudioPlaying && !d1AudioPlaying)
             playingDeck = 1;
-        else if (d1Playing && !d2Playing)
+        else if (d1AudioPlaying && !d2AudioPlaying)
             playingDeck = 0;
         else
             playingDeck = (audioEngine.getMixer().getCrossfader() > 0.0f) ? 1 : 0;
 
-        int otherDeck = (playingDeck == 0) ? 1 : 0;
+        const int otherDeck = (playingDeck == 0) ? 1 : 0;
         audioEngine.setCrossfader((playingDeck == 0) ? -1.0f : 1.0f);
 
-        if (otherDeck == 0)
-            deck1.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
-        else
-            deck2.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
+        int loadedIdx = -1;
+        if (!loadNextValidAutomixTrack(0, otherDeck, loadedIdx))
+        {
+            stopAutomix();
+            library.setQueueMessage(LanguageManager::trUtf8(
+                "No hay pistas válidas para iniciar Automix",
+                "No valid tracks to start Automix"));
+            return;
+        }
 
         automixActiveDeck = playingDeck;
         automixCurrentIndex = -1;
+        automixPreloadedIndex = loadedIdx;
         library.setAutomixPlayingIndex(-1);
 
         if (automixEngine != nullptr)
-            automixEngine->startMonitoring(playingDeck, otherDeck, recipeAt(0));
+            automixEngine->startMonitoring(playingDeck, otherDeck, recipeAt(loadedIdx));
     }
     else
     {
+        int firstIdx = -1;
+        if (!loadNextValidAutomixTrack(0, 0, firstIdx))
+        {
+            stopAutomix();
+            library.setQueueMessage(LanguageManager::trUtf8(
+                "No hay pistas válidas para iniciar Automix",
+                "No valid tracks to start Automix"));
+            return;
+        }
+
         automixActiveDeck = 0;
-        automixCurrentIndex = 0;
-        deck1.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
+        automixCurrentIndex = firstIdx;
         audioEngine.getDeck(0).play();
         audioEngine.setCrossfader(-1.0f);
 
-        if (automixPlaylist.size() >= 2)
+        int secondIdx = -1;
+        if (loadNextValidAutomixTrack(firstIdx + 1, 1, secondIdx))
         {
-            deck2.loadAudioFile(automixPlaylist[1].file, DeckComponent::LoadOrigin::Automix);
+            automixPreloadedIndex = secondIdx;
             if (automixEngine != nullptr)
-                automixEngine->startMonitoring(0, 1, recipeAt(1));
+                automixEngine->startMonitoring(0, 1, recipeAt(secondIdx));
         }
 
-        library.setAutomixPlayingIndex(0);
+        library.setAutomixPlayingIndex(firstIdx);
     }
 
     library.setAutomixRunning(true);
@@ -1278,6 +1348,7 @@ void MainComponent::stopAutomix()
         automixEngine->stop();
     automixActive = false;
     automixCurrentIndex = -1;
+    automixPreloadedIndex = -1;
     automixPlaylist.clear();
     automixRecipes.clear();
 
@@ -1731,13 +1802,15 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
         return;
 
     automixActiveDeck = newActiveDeckIdx;
-    automixCurrentIndex += 1;
+    automixCurrentIndex = (automixPreloadedIndex >= 0) ? automixPreloadedIndex : (automixCurrentIndex + 1);
+    automixPreloadedIndex = -1;
     library.setAutomixPlayingIndex(automixCurrentIndex);
 
-    const int nextIndex = automixCurrentIndex + 1;
-    if (nextIndex >= static_cast<int>(automixPlaylist.size()))
+    const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+    int nextLoadedIdx = -1;
+    if (!loadNextValidAutomixTrack(automixCurrentIndex + 1, freeDeck, nextLoadedIdx))
     {
-        // Última pista sonando: dejarla terminar naturalmente y limpiar la cola
+        // Última pista válida sonando: dejarla terminar naturalmente y limpiar la cola
         automixActive = false;
         juce::Component::SafePointer<MainComponent> safeThis(this);
         juce::Timer::callAfterDelay(1500, [safeThis]() {
@@ -1750,15 +1823,10 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
         return;
     }
 
-    const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
-    if (freeDeck == 0)
-        deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
-    else
-        deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
-
+    automixPreloadedIndex = nextLoadedIdx;
     AutomixTransitionRecipe nextRecipe;
-    if (nextIndex < static_cast<int>(automixRecipes.size()))
-        nextRecipe = automixRecipes[static_cast<size_t>(nextIndex)];
+    if (nextLoadedIdx < static_cast<int>(automixRecipes.size()))
+        nextRecipe = automixRecipes[static_cast<size_t>(nextLoadedIdx)];
 
     if (automixEngine != nullptr)
         automixEngine->startMonitoring(automixActiveDeck, freeDeck, nextRecipe);

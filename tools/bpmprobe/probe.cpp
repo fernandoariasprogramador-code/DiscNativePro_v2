@@ -1,5 +1,6 @@
 ﻿#include <juce_audio_formats/juce_audio_formats.h>
 #include "audio/BeatDetector.h"
+#include "audio/ProjectAudioFormats.h"
 #include <cstdio>
 
 int wmain (int argc, wchar_t** argv)
@@ -7,7 +8,7 @@ int wmain (int argc, wchar_t** argv)
     if (argc < 2) { std::printf ("uso: bpmprobe.exe <archivo>\n"); return 1; }
 
     juce::AudioFormatManager fm;
-    fm.registerBasicFormats();
+    ProjectAudioFormats::registerAll(fm);
 
     juce::File f { juce::String (argv[1]) };
     std::printf ("fichero: %s\n", f.getFileName().toRawUTF8());

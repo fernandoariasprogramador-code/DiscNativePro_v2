@@ -1,3 +1,35 @@
+# Walkthrough — Fix Automix con Caché YouTube + Solo Audio por Defecto + Radio IA Progresiva (20 temas) (2026-12-18)
+
+## Diagnóstico de la Causa Raíz (Cuelgue de Automix con Caché de YouTube)
+Al encolar temas descargados a caché temporal desde YouTube y pulsar Automix:
+1. **`startAutomixBtn.onClick` en [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) salteaba `ensureTracksAnalyzedAndRun(...)`** cuando `automixQueue` no estaba vacía, lanzando `MainComponent::startAutomix(...)` con pistas sin analizar (`bpm = 0`, `key = "--"`, `mixInSeconds = 0`, `mixOutSeconds = 0`, `analysisVersion = 0`).
+2. **Sin tolerancia a fallos/faltantes en el plato entrante:** en `MainComponent::startAutomix(...)` / `onAutomixTransitionDone(...)` / `onAutomixQueueChanged(...)`, si una pista entrante no existía o fallaba al cargarse, `deckB.isLoaded()` quedaba `false` y `AutomixTransitionEngine::update()` retornaba indefinidamente en `if (!deckB.isLoaded()) return;`, dejando colgado el plato saliente hasta el final sin mezclar ni saltar al siguiente ítem válido.
+3. **Plato saliente en modo Video / audio externo + default de Video:** `YouTubeService::isAudioPlaybackMode()` devolvía `false` (modo Video Web) cuando `settings.json` no tenía la clave, y `MainComponent::startAutomix` podía iniciar `startMonitoring` sobre un plato en modo video cuyo `DeckPlayer` no tenía audio cargado ni en reproducción (`!deckA.isLoaded()` / `!deckA.isPlaying()`).
+
+## Cambios Realizados
+
+### 1. Gate DSP previo y resiliencia en Automix ([LibraryComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.h), [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp), [MainComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.h), [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp))
+- `addToAutomixQueue(...)` descarta archivos inexistentes o `.part`, hidrata metadatos cacheados (`hydrateTrackFromCache`), calcula `duration` vía `AudioFormatReader` si falta y notifica `onAutomixQueueChanged` cuando `automixRunning` está activo.
+- `startAutomixBtn.onClick` encola a `ensureTracksAnalyzedAndRun(automixQueue, /*useAI=*/false, /*preserveOrder=*/true)` para ejecutar `AutomixPrepThread` (`BeatDetector` + `KeyDetector` + `SectionAnalyzer` + `TrackStructureAnalyzer`, cero Stems) antes de iniciar la mezcla respetando el orden de la cola manual.
+- `MainComponent::loadNextValidAutomixTrack(...)` + `automixPreloadedIndex`: si una pista de la cola falta, es `.part` o falla al cargar en bandeja, registra el aviso en el log, salta automáticamente a la siguiente pista válida y nunca deja colgado el plato saliente; `startAutomix(...)` verifica además que el plato saliente tenga audio real cargado y sonando en `AudioEngine::getDeck(...)`.
+
+### 2. YouTube en modo Solo Audio por defecto ([YouTubeService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.cpp))
+- `YouTubeService::isAudioPlaybackMode()` devuelve `true` por defecto si `youtubePlaybackMode` no está definido en `settings.json` (flujo directo por `DeckPlayer` + `DjMixer` + `AutomixTransitionEngine` sin WebView).
+
+### 3. Radio IA con 20 temas por defecto y carga progresiva ([YouTubeLibraryView.h](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.h), [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp), [YouTubeService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.cpp))
+- `radioTrackCount` fijado en `20` por defecto (conservando ciclo `3 / 5 / 10 / 20`).
+- `performRadioAiSearch(...)` inserta cada tema resuelto fila por fila vía `MessageManager::callAsync` con progreso `"Buscando X / 20..."` / `"Searching X / 20..."`, cancelación atómica por generación y *pacing* anti-rate-limit (~`300 ms` entre candidatos y `150 ms` antes de búsqueda `extended`), manteniendo 0 descargas de audio automáticas al listar.
+
+### 4. Nuevo test en `autodj_test.cpp` ([autodj_test.cpp](file:///d:/Nacho%20DEV/DJ/tools/autodj_test/autodj_test.cpp))
+- Añadido bloque `TempCacheAutomix` que genera pistas sin metadatos previos en carpeta temporal `YouTubeAudio`, ejecuta el gate DSP ligero (`BeatDetector` + `KeyDetector` + `TrackStructureAnalyzer` → `LibraryCacheManager`), valida el rechazo de `.part`, planifica la transición y verifica el disparo en `mixOutSeconds` y el crossfade completo hasta el plato entrante.
+
+## Verificación
+- **Compilación Release:** `cmake --build build --config Release --target DiscNativePro autodj_test` → **0 errores y 0 warnings**.
+- **Tests (`autodj_test.exe`):** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+- **Relanzamiento Release:** [DiscNativePro.exe](file:///d:/Nacho%20DEV/DJ/build/DiscNativePro_artefacts/Release/DiscNativePro.exe) levantado y verificado activo.
+
+---
+
 # Walkthrough — Buscador YouTube y Radio IA: Solo Lista + Ranking Extended/Vistas + Caché Bajo Demanda (2026-12-18)
 
 ## Objetivo
@@ -6478,3 +6510,27 @@ el medido con S3 (0.8 % / ~20 MB).
 ### Verificación
 - **Compilación Release**: `cmake --build build --config Release --target DiscNativePro autodj_test` → **0 errores, 0 warnings** en los archivos tocados.
 - **Tests (`autodj_test.exe`)**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+
+
+## Fix Automix y Análisis DSP con pistas `.m4a` de YouTube en Windows (MediaFoundation / DASH `edts` + EOF + Registro global)
+
+### Diagnóstico raíz verificado sobre los 3 puntos
+1. **Registro de `MediaFoundationAudioFormat` (`AudioFormatManager`):** `AudioEngine` sí registraba `MediaFoundationAudioFormat` en `#if JUCE_WINDOWS` (y lo propagaba a `DeckPlayer`, `LibraryComponent`, `AutomixPrepThread`, `AsyncFolderScanner` y `UsbLibraryView`), pero 5 instancias independientes llamaban solo a `registerBasicFormats()`: `OnnxStemEngine.cpp` (2-stem JIT de Automix y 4-stem), `StemSeparationService.cpp`, `Mp3Exporter.cpp`, `autodj_test.cpp` y `bpmprobe/probe.cpp`, por lo que `createReaderFor()` devolvía `nullptr` para `.m4a`.
+2. **Lectura y contenedor en `MediaFoundationAudioFormat_win.h` (causa raíz crítica en DASH `.m4a` reales):**
+   - Al inspeccionar archivos reales de la caché `YouTubeAudio` (`481mg6lXQ2I.m4a`), las descargas DASH fragmentadas de YouTube (`moov -> mvex`) que incluyen una caja `edts`/`elst` provocaban que Windows Media Foundation (`MFCreateSourceReaderFromURL`) devolviera `MF_SOURCE_READERF_ENDOFSTREAM` con `0` muestras desde el propio `pos = 0` (`duration` válida, pero lectura `ok = 0`, silencio total, `bpm = 0`, `key = '--'`, `sections = 0` y `TrackStructure valid = 0`).
+   - Además, `MediaFoundationAudioReader::readSamples()` devolvía `samplesRead > 0` (`false` al alcanzar `ENDOFSTREAM` por padding AAC antes de `MF_PD_DURATION`), haciendo abortar por completo a `TrackStructureAnalyzer::analyze`, `SectionAnalyzer::analyze` y `KeyDetector::readMonoRange`, descartando muestras del último paquete si llegaba con flag `ENDOFSTREAM`, carecía de `CoInitializeEx(COINIT_MULTITHREADED)` / `MFShutdown()` balanceados en hilos worker y desplazaba el `residualBuffer` en `O(N^2)`.
+3. **Propagación de análisis estructural en `LibraryComponent` (`AutomixPrepThread`):** cuando `BeatDetector` devolvía `bpm == 0` en una pista sin transientes claros, `effectiveBpm > 0.0` saltaba `TrackStructureAnalyzer::analyze` dejando `mixOutSeconds = 0.0` y `analysisVersion = 0`.
+
+### Cambios implementados
+- **[ProjectAudioFormats.h](file:///d:/Nacho%20DEV/DJ/src/audio/ProjectAudioFormats.h)**: helper centralizado `ProjectAudioFormats::registerAll(juce::AudioFormatManager&)` (`registerBasicFormats()` + `MediaFoundationAudioFormat` en Windows), conectado en [AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp#L214), [OnnxStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/OnnxStemEngine.cpp#L273), [StemSeparationService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.cpp#L438), [Mp3Exporter.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/Mp3Exporter.cpp#L19), [autodj_test.cpp](file:///d:/Nacho%20DEV/DJ/tools/autodj_test/autodj_test.cpp#L99) y [probe.cpp](file:///d:/Nacho%20DEV/DJ/tools/bpmprobe/probe.cpp#L11).
+- **[MediaFoundationAudioFormat_win.h](file:///d:/Nacho%20DEV/DJ/src/audio/MediaFoundationAudioFormat_win.h)**:
+  - `detail_mf::findFragmentedMp4EdtsTagOffsets` + `PatchedM4aIStream` (`IStream` solo lectura + `MFCreateMFByteStreamOnStream`) que enmascara en memoria `'edts'` → `'free'` solo en MP4 fragmentados (`moov -> mvex`) sin modificar archivos en disco.
+  - `NOMINMAX`/`WIN32_LEAN_AND_MEAN`, `CoInitializeEx(COINIT_MULTITHREADED)` + `MFShutdown()` pareado en el destructor.
+  - `readSamples()` procesa `mfSample` antes de evaluar `ENDOFSTREAM`, evita `SetCurrentPosition` pasado EOF, rellena con ceros hasta `targetSamples` devolviendo `true` en EOF AAC limpio, evita UB por desplazamiento con signo en `pcm16` y usa cursor `residualReadOffset` `O(1)`.
+- **[LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp#L1166-L1170)**: `runLightweightDspAnalysisForFile` ejecuta `TrackStructureAnalyzer::analyze` usando `120.0 BPM` de respaldo si `effectiveBpm < 40.0` para poblar siempre `mixInSeconds`, `mixOutSeconds` e `introType`.
+- **[autodj_test.cpp](file:///d:/Nacho%20DEV/DJ/tools/autodj_test/autodj_test.cpp#L1395-L1522)**: nueva prueba `M4aAutomix` (en Windows) que codifica `.m4a` reales con `IMFSinkWriter`, verifica apertura por `MediaFoundationAudioFormat`, lectura solapando EOF AAC, `BeatDetector`, `TrackStructureAnalyzer` (`mixOutSeconds > 4 && < dur`) y planificación de transición mezclada (`!= SlamCut`).
+
+### Verificación
+- **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: **0 errores** y **0 warnings** en los archivos nuevos y modificados.
+- **Sonda real sobre caché YouTube (`autodj_test.exe --probe-m4a`)**: `481mg6lXQ2I.m4a` (DASH con `edts`) pasó de `ok=0 / bpm=0 / valid=0` a `bpm=93.800`, `key='8A / Am'`, `sections=1`, `introType='beat'`, `mixIn=0.615s`, `mixOut=62.022s`; `4eJIop4i7VI.m4a`, `6UT45VtK-Y4.m4a`, `vRBgZ4aMPio.m4a` y `sCEV3YzPCnw.m4a` completaron lectura al 100 % con `mixOut` y estructura válidos.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (incluyendo los 6 checks de `M4aAutomix`).

@@ -87,7 +87,7 @@ private:
     std::unordered_map<juce::String, juce::uint32> recentlyAddedUntilMs;
     bool hadActiveDownloadsOnTick { false };
     CurrentTrackContext activeTrackCtx;
-    int radioTrackCount { 5 };
+    int radioTrackCount { 20 };
     uint64_t radioGeneration { 0 };
     std::shared_ptr<std::atomic<bool>> radioCancelFlag;
     bool isSearching { false };

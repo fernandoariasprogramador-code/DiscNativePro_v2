@@ -1163,9 +1163,10 @@ private:
                 structResult.energyProfile = cachedMeta.energyProfile;
                 structResult.valid = true;
             }
-            else if (effectiveBpm > 0.0)
+            else
             {
-                structResult = TrackStructureAnalyzer::analyze(reader.get(), effectiveBpm, effectiveOffset,
+                const double structBpm = (effectiveBpm >= 40.0) ? effectiveBpm : 120.0;
+                structResult = TrackStructureAnalyzer::analyze(reader.get(), structBpm, effectiveOffset,
                                                                shouldExit ? shouldExit : [] { return false; });
                 if (structResult.valid && (!shouldExit || !shouldExit()))
                 {
@@ -2084,9 +2085,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         {
             return;
         }
-        else if (!automixQueue.empty() && onStartAutomix)
+        else if (!automixQueue.empty())
         {
-            onStartAutomix(automixQueue);
+            ensureTracksAnalyzedAndRun(automixQueue, false, true);
         }
         else
         {
@@ -4417,19 +4418,30 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
 
 void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
 {
+    bool addedAny = false;
     for (auto t : tracks)
     {
-        if (t.file.existsAsFile())
+        if (!t.file.existsAsFile()
+            || t.file.getFileExtension().equalsIgnoreCase(".part")
+            || t.file.getSize() <= 0)
         {
-            hydrateTrackFromCache(t);
-            if (t.duration <= 0.0)
-            {
-                if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(t.file)))
-                    t.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
-            }
+            juce::Logger::writeToLog("Automix: pista ignorada al encolar (archivo inválido o .part): "
+                                     + t.file.getFullPathName());
+            continue;
+        }
+
+        hydrateTrackFromCache(t);
+        if (t.duration <= 0.0)
+        {
+            if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(t.file)))
+                t.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
         }
         automixQueue.push_back(std::move(t));
+        addedAny = true;
     }
+
+    if (!addedAny)
+        return;
 
     updateAutomixPanelWidgets();
 
@@ -4446,6 +4458,9 @@ void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
+
+    if (automixRunning && onAutomixQueueChanged)
+        onAutomixQueueChanged(automixQueue);
 
     repaint();
 }
@@ -4608,7 +4623,7 @@ void LibraryComponent::cancelAutomixAnalysisGate()
     updateAutomixPanelWidgets();
 }
 
-void LibraryComponent::ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks, bool useAI)
+void LibraryComponent::ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks, bool useAI, bool preserveOrder)
 {
     if (automixGateBusy)
         return;
@@ -4619,9 +4634,16 @@ void LibraryComponent::ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks,
 
     for (auto& t : tracks)
     {
-        if (t.isDemo || !t.file.existsAsFile())
+        if (t.isDemo || !t.file.existsAsFile()
+            || t.file.getFileExtension().equalsIgnoreCase(".part")
+            || t.file.getSize() <= 0)
             continue;
         hydrateTrackFromCache(t);
+        if (t.duration <= 0.0)
+        {
+            if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(t.file)))
+                t.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
+        }
         if (trackNeedsDspAnalysis(t))
             missingFiles.push_back(t.file);
         validBatch.push_back(t);
@@ -4634,11 +4656,23 @@ void LibraryComponent::ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks,
         return;
     }
 
+    auto dispatchReady = [this, useAI, preserveOrder](std::vector<TrackItem>& batch) {
+        if (preserveOrder && !useAI)
+        {
+            setAutomixQueue(batch);
+            if (onStartAutomix)
+                onStartAutomix(batch);
+        }
+        else if (onAutomixTracksReady)
+        {
+            onAutomixTracksReady(batch, useAI);
+        }
+    };
+
     // Paso 3 bypass: todas las pistas ya están completamente cacheadas -> Paso 4 directo
     if (missingFiles.empty())
     {
-        if (onAutomixTracksReady)
-            onAutomixTracksReady(validBatch, useAI);
+        dispatchReady(validBatch);
         return;
     }
 
@@ -4689,7 +4723,7 @@ void LibraryComponent::ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks,
                     + juce::String(done) + " / " + juce::String(total) + ")...",
                 juce::dontSendNotification);
         },
-        [safeThis, sharedBatch, useAI]() {
+        [safeThis, sharedBatch, useAI, preserveOrder]() {
             if (safeThis == nullptr || !safeThis->automixGateBusy)
                 return;
 
@@ -4699,14 +4733,29 @@ void LibraryComponent::ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks,
             safeThis->automixPrepThread.reset();
 
             for (auto& t : *sharedBatch)
+            {
                 hydrateTrackFromCache(t);
+                if (t.duration <= 0.0)
+                {
+                    if (auto r = std::unique_ptr<juce::AudioFormatReader>(safeThis->formatManager.createReaderFor(t.file)))
+                        t.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
+                }
+            }
 
             safeThis->queueTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(100, 108, 125));
             safeThis->refreshLanguage();
             safeThis->updateAutomixPanelWidgets();
 
-            if (safeThis->onAutomixTracksReady)
+            if (preserveOrder && !useAI)
+            {
+                safeThis->setAutomixQueue(*sharedBatch);
+                if (safeThis->onStartAutomix)
+                    safeThis->onStartAutomix(*sharedBatch);
+            }
+            else if (safeThis->onAutomixTracksReady)
+            {
                 safeThis->onAutomixTracksReady(*sharedBatch, useAI);
+            }
         });
     automixPrepThread->startThread(juce::Thread::Priority::normal);
 }

@@ -1,9 +1,7 @@
 #include "AudioEngine.h"
 #include "AutomixPhaseMath.h"
 #include "../services/PerfMonitor.h"
-#if JUCE_WINDOWS
-#include "MediaFoundationAudioFormat_win.h"
-#endif
+#include "ProjectAudioFormats.h"
 #if JUCE_MAC
 #include <CoreAudio/CoreAudio.h>
 #endif
@@ -213,11 +211,8 @@ AudioEngine::AudioEngine()
       deck2(formatManager, diskReaderThread),
       previewDeck(formatManager, diskReaderThread) // P45: preview para GridEditor
 {
-    // Register audio formats (WAV, AIFF, FLAC, OGG, and CoreAudio MP3/AAC/M4A on macOS are all in basic formats)
-    formatManager.registerBasicFormats();
-#if JUCE_WINDOWS
-    formatManager.registerFormat(new MediaFoundationAudioFormat(), false);
-#endif
+    // Register audio formats (WAV, AIFF, FLAC, OGG, and CoreAudio/MediaFoundation MP3/AAC/M4A)
+    ProjectAudioFormats::registerAll(formatManager);
 
     // Tempo Blend: desactivado de fabrica (opt-in del DJ). Solo se activa si el
     // usuario lo dejo encendido en los ajustes.

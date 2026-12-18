@@ -120,7 +120,7 @@ public:
     bool isSmartBusy() const { return smartBusy || automixGateBusy; }
     int getBackgroundQueueCount() const;
     void startAutomixFromActiveFolder(bool useAI);
-    void ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks, bool useAI);
+    void ensureTracksAnalyzedAndRun(std::vector<TrackItem> tracks, bool useAI, bool preserveOrder = false);
     void cancelAutomixAnalysisGate();
     // P92 / Paso 4: refresco público del panel tras poblar automixQueue
     void updateAutomixPanelWidgets();
