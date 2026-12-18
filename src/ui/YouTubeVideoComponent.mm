@@ -36,11 +36,11 @@ struct YouTubeVideoComponent::Pimpl
         }
     }
 
-    void loadVideo(const juce::String& videoId, bool autoplay, int generation)
+    void loadVideo(const juce::String& videoId, bool autoplay, bool startMuted, int generation)
     {
         if (webView == nil) return;
 
-        juce::String html = buildYouTubeEmbedHtml(videoId, autoplay, "http://localhost:3000", generation);
+        juce::String html = buildYouTubeEmbedHtml(videoId, autoplay, "http://localhost:3000", generation, startMuted);
 
         NSString* nsHtml = [NSString stringWithUTF8String:html.toRawUTF8()];
         NSURL* baseUrl = [NSURL URLWithString:@"http://localhost:3000"];
@@ -110,12 +110,12 @@ YouTubeVideoComponent::~YouTubeVideoComponent()
 {
 }
 
-void YouTubeVideoComponent::loadVideo(const juce::String& videoId, const juce::String& title, bool autoplay)
+void YouTubeVideoComponent::loadVideo(const juce::String& videoId, const juce::String& title, bool autoplay, bool startMuted)
 {
     currentVideoId = videoId;
     currentVideoTitle = title;
-    currentVolume = 1.0f;
-    pimpl->loadVideo(videoId, autoplay, ++loadGeneration);
+    currentVolume = startMuted ? 0.0f : 1.0f;
+    pimpl->loadVideo(videoId, autoplay, startMuted, ++loadGeneration);
     repaint();
 }
 

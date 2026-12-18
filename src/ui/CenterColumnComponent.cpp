@@ -4,7 +4,8 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     : audioEngine(engine),
       mixer(engine.getMixer()),
       verticalWaveform(engine.getDeck(0), engine.getDeck(1)),
-      aiMixPanel(engine)
+      aiMixPanel(engine),
+      radioAiPanel(engine)
 {
 
     // Top Controls: Master, Meter, Phones
@@ -25,9 +26,10 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     loudnessLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
     addAndMakeVisible(loudnessLabel);
 
-    // Middle: Dual Vertical Waveform & AI MIX toggle/panel
+    // Middle: Dual Vertical Waveform, AI MIX & RADIO IA toggles/panels
     addAndMakeVisible(verticalWaveform);
     addChildComponent(aiMixPanel);
+    addChildComponent(radioAiPanel);
 
     aiMixButton.setFontSize(9.0f);
     aiMixButton.setCornerRadius(3.5f);
@@ -38,8 +40,24 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
         setAiMixMode(!aiMixMode);
         if (onAiMixModeChanged)
             onAiMixModeChanged(aiMixMode);
+        if (onRadioAiModeChanged)
+            onRadioAiModeChanged(radioAiMode);
     };
     addAndMakeVisible(aiMixButton);
+
+    radioAiButton.setFontSize(8.5f);
+    radioAiButton.setCornerRadius(3.5f);
+    radioAiButton.setTooltip(LanguageManager::trUtf8(
+        "Alterna el panel central con Radio IA / Pedido en Vivo en YouTube",
+        "Toggle center panel with AI Radio / Live YouTube Request"));
+    radioAiButton.onClick = [this]() {
+        setRadioAiMode(!radioAiMode);
+        if (onAiMixModeChanged)
+            onAiMixModeChanged(aiMixMode);
+        if (onRadioAiModeChanged)
+            onRadioAiModeChanged(radioAiMode);
+    };
+    addAndMakeVisible(radioAiButton);
 
     // Bottom: Crossfader header controls
     deck1Label.setText("1", juce::dontSendNotification);
@@ -106,6 +124,7 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
 
     syncTempoBlendState();
     setAiMixMode(false);
+    setRadioAiMode(false);
     startTimerHz(30);
 }
 
@@ -120,7 +139,7 @@ CenterColumnComponent::~CenterColumnComponent()
 void CenterColumnComponent::setOndaMode(bool active)
 {
     ondaMode = active;
-    verticalWaveform.setVisible(!active && !aiMixMode);
+    verticalWaveform.setVisible(!active && !aiMixMode && !radioAiMode);
     masterMeter.setVisible(!active); // P60: en ONDA cada fader ya tiene su VU
     ondaFader1.setVisible(active);
     ondaFader2.setVisible(active);
@@ -132,18 +151,58 @@ void CenterColumnComponent::setOndaMode(bool active)
 void CenterColumnComponent::setAiMixMode(bool active)
 {
     aiMixMode = active;
-    aiMixPanel.setVisible(active);
-    verticalWaveform.setVisible(!ondaMode && !active);
-    aiMixButton.setCustomColours(
-        active ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f)
-               : juce::Colour::fromRGB(24, 27, 35),
-        active ? juce::Colour::fromRGB(110, 231, 183)
-               : juce::Colour::fromRGB(180, 188, 204),
-        juce::Colours::white,
-        active ? juce::Colour::fromRGB(16, 185, 129)
-               : juce::Colour::fromRGB(52, 58, 72));
     if (active)
+        radioAiMode = false;
+    aiMixPanel.setVisible(aiMixMode);
+    radioAiPanel.setVisible(radioAiMode);
+    verticalWaveform.setVisible(!ondaMode && !aiMixMode && !radioAiMode);
+    aiMixButton.setCustomColours(
+        aiMixMode ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f)
+                  : juce::Colour::fromRGB(24, 27, 35),
+        aiMixMode ? juce::Colour::fromRGB(110, 231, 183)
+                  : juce::Colour::fromRGB(180, 188, 204),
+        juce::Colours::white,
+        aiMixMode ? juce::Colour::fromRGB(16, 185, 129)
+                  : juce::Colour::fromRGB(52, 58, 72));
+    radioAiButton.setCustomColours(
+        radioAiMode ? juce::Colour::fromRGB(239, 68, 68).withAlpha(0.32f)
+                    : juce::Colour::fromRGB(24, 27, 35),
+        radioAiMode ? juce::Colour::fromRGB(252, 165, 165)
+                    : juce::Colour::fromRGB(180, 188, 204),
+        juce::Colours::white,
+        radioAiMode ? juce::Colour::fromRGB(239, 68, 68)
+                    : juce::Colour::fromRGB(52, 58, 72));
+    if (aiMixMode)
         aiMixPanel.syncFromEngine();
+    resized();
+}
+
+void CenterColumnComponent::setRadioAiMode(bool active)
+{
+    radioAiMode = active;
+    if (active)
+        aiMixMode = false;
+    aiMixPanel.setVisible(aiMixMode);
+    radioAiPanel.setVisible(radioAiMode);
+    verticalWaveform.setVisible(!ondaMode && !aiMixMode && !radioAiMode);
+    aiMixButton.setCustomColours(
+        aiMixMode ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f)
+                  : juce::Colour::fromRGB(24, 27, 35),
+        aiMixMode ? juce::Colour::fromRGB(110, 231, 183)
+                  : juce::Colour::fromRGB(180, 188, 204),
+        juce::Colours::white,
+        aiMixMode ? juce::Colour::fromRGB(16, 185, 129)
+                  : juce::Colour::fromRGB(52, 58, 72));
+    radioAiButton.setCustomColours(
+        radioAiMode ? juce::Colour::fromRGB(239, 68, 68).withAlpha(0.32f)
+                    : juce::Colour::fromRGB(24, 27, 35),
+        radioAiMode ? juce::Colour::fromRGB(252, 165, 165)
+                    : juce::Colour::fromRGB(180, 188, 204),
+        juce::Colours::white,
+        radioAiMode ? juce::Colour::fromRGB(239, 68, 68)
+                    : juce::Colour::fromRGB(52, 58, 72));
+    if (radioAiMode)
+        radioAiPanel.syncFromEngine();
     resized();
 }
 
@@ -185,6 +244,8 @@ void CenterColumnComponent::timerCallback()
     syncTempoBlendState();
     if (aiMixMode)
         aiMixPanel.syncFromEngine();
+    if (radioAiMode)
+        radioAiPanel.syncFromEngine();
 
     // Loudness (LUFS) y gain reduction del limiter master
     const auto& limiter = audioEngine.getMasterLimiter();
@@ -301,7 +362,11 @@ void CenterColumnComponent::resized()
     {
         masterKnob.setBounds(knobRow.removeFromLeft(54).reduced(0, 1));
         phonesKnob.setBounds(knobRow.removeFromRight(54).reduced(0, 1));
-        aiMixButton.setBounds(knobRow.reduced(2, 11));
+        auto modeCol = knobRow.reduced(2, 2);
+        const int halfH = std::max(12, (modeCol.getHeight() - 2) / 2);
+        aiMixButton.setBounds(modeCol.removeFromTop(halfH));
+        modeCol.removeFromTop(2);
+        radioAiButton.setBounds(modeCol);
         loudnessLabel.setBounds(topArea.reduced(4, 0));
     }
     else
@@ -309,7 +374,9 @@ void CenterColumnComponent::resized()
         masterKnob.setBounds(knobRow.removeFromLeft(48).reduced(0, 1));
         phonesKnob.setBounds(knobRow.removeFromRight(48).reduced(0, 1));
         masterMeter.setBounds(knobRow.reduced(8, 4));
-        aiMixButton.setBounds(topArea.removeFromRight(56).reduced(1, 0));
+        radioAiButton.setBounds(topArea.removeFromRight(58).reduced(1, 0));
+        topArea.removeFromRight(3);
+        aiMixButton.setBounds(topArea.removeFromRight(52).reduced(1, 0));
         topArea.removeFromRight(4);
         loudnessLabel.setBounds(topArea.reduced(2, 0));
     }
@@ -334,10 +401,14 @@ void CenterColumnComponent::resized()
     // llenando todo el espacio restante.
     if (ondaMode)
     {
-        if (aiMixMode)
+        if (aiMixMode || radioAiMode)
         {
-            const int aiH = juce::jlimit(114, 148, area.getHeight() * 58 / 100);
-            aiMixPanel.setBounds(area.removeFromTop(aiH).reduced(2, 2));
+            const int aiH = juce::jlimit(118, 152, area.getHeight() * 58 / 100);
+            auto panelBox = area.removeFromTop(aiH).reduced(2, 2);
+            if (aiMixMode)
+                aiMixPanel.setBounds(panelBox);
+            else
+                radioAiPanel.setBounds(panelBox);
         }
 
         auto faderArea = area.reduced(8, 6);
@@ -360,6 +431,10 @@ void CenterColumnComponent::resized()
     else if (aiMixMode)
     {
         aiMixPanel.setBounds(area.reduced(4, 4));
+    }
+    else if (radioAiMode)
+    {
+        radioAiPanel.setBounds(area.reduced(4, 4));
     }
     else
     {

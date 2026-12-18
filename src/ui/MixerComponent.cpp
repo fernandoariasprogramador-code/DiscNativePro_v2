@@ -35,6 +35,14 @@ void MixerComponent::setAiMixMode(bool active)
     resized();
 }
 
+void MixerComponent::setRadioAiMode(bool active)
+{
+    centerColumn.setRadioAiMode(active);
+    channel1.setAiMixMode(false);
+    channel2.setAiMixMode(false);
+    resized();
+}
+
 void MixerComponent::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colour::fromRGB(12, 13, 18));

@@ -1,3 +1,41 @@
+# Walkthrough — Automix Radio IA & Pedido en Vivo en YouTube + Guardado Selectivo por Género (2026-12-18)
+
+## Objetivo
+Integrar en **DiscNativePro** el flujo completo de **Radio IA / Pedido en Vivo en YouTube** sobre el motor de **Automix** (curaduría JSON tolerante a errores ortográficos, anclaje a BPM/Camelot, *look-ahead* con análisis DSP real obligatorio sin Stems, carga en Video Híbrido sin *stopgap* y guardado selectivo en 1 clic por género en `<Descargas>/AI_Radio/<Género>/`).
+
+## Cambios Realizados
+
+### 1. Persistencia y Configuración (`AudioEngine`, `CachedTrackMetadata`, `LibraryCacheManager`)
+- [AudioEngine.h](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.h) / [AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp): añadidos `AutomixSourceMode` (`Local`/`YouTube`), `AutomixAfterYoutubeAction` (`ResumeLocal`/`KeepOnYouTube`) y getters/setters persistidos en `settings.json` (`automix.source`, `automix.youtubeTrackCount`, `automix.afterYoutubeBatch`, `automix.autoSaveYoutubeByGenre`, `automix.liveRequestText`).
+- [CachedTrackMetadata.h](file:///d:/Nacho%20DEV/DJ/src/services/CachedTrackMetadata.h) / [LibraryCacheManager.h](file:///d:/Nacho%20DEV/DJ/src/services/LibraryCacheManager.h) / [LibraryCacheManager.cpp](file:///d:/Nacho%20DEV/DJ/src/services/LibraryCacheManager.cpp): añadido campo `youtubeVideoId` serializado y `findTrackByYoutubeVideoId(...)` para localizar archivos guardados en `AI_Radio/<Género>/<Artista - Título>.m4a` sin incrustar IDs en el nombre.
+
+### 2. Curaduría IA y Resolución YouTube (`AIService`, `YouTubeService`)
+- [AIService.h](file:///d:/Nacho%20DEV/DJ/src/services/AIService.h) / [AIService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/AIService.cpp): añadidos `RadioPlaylistCandidate`, `normalizeRadioGenre(...)` (taxonomía fija: `House`, `Tech House`, `Reggaeton`, `Cumbia`, `Cachengue`, `Pop`, `Hip-Hop`, `Electronica`, `Rock`, `80s-90s`, `Otros`), `parseRadioPlaylistJson(...)` y `requestRadioPlaylistAsync(...)` (JSON estricto `[{"artist","title","genre"}]`, corrección ortográfica, reparto equilibrado de hits, anclaje al BPM activo ±8–10 %, exclusión de últimas 15 pistas y fallback determinístico).
+- [YouTubeService.h](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.h) / [YouTubeService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.cpp): `searchPublic()` expuesto como `public` y añadido `searchRadioTrack(artist, title)` filtrando duración `120–420 s`, excluyendo sets largos/directos/`#shorts` y priorizando *Official Audio* / *Official Video*.
+
+### 3. Análisis DSP Compartido y Guardado Atómico por Género
+- [LightweightTrackAnalyzer.h](file:///d:/Nacho%20DEV/DJ/src/services/LightweightTrackAnalyzer.h) / [LightweightTrackAnalyzer.cpp](file:///d:/Nacho%20DEV/DJ/src/services/LightweightTrackAnalyzer.cpp) (+ [CMakeLists.txt](file:///d:/Nacho%20DEV/DJ/CMakeLists.txt)): extraído `runLightweightDspAnalysisForFile(...)` para compartir el análisis `BeatDetector` + `KeyDetector` + `TrackStructureAnalyzer` (0 llamadas a Stems) entre `LibraryComponent` y el *look-ahead* de YouTube.
+- [YouTubeAudioDownloader.h](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeAudioDownloader.h) / [YouTubeAudioDownloader.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeAudioDownloader.cpp): añadido `saveCachedToGenreFolder(...)` con sanitización de rutas, prevención de sobrescritura de duplicados, escritura atómica `.part` → rename en `<Descargas>/AI_Radio/<Género>/<Artista - Título>.m4a`, guardado inmediato en `LibraryCacheManager` y evento `onTrackSavedToGenreFolder`.
+
+### 4. Panel Dedicado `RadioAiControlPanel` (Separado de `AiMixControlPanel`)
+- [RadioAiControlPanel.h](file:///d:/Nacho%20DEV/DJ/src/ui/RadioAiControlPanel.h) / [RadioAiControlPanel.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/RadioAiControlPanel.cpp) (+ [CMakeLists.txt](file:///d:/Nacho%20DEV/DJ/CMakeLists.txt)): panel independiente sin scroll para **RADIO IA / YOUTUBE** (pedido en vivo con `Enter` / `Generar` / `✕`, selector en caliente `Local` / `YouTube`, cantidad `3/5/10/20/∞` + indicador `YT: x / y`, acción `Volver a Local` / `Seguir en YT` y toggle `Auto-guardar todos` apagado por defecto).
+- [AiMixControlPanel.h](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixControlPanel.h) / [AiMixControlPanel.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixControlPanel.cpp): restaurado limpio sin `Viewport` ni controles de Radio IA.
+- [CenterColumnComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/CenterColumnComponent.h) / [CenterColumnComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/CenterColumnComponent.cpp), [MixerComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/MixerComponent.h) / [MixerComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MixerComponent.cpp), [Ddj200ConsoleComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.h) / [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp): botón **`RADIO IA`** junto a **`AI MIX`** intercambiando de forma mutuamente excluyente Onda Vertical ↔ `AiMixControlPanel` ↔ `RadioAiControlPanel`.
+- [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp): callbacks y estado `YT` conectados a `mixer.getRadioAiPanel()` y `ddj200Console.getRadioAiPanel()`.
+
+### 5. Video Híbrido sin *Stopgap*, Look-Ahead y Guardado en 1 Clic
+- [YouTubeEmbedHtml.h](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeEmbedHtml.h) / [YouTubeEmbedHtml.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeEmbedHtml.cpp) y wrappers `YouTubeVideoComponent*` (`_win.cpp`, `.mm`, `_linux.cpp`): soporte `startMuted` desde la carga inicial del iframe.
+- [DeckComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.h) / [DeckComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.cpp): añadido `loadYouTubeHybridPrepared(...)` (Video Híbrido mudo sincronizado a `DeckPlayer` desde `t = 0 ms`, sin *stopgap* y conservando la overview real + AI MIX) y botón `Guardar`/`Guardado` en el header.
+- [LibraryComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.h) / [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) / [FolderTreeComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/FolderTreeComponent.cpp): añadido botón de guardado en 1 clic (inmediato o diferido `saveRequested`) en filas YouTube de `AutomixQueueView`, escaneo recursivo de `Descargas` (`Descargas / AI_Radio / <Género>`) y nodo `Descargas` expandible en `FolderTreeComponent`.
+- [MainComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.h) / [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp): orquestación completa de Radio IA *look-ahead*, verificación obligatoria con `BeatDetector` + `classifyAutomixBpmMatch` (`DirectX1Preferred ×1`), descarte silencioso sin ensuciar disco, cambio en caliente `Local` ↔ `YouTube` y continuación al completar lotes.
+
+## Verificación
+- **Compilación Release:** `cmake --build build --config Release` → completado con éxito (`DiscNativePro.exe` y `autodj_test.exe`, 0 errores y 0 warnings en los archivos tocados).
+- **Suite `autodj_test`:** `build\autodj_test_artefacts\Release\autodj_test.exe` → **ALL AUTODJ & PORTABLE CACHE TESTS PASSED** (incluyendo las nuevas aserciones de persistencia `youtubeVideoId` en `AI_Radio/<Género>/` y filtrado estricto `DirectX1Preferred`).
+- **Relanzamiento:** `build\DiscNativePro_artefacts\Release\DiscNativePro.exe` relanzado y verificado activo.
+
+---
+
 # Walkthrough — Renombrado visible DiscPro → DiscNativePro
 
 ## Objetivo

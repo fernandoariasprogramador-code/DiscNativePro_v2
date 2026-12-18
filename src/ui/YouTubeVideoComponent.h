@@ -14,7 +14,7 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
-    void loadVideo(const juce::String& videoId, const juce::String& title = {}, bool autoplay = true);
+    void loadVideo(const juce::String& videoId, const juce::String& title = {}, bool autoplay = true, bool startMuted = false);
     void play();
     void pause();
     void stop();

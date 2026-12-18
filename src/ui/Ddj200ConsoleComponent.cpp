@@ -1021,7 +1021,8 @@ Ddj200ConsoleComponent::Ddj200ConsoleComponent(AudioEngine& engine, MidiManager&
     : audioEngine(engine),
       midiManager(midiMgr),
       dualWaveform(engine.getDeck(0), engine.getDeck(1)),
-      aiMixPanel(engine)
+      aiMixPanel(engine),
+      radioAiPanel(engine)
 {
     dualWaveform.setCenteredMirrorMode(true);
     addAndMakeVisible(dualWaveform);
@@ -1093,6 +1094,9 @@ void Ddj200ConsoleComponent::refreshLanguage()
     aiMixModeBtn.setTooltip(LanguageManager::trUtf8(
         "Alterna entre los controles EQ/CFX/FX del mezclador y el panel en vivo AI MIX (conserva MASTER, PHONES, Crossfader y Faders 1/2)",
         "Toggle between mixer EQ/CFX/FX controls and live AI MIX panel (preserves MASTER, PHONES, Crossfader & Faders 1/2)"));
+    radioAiModeBtn.setTooltip(LanguageManager::trUtf8(
+        "Alterna entre los controles EQ/CFX/FX del mezclador y el panel Radio IA / YouTube",
+        "Toggle between mixer EQ/CFX/FX controls and the AI Radio / YouTube panel"));
 }
 
 void Ddj200ConsoleComponent::setupDeck(int d)
@@ -1378,7 +1382,13 @@ void Ddj200ConsoleComponent::setupMixer()
     aiMixModeBtn.onClick = [this]() { setAiMixMode(!aiMixMode); };
     addAndMakeVisible(aiMixModeBtn);
 
+    radioAiModeBtn.setFontSize(8.0f);
+    radioAiModeBtn.setCornerRadius(3.5f);
+    radioAiModeBtn.onClick = [this]() { setRadioAiMode(!radioAiMode); };
+    addAndMakeVisible(radioAiModeBtn);
+
     addChildComponent(aiMixPanel);
+    addChildComponent(radioAiPanel);
 
     crossfader = std::make_unique<CrossfaderWidget>();
     crossfader->onValueChange = [this](float val) {
@@ -1386,6 +1396,7 @@ void Ddj200ConsoleComponent::setupMixer()
     };
     addAndMakeVisible(*crossfader);
     setAiMixMode(false);
+    setRadioAiMode(false);
 }
 
 void Ddj200ConsoleComponent::showTransitionPresetMenu()
@@ -1783,14 +1794,23 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
         aiMixMode ? juce::Colour::fromRGB(110, 231, 183) : juce::Colour::fromRGB(185, 192, 206),
         juce::Colours::white,
         aiMixMode ? juce::Colour::fromRGB(16, 185, 129) : juce::Colour::fromRGB(52, 58, 72));
+    radioAiModeBtn.setCustomColours(
+        radioAiMode ? juce::Colour::fromRGB(239, 68, 68).withAlpha(0.32f) : juce::Colour::fromRGB(22, 25, 32),
+        radioAiMode ? juce::Colour::fromRGB(252, 165, 165) : juce::Colour::fromRGB(185, 192, 206),
+        juce::Colours::white,
+        radioAiMode ? juce::Colour::fromRGB(239, 68, 68) : juce::Colour::fromRGB(52, 58, 72));
     if (aiMixMode)
         aiMixPanel.syncFromEngine();
+    if (radioAiMode)
+        radioAiPanel.syncFromEngine();
 }
 
 void Ddj200ConsoleComponent::setAiMixMode(bool active)
 {
     aiMixMode = active;
-    const bool showEqFx = !active;
+    if (active)
+        radioAiMode = false;
+    const bool showEqFx = !aiMixMode && !radioAiMode;
     for (int ch = 0; ch < 2; ++ch)
     {
         for (int b = 0; b < 3; ++b)
@@ -1804,7 +1824,34 @@ void Ddj200ConsoleComponent::setAiMixMode(bool active)
         transitionFxBtn->setVisible(showEqFx);
     transitionFxPresetBtn.setVisible(showEqFx);
     aiHookBtn.setVisible(showEqFx);
-    aiMixPanel.setVisible(active);
+    aiMixPanel.setVisible(aiMixMode);
+    radioAiPanel.setVisible(radioAiMode);
+    syncFromEngineToUi();
+    resized();
+    repaint();
+}
+
+void Ddj200ConsoleComponent::setRadioAiMode(bool active)
+{
+    radioAiMode = active;
+    if (active)
+        aiMixMode = false;
+    const bool showEqFx = !aiMixMode && !radioAiMode;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        for (int b = 0; b < 3; ++b)
+            if (eqKnobs[ch][static_cast<size_t>(b)])
+                eqKnobs[ch][static_cast<size_t>(b)]->setVisible(showEqFx);
+        if (cfxKnobs[ch])
+            cfxKnobs[ch]->setVisible(showEqFx);
+    }
+    cueMasterBtn.setVisible(showEqFx);
+    if (transitionFxBtn)
+        transitionFxBtn->setVisible(showEqFx);
+    transitionFxPresetBtn.setVisible(showEqFx);
+    aiHookBtn.setVisible(showEqFx);
+    aiMixPanel.setVisible(aiMixMode);
+    radioAiPanel.setVisible(radioAiMode);
     syncFromEngineToUi();
     resized();
     repaint();
@@ -2034,7 +2081,7 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
     }
 
     // Etiquetas serigrafiadas de sección EQ sobre cada canal y HEADPHONES CUE
-    if (!aiMixMode)
+    if (!aiMixMode && !radioAiMode)
     {
         g.setFont(juce::FontOptions(7.8f, juce::Font::bold));
         g.setColour(juce::Colour::fromRGB(148, 156, 172));
@@ -2245,14 +2292,16 @@ void Ddj200ConsoleComponent::resized()
 
         // Fila superior logos + AI MIX + Bluetooth + MIDI LED + SPLIT MONO
         auto topStatus = m.removeFromTop(18);
-        topStatus.removeFromLeft(72); // espacio para "Pioneer DJ"
-        topStatus.removeFromRight(54); // espacio para "DDJ-200"
-        splitMonoBtn.setBounds(topStatus.removeFromRight(42).reduced(0, 1));
+        topStatus.removeFromLeft(66); // espacio para "Pioneer DJ"
+        topStatus.removeFromRight(50); // espacio para "DDJ-200"
+        splitMonoBtn.setBounds(topStatus.removeFromRight(40).reduced(0, 1));
+        topStatus.removeFromRight(2);
+        midiLedBounds = topStatus.removeFromRight(38);
+        btBadgeBounds = topStatus.removeFromRight(14);
         topStatus.removeFromRight(3);
-        midiLedBounds = topStatus.removeFromRight(40);
-        btBadgeBounds = topStatus.removeFromRight(16);
-        topStatus.removeFromRight(4);
-        aiMixModeBtn.setBounds(topStatus.removeFromRight(46).reduced(0, 1));
+        aiMixModeBtn.setBounds(topStatus.removeFromRight(44).reduced(0, 1));
+        topStatus.removeFromRight(3);
+        radioAiModeBtn.setBounds(topStatus.removeFromRight(52).reduced(0, 1));
 
         m.removeFromTop(8);
 
@@ -2312,14 +2361,17 @@ void Ddj200ConsoleComponent::resized()
 
         centerMixer.removeFromTop(11); // espacio limpio para etiqueta "CUE"
 
-        // Debajo en columna central: modo AI MIX vs CUE MASTER + TRANSITION FX ON + pills
-        if (aiMixMode)
+        // Debajo en columna central: modo AI MIX / RADIO IA vs CUE MASTER + TRANSITION FX ON + pills
+        if (aiMixMode || radioAiMode)
         {
             const int aiTop = mpRow.getBottom() + 4;
             const juce::Rectangle<int> aiBounds(eq1.getX(), aiTop,
                                                 std::max(60, eq2.getRight() - eq1.getX()),
                                                 std::max(60, eq1.getBottom() - aiTop));
-            aiMixPanel.setBounds(aiBounds.reduced(2, 2));
+            if (aiMixMode)
+                aiMixPanel.setBounds(aiBounds.reduced(2, 2));
+            else
+                radioAiPanel.setBounds(aiBounds.reduced(2, 2));
         }
         else
         {

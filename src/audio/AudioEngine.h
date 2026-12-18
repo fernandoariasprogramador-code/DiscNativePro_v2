@@ -11,6 +11,18 @@
 #include "MicChannel.h"
 #include "MasterLimiter.h"
 
+enum class AutomixSourceMode
+{
+    Local = 0,
+    YouTube = 1
+};
+
+enum class AutomixAfterYoutubeAction
+{
+    ResumeLocal = 0,
+    KeepOnYouTube = 1
+};
+
 class AudioEngine : public juce::AudioIODeviceCallback,
                     public juce::ChangeListener,
                     public juce::AsyncUpdater
@@ -103,6 +115,16 @@ public:
     static void setAutomixTransitionBeatsSetting(int beats);
     static AutomixCrossfaderCurve getAutomixCrossfaderCurveSetting();
     static void setAutomixCrossfaderCurveSetting(AutomixCrossfaderCurve curve);
+    static AutomixSourceMode getAutomixSourceSetting();
+    static void setAutomixSourceSetting(AutomixSourceMode source);
+    static int getAutomixYoutubeTrackCountSetting(); // 3, 5 (default), 10, 20, 0 = infinito
+    static void setAutomixYoutubeTrackCountSetting(int count);
+    static AutomixAfterYoutubeAction getAutomixAfterYoutubeActionSetting();
+    static void setAutomixAfterYoutubeActionSetting(AutomixAfterYoutubeAction action);
+    static bool getAutomixAutoSaveYoutubeByGenreSetting(); // false por defecto
+    static void setAutomixAutoSaveYoutubeByGenreSetting(bool enabled);
+    static juce::String getAutomixLiveRequestTextSetting();
+    static void setAutomixLiveRequestTextSetting(const juce::String& text);
     static int getWaveformFpsSetting();            // 30 (default) o 60
     static void setWaveformFpsSetting(int fps);
 

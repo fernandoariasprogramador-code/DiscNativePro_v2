@@ -17,7 +17,9 @@ public:
     // P52/P53: modo ONDA cambia la onda central por los faders de bandeja.
     void setOndaMode(bool active);
     void setAiMixMode(bool active);
+    void setRadioAiMode(bool active);
     AiMixControlPanel& getAiMixPanel() { return centerColumn.getAiMixPanel(); }
+    RadioAiControlPanel& getRadioAiPanel() { return centerColumn.getRadioAiPanel(); }
     VerticalWaveform& getVerticalWaveform() { return centerColumn.getVerticalWaveform(); }
 
 private:

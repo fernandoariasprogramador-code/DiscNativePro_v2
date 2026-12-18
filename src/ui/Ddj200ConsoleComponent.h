@@ -7,6 +7,7 @@
 #include "ScrollingWaveform.h"
 #include "OverviewWaveform.h"
 #include "AiMixControlPanel.h"
+#include "RadioAiControlPanel.h"
 #include "MarqueeLabel.h"
 #include "DjButton.h"
 #include "VuMeter.h"
@@ -63,9 +64,12 @@ public:
     bool isShiftActive() const;
     bool isAiHookActive() const { return aiHookEngaged; }
     void setAiMixMode(bool active);
+    void setRadioAiMode(bool active);
     bool isAiMixMode() const { return aiMixMode; }
+    bool isRadioAiMode() const { return radioAiMode; }
     void applyWaveformRefreshRate(int fps) { dualWaveform.applyRefreshRate(fps); }
     AiMixControlPanel& getAiMixPanel() { return aiMixPanel; }
+    RadioAiControlPanel& getRadioAiPanel() { return radioAiPanel; }
     std::function<void()> onMixOutEdited;
 
     // Callbacks delegados hacia MainComponent / DeckComponent
@@ -142,10 +146,13 @@ private:
     DjButton aiHookBtn { "AI LOOP" };
     DjButton splitMonoBtn { "SPLIT" };
     DjButton aiMixModeBtn { "AI MIX" };
+    DjButton radioAiModeBtn { "RADIO IA" };
     AiMixControlPanel aiMixPanel;
+    RadioAiControlPanel radioAiPanel;
 
     // Estado compartido
     bool aiMixMode { false };
+    bool radioAiMode { false };
     bool uiShiftLatched { false };
     bool hwShiftHeld { false };
     bool aiHookEngaged { false };

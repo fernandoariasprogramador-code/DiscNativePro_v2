@@ -2,6 +2,7 @@
 
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
+#include "CachedTrackMetadata.h"
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -60,6 +61,14 @@ public:
                                              const juce::String& title,
                                              const juce::String& artist);
 
+    // Guardado atómico por género en <Descargas>/AI_Radio/<Género>/<Artista - Título>.m4a,
+    // evitando sobrescribir duplicados y registrando CachedTrackMetadata al instante.
+    static juce::File saveCachedToGenreFolder(const juce::String& videoId,
+                                               const juce::String& title,
+                                               const juce::String& artist,
+                                               const juce::String& genre,
+                                               const CachedTrackMetadata& analyzedMeta = {});
+
     // P95: archivo ya persistido en Descargas para este videoId, o {} si no está.
     // Permite distinguir "guardado en disco" de "solo en caché temporal".
     static juce::File getSavedDownloadsFile(const juce::String& videoId);
@@ -69,6 +78,7 @@ public:
 
     // Listener triggered when a track is successfully saved to the persistent downloads folder
     std::function<void(const juce::File& file, const juce::String& videoId, const juce::String& title, const juce::String& artist)> onTrackSavedToDownloads;
+    std::function<void(const juce::File& file, const juce::String& videoId, const juce::String& title, const juce::String& artist, const juce::String& genre)> onTrackSavedToGenreFolder;
 
 private:
     YouTubeAudioDownloader();

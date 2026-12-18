@@ -90,6 +90,13 @@ struct CurrentTrackContext
     std::vector<CandidateTrackInfo> libraryCandidates; // Pistas locales disponibles en la biblioteca
 };
 
+struct RadioPlaylistCandidate
+{
+    juce::String artist;
+    juce::String title;
+    juce::String genre;
+};
+
 struct ScoredTrackCandidate
 {
     int score { 0 };
@@ -164,6 +171,25 @@ public:
         const std::vector<CandidateTrackInfo>& localCandidates,
         std::function<void(const std::vector<AIRecommendation>& recommendations, const juce::String& statusMsg)> onComplete);
 
+    // Radio IA / Pedido en Vivo en YouTube:
+    // Normaliza cualquier texto de género a la taxonomía fija DJ (House, Tech House,
+    // Reggaeton, Cumbia, Cachengue, Pop, Hip-Hop, Electronica, Rock, 80s-90s, Otros).
+    static juce::String normalizeRadioGenre(const juce::String& rawGenre);
+
+    // Parsea un payload JSON estricto [{"artist":"...","title":"...","genre":"..."}]
+    // (soporta cercas markdown o preámbulos leves).
+    static std::vector<RadioPlaylistCandidate> parseRadioPlaylistJson(const juce::String& rawText,
+                                                                      juce::String& outError);
+
+    // Genera una playlist curada para YouTube (anclada al BPM/Camelot activo o a un
+    // pedido libre tolerante a errores ortográficos). Devuelve en el Message Thread.
+    static void requestRadioPlaylistAsync(
+        const juce::String& userRequestText,
+        const CurrentTrackContext& activeDeckSeed,
+        int requestedCount,
+        std::function<void(const std::vector<RadioPlaylistCandidate>& candidates,
+                           const juce::String& errorMsg)> onComplete);
+
     // Shared DJ harmony, metadata normalization, matching and local scoring helpers
     static bool areCamelotKeysCompatible(const juce::String& k1, const juce::String& k2);
     static juce::String normalizeTrackMetadata(const juce::String& text);
@@ -216,5 +242,6 @@ private:
                                    int maxTokens,
                                    juce::String& outRawResponse,
                                    juce::String& outError,
-                                   int& outStatusCode);
+                                   int& outStatusCode,
+                                   bool expectJsonArray = false);
 };

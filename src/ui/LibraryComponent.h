@@ -44,6 +44,13 @@ struct TrackItem
     double mixOutFullSeconds { 0.0 };
     std::vector<NoMixZone> noMixZones;
     std::vector<float> energyProfile;
+    // Radio IA / YouTube origin metadata
+    bool isYouTubeOrigin { false };
+    juce::String youtubeVideoId;
+    juce::String youtubeThumbnailUrl;
+    juce::String youtubeGenre;
+    bool saveRequested { false };
+    bool savedToDisk { false };
 };
 
 class LibraryComponent : public juce::Component,
@@ -111,6 +118,8 @@ public:
     void setAutomixPlayingIndex(int index);
     void deleteTrackFromAutomixQueue(int index);
     void reorderAutomixQueue(int fromIndex, int toIndex);
+    void requestSaveAutomixTrack(int index);
+    void updateAutomixQueueItem(int index, const TrackItem& updated);
     void handleAutomixDropTracks(const juce::String& description);
     const std::vector<TrackItem>& getAutomixQueue() const { return automixQueue; }
     void setQueueMessage(const juce::String& message);
@@ -160,8 +169,11 @@ public:
     std::function<void(const std::vector<TrackItem>&)> onStartAutomix;
     std::function<void()> onStopAutomix;
     std::function<void()> onSmartAutomix;
+    std::function<void()> onStartYoutubeAutomix;
     std::function<void(const std::vector<TrackItem>& analyzedTracks, bool useAI)> onAutomixTracksReady;
     std::function<void(const std::vector<TrackItem>&)> onAutomixQueueChanged;
+    std::function<void(int queueIndex, const TrackItem& item)> onAutomixTrackSaveStateChanged;
+    std::function<void(const juce::String& videoId, const juce::File& savedFile)> onYoutubeSavedAny;
     std::function<void(int targetTab)> onOpenSettings;
 
 private:

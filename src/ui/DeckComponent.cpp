@@ -76,6 +76,30 @@ DeckComponent::DeckComponent(int deckNum, DeckPlayer& player, AudioEngine& audio
     bpmLabel.setJustificationType(juce::Justification::centredRight);
     addAndMakeVisible(bpmLabel);
 
+    saveYoutubeTrackBtn.setFontSize(9.0f);
+    saveYoutubeTrackBtn.setCornerRadius(3.5f);
+    saveYoutubeTrackBtn.onClick = [this]() {
+        if (loadedVideoId.isEmpty())
+            return;
+        if (YouTubeAudioDownloader::getSavedDownloadsFile(loadedVideoId).existsAsFile())
+        {
+            updateSaveYoutubeButton();
+            return;
+        }
+        const auto savedFile = YouTubeAudioDownloader::saveCachedToGenreFolder(
+            loadedVideoId,
+            titleLabel.getText(),
+            artistLabel.getText(),
+            loadedYoutubeGenre.isNotEmpty() ? loadedYoutubeGenre : "Otros");
+        if (savedFile.existsAsFile())
+        {
+            updateSaveYoutubeButton();
+            if (onYoutubeTrackSaved)
+                onYoutubeTrackSaved(loadedVideoId);
+        }
+    };
+    addChildComponent(saveYoutubeTrackBtn);
+
     // Overview Waveform
     addAndMakeVisible(overviewWaveform);
     overviewWaveform.onVideoSeek = [this](double seconds) { seekVideo(seconds); };
@@ -593,6 +617,7 @@ void DeckComponent::languageChanged()
     // refreshTooltips() solo cambia tooltips de coincidencia exacta; los
     // compuestos hay que reconstruirlos.
     updateStemButtonTooltips();
+    updateSaveYoutubeButton();
     refreshKeyBadge(true);
     repaint();
 }
@@ -660,6 +685,7 @@ bool DeckComponent::loadAudioFileNow(const juce::File& file, LoadOrigin origin)
         isExtractingAudio = false;
         extractionProgress = 0.0f;
         loadedVideoId.clear();
+        loadedYoutubeGenre = "Otros";
         videoPositionSeconds = 0.0;
         videoDurationSeconds = 0.0;
         videoResyncTick = 0;
@@ -723,6 +749,8 @@ bool DeckComponent::loadAudioFileNow(const juce::File& file, LoadOrigin origin)
         jogWheelBpmShown = -1.0; // P5: el BPM real llega del worker de análisis
         jogWheel.setTrackInfo(cleanTitle, bpm, accent);
         refreshHotCueButtons();
+        if (!hybridAudioSwapInProgress)
+            updateSaveYoutubeButton();
 
         repaint();
 
@@ -934,6 +962,7 @@ void DeckComponent::loadYouTubeVideoNow(const YouTubeSearchResult& result, LoadO
             resolveVideoMetadataAsync(result.id);
 
         refreshHotCueButtons();
+        updateSaveYoutubeButton();
         resized();
         repaint();
 
@@ -1048,6 +1077,7 @@ void DeckComponent::loadYouTubeVideoNow(const YouTubeSearchResult& result, LoadO
         if (autoplay)
             deck.play();
 
+        updateSaveYoutubeButton();
         resized();
         repaint();
         return;
@@ -1155,11 +1185,164 @@ void DeckComponent::restoreHybridVideoUi(const juce::String& videoId,
     keyBadge.setColour(juce::Label::backgroundColourId, ytGrey.withAlpha(0.12f));
     keyBadge.setColour(juce::Label::outlineColourId, ytGrey.withAlpha(0.25f));
     if (videoPlayer != nullptr)
-        videoPlayer->setVisible(true);
+        videoPlayer->setVisible(isVideoMode && !ondaMode);
     refreshJogWheelVisibility();
     refreshHotCueButtons();
+    updateSaveYoutubeButton();
     resized();
     repaint();
+}
+
+void DeckComponent::loadYouTubeHybridPrepared(const YouTubeSearchResult& result,
+                                              const juce::File& preloadedAudioFile,
+                                              const juce::String& genre,
+                                              LoadOrigin origin)
+{
+    if (!preloadedAudioFile.existsAsFile())
+    {
+        loadYouTubeVideoNow(result, origin);
+        return;
+    }
+
+    loadErrorVisible = false;
+    const int generation = ++videoLoadGeneration;
+    juce::ignoreUnused(generation);
+    hybridHandoffPending = false;
+    videoStateQueryPending = false;
+
+    auto displayTitle = result.title.isNotEmpty() ? result.title : ("YouTube Video (" + result.id + ")");
+    auto displayArtist = result.artist.isNotEmpty() ? result.artist : "YouTube DJ";
+    juce::String splitArtist, splitTitle;
+    if (splitArtistTitle(displayTitle, splitArtist, splitTitle)
+        && (displayArtist == "YouTube DJ" || displayArtist == "YouTube" || displayArtist == "YouTube Creator"
+            || displayArtist.isEmpty() || !splitArtist.equalsIgnoreCase(displayArtist)))
+    {
+        displayArtist = splitArtist;
+        displayTitle = splitTitle;
+    }
+
+    videoDisplayTitle = displayTitle;
+    videoDisplayArtist = displayArtist;
+    videoDurationText = result.durationText;
+    loadedYoutubeGenre = genre.isNotEmpty() ? genre : "Otros";
+
+    if (videoPlayer == nullptr)
+    {
+        videoPlayer = std::make_unique<YouTubeVideoComponent>(deckIndex);
+        addAndMakeVisible(*videoPlayer);
+    }
+    videoPlayer->loadVideo(result.id, displayTitle, false /*paused*/, true /*startMuted*/);
+    videoPlayer->setVolume(0.0f);
+    videoPlayer->setVisible(!ondaMode);
+
+    hybridAudioSwapInProgress = true;
+    const bool loaded = loadAudioFileNow(preloadedAudioFile, origin);
+    hybridAudioSwapInProgress = false;
+
+    if (!loaded)
+    {
+        loadErrorVisible = true;
+        updateSaveYoutubeButton();
+        repaint();
+        return;
+    }
+
+    deck.pause();
+    deck.setExternalAudioActive(false); // Audio ya pre-descargado y validado: sin stopgap
+
+    isVideoMode = true;
+    isVideoPlaying = false;
+    videoAudioThroughMixer = true;
+    loadedVideoId = result.id;
+    videoPositionSeconds = 0.0;
+    videoDurationSeconds = deck.getLengthInSeconds() > 0.0
+        ? deck.getLengthInSeconds()
+        : (result.durationSeconds > 0 ? static_cast<double>(result.durationSeconds) : 0.0);
+    videoFramePositionSeconds = 0.0;
+    videoResyncTick = 0;
+
+    // Preservar waveform real + marcador AI MIX en la overview al tener audio real cargado
+    overviewWaveform.setVideoMode(false);
+    overviewWaveform.setVideoProgress(0.0, videoDurationSeconds);
+
+    titleLabel.setText(displayTitle, juce::dontSendNotification);
+    artistLabel.setText(displayArtist, juce::dontSendNotification);
+    const double realBpm = deck.getBpm();
+    bpmLabel.setText(formatBpm(realBpm), juce::dontSendNotification);
+    pitchBpmLabel.setText(formatBpm(realBpm), juce::dontSendNotification);
+    refreshKeyBadge(true);
+
+    auto thumb = ThumbnailCache::getInstance().getThumbnail(result.id, result.thumbnailUrl,
+        [safe = juce::Component::SafePointer<DeckComponent>(this), vid = result.id](const juce::String& readyId) {
+            if (safe == nullptr || safe->loadedVideoId != vid) return;
+            auto img = ThumbnailCache::getInstance().getThumbnail(readyId, "");
+            if (img.isValid())
+            {
+                safe->coverArtImage = img;
+                safe->repaint();
+            }
+        });
+    if (thumb.isValid())
+        coverArtImage = thumb;
+
+    refreshJogWheelVisibility();
+    refreshHotCueButtons();
+    updateSaveYoutubeButton();
+    resized();
+    repaint();
+}
+
+void DeckComponent::refreshYoutubeSaveState()
+{
+    updateSaveYoutubeButton();
+}
+
+void DeckComponent::updateSaveYoutubeButton()
+{
+    const bool show = loadedVideoId.isNotEmpty();
+    const bool wasVisible = saveYoutubeTrackBtn.isVisible();
+    saveYoutubeTrackBtn.setVisible(show);
+    if (!show)
+    {
+        if (wasVisible)
+            resized();
+        return;
+    }
+
+    const bool saved = YouTubeAudioDownloader::getSavedDownloadsFile(loadedVideoId).existsAsFile();
+    const bool cached = saved || YouTubeAudioDownloader::getInstance().getCachedAudioFile(loadedVideoId).existsAsFile();
+
+    if (saved)
+    {
+        saveYoutubeTrackBtn.setIcon(LucideIcons::IconType::Check, 11.0f);
+        saveYoutubeTrackBtn.setText(LanguageManager::trUtf8("Guardado", "Saved"));
+        saveYoutubeTrackBtn.setEnabled(false);
+        saveYoutubeTrackBtn.setCustomColours(
+            juce::Colour::fromRGB(16, 185, 129).withAlpha(0.24f),
+            juce::Colour::fromRGB(74, 222, 128),
+            juce::Colour::fromRGB(74, 222, 128),
+            juce::Colour::fromRGB(16, 185, 129).withAlpha(0.6f));
+        saveYoutubeTrackBtn.setTooltip(LanguageManager::trUtf8(
+            "Guardado en Descargas/AI_Radio por género",
+            "Saved to Downloads/AI_Radio by genre"));
+    }
+    else
+    {
+        saveYoutubeTrackBtn.setIcon(LucideIcons::IconType::Download, 11.0f);
+        saveYoutubeTrackBtn.setText(LanguageManager::trUtf8("Guardar", "Save"));
+        saveYoutubeTrackBtn.setEnabled(cached);
+        saveYoutubeTrackBtn.setCustomColours(
+            juce::Colour::fromRGB(22, 26, 36),
+            UiPalette::accentBright,
+            juce::Colours::white,
+            UiPalette::accent.withAlpha(0.55f));
+        saveYoutubeTrackBtn.setTooltip(LanguageManager::trUtf8(
+            "Guardar este tema en disco por género",
+            "Save this track to disk by genre"));
+    }
+
+    if (!wasVisible)
+        resized();
 }
 
 void DeckComponent::loadHybridAudio(const juce::File& file, LoadOrigin origin)
@@ -2313,6 +2496,11 @@ void DeckComponent::resized()
     bpmLabel.setBounds(rightMeta.removeFromRight(46));
     keyBadge.setBounds(rightMeta.removeFromRight(68).reduced(2, 9));
     timeRemainingLabel.setBounds(rightMeta);
+    if (saveYoutubeTrackBtn.isVisible())
+    {
+        auto saveArea = headerArea.removeFromRight(72).reduced(2, 10);
+        saveYoutubeTrackBtn.setBounds(saveArea);
+    }
     titleLabel.setBounds(headerArea.removeFromTop(22));
     artistLabel.setBounds(headerArea);
     area.removeFromTop(6);

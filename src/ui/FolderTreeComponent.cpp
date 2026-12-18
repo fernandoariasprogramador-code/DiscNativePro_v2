@@ -508,40 +508,53 @@ void FolderTreeComponent::updateTree(const std::vector<TrackItem>& tracks)
     allPistas.isSystem = true;
     rootNodes.push_back(allPistas);
 
-    // 1b. Root Node: Descargas
-    int downloadsCount = 0;
-    for (const auto& t : tracks)
-    {
-        if (t.folder == "Descargas" || t.folder.startsWith("Descargas / "))
-            downloadsCount++;
-    }
-
-    FolderNode descargasNode;
-    descargasNode.name = "Descargas";
-    descargasNode.fullPath = "Descargas";
-    descargasNode.depth = 0;
-    descargasNode.directCount = downloadsCount;
-    descargasNode.totalCount = downloadsCount;
-    descargasNode.isSystem = true;
-    rootNodes.push_back(descargasNode);
-
-    // 2. Hierarchical User Folders
+    // 1b. Root Node: Descargas (expandible con subcarpetas, p. ej. AI_Radio / <Género>)
+    int downloadsDirectCount = 0;
+    std::map<juce::String, std::shared_ptr<TempNode>> descargasChildrenMap;
     std::map<juce::String, std::shared_ptr<TempNode>> rootChildrenMap;
 
-    for (const auto& t : tracks)
+    auto insertSegments = [](std::map<juce::String, std::shared_ptr<TempNode>>& topMap,
+                             const juce::StringArray& segments,
+                             const juce::String& basePrefix,
+                             int baseDepth)
     {
-        if (t.isDemo || t.folder == "Todas las Pistas" || t.folder == "Descargas" || t.folder.startsWith("Descargas / "))
-            continue;
+        auto* currentMap = &topMap;
+        juce::String accumulatedPath = basePrefix;
+        for (int i = 0; i < segments.size(); ++i)
+        {
+            auto seg = segments[i];
+            accumulatedPath = accumulatedPath.isNotEmpty() ? (accumulatedPath + " / " + seg) : seg;
+            const bool isLeaf = (i == segments.size() - 1);
 
-        juce::String rawFolder = t.folder.trim();
-        if (rawFolder.isEmpty())
-            rawFolder = "Mis Archivos";
+            auto it = currentMap->find(seg);
+            std::shared_ptr<TempNode> node;
+            if (it == currentMap->end())
+            {
+                node = std::make_shared<TempNode>();
+                node->name = seg;
+                node->fullPath = accumulatedPath;
+                node->depth = baseDepth + i;
+                node->directCount = 0;
+                (*currentMap)[seg] = node;
+            }
+            else
+            {
+                node = it->second;
+            }
 
+            if (isLeaf)
+                node->directCount++;
+
+            currentMap = &(node->childrenMap);
+        }
+    };
+
+    auto tokenizeFolder = [](const juce::String& rawFolder) {
         juce::StringArray segments;
         int start = 0;
         while (true)
         {
-            int next = rawFolder.indexOf(start, " / ");
+            const int next = rawFolder.indexOf(start, " / ");
             if (next < 0)
             {
                 auto token = rawFolder.substring(start).trim();
@@ -552,50 +565,47 @@ void FolderTreeComponent::updateTree(const std::vector<TrackItem>& tracks)
             if (token.isNotEmpty()) segments.add(token);
             start = next + 3;
         }
-
         if (segments.isEmpty() && rawFolder.contains("/"))
         {
             segments.addTokens(rawFolder, "/", "\"");
             for (auto& s : segments) s = s.trim();
             segments.removeEmptyStrings();
         }
-
         if (segments.isEmpty())
-        {
             segments.add(rawFolder);
+        return segments;
+    };
+
+    for (const auto& t : tracks)
+    {
+        if (t.isDemo || t.folder == "Todas las Pistas")
+            continue;
+
+        if (t.folder == "Descargas")
+        {
+            downloadsDirectCount++;
+            continue;
         }
 
-        auto* currentMap = &rootChildrenMap;
-        juce::String accumulatedPath;
-        for (int i = 0; i < segments.size(); ++i)
+        if (t.folder.startsWith("Descargas / "))
         {
-            auto seg = segments[i];
-            accumulatedPath = accumulatedPath.isNotEmpty() ? (accumulatedPath + " / " + seg) : seg;
-            bool isLeaf = (i == segments.size() - 1);
-
-            auto it = currentMap->find(seg);
-            std::shared_ptr<TempNode> node;
-            if (it == currentMap->end())
+            const auto rel = t.folder.substring(juce::String("Descargas / ").length()).trim();
+            if (rel.isEmpty())
             {
-                node = std::make_shared<TempNode>();
-                node->name = seg;
-                node->fullPath = accumulatedPath;
-                node->depth = i;
-                node->directCount = 0;
-                (*currentMap)[seg] = node;
+                downloadsDirectCount++;
             }
             else
             {
-                node = it->second;
+                insertSegments(descargasChildrenMap, tokenizeFolder(rel), "Descargas", 1);
             }
-
-            if (isLeaf)
-            {
-                node->directCount++;
-            }
-
-            currentMap = &(node->childrenMap);
+            continue;
         }
+
+        juce::String rawFolder = t.folder.trim();
+        if (rawFolder.isEmpty())
+            rawFolder = "Mis Archivos";
+
+        insertSegments(rootChildrenMap, tokenizeFolder(rawFolder), {}, 0);
     }
 
     std::function<FolderNode(const TempNode&)> convertTemp = [&](const TempNode& temp) -> FolderNode {
@@ -615,6 +625,22 @@ void FolderTreeComponent::updateTree(const std::vector<TrackItem>& tracks)
         fn.totalCount = fn.directCount + subSum;
         return fn;
     };
+
+    FolderNode descargasNode;
+    descargasNode.name = "Descargas";
+    descargasNode.fullPath = "Descargas";
+    descargasNode.depth = 0;
+    descargasNode.directCount = downloadsDirectCount;
+    descargasNode.isSystem = true;
+    int descargasSubSum = 0;
+    for (const auto& pair : descargasChildrenMap)
+    {
+        auto childNode = convertTemp(*pair.second);
+        descargasSubSum += childNode.totalCount;
+        descargasNode.children.push_back(childNode);
+    }
+    descargasNode.totalCount = descargasNode.directCount + descargasSubSum;
+    rootNodes.push_back(descargasNode);
 
     for (const auto& pair : rootChildrenMap)
     {

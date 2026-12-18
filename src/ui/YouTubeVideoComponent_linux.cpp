@@ -55,12 +55,12 @@ struct YouTubeVideoComponent::Pimpl
 
     ~Pimpl() = default;
 
-    void loadVideo(const juce::String& videoId, bool autoplay, int generation)
+    void loadVideo(const juce::String& videoId, bool autoplay, bool startMuted, int generation)
     {
         if (!browser) return;
 
         // Wrapper con blocker anti-clics; data: URL porque WebBrowserComponent no expone loadHTMLString
-        juce::String html = buildYouTubeEmbedHtml(videoId, autoplay, "http://localhost:3000", generation);
+        juce::String html = buildYouTubeEmbedHtml(videoId, autoplay, "http://localhost:3000", generation, startMuted);
         browser->goToURL("data:text/html;charset=utf-8," + juce::URL::addEscapeChars(html, true));
     }
 
@@ -120,12 +120,12 @@ YouTubeVideoComponent::YouTubeVideoComponent(int idx)
 
 YouTubeVideoComponent::~YouTubeVideoComponent() = default;
 
-void YouTubeVideoComponent::loadVideo(const juce::String& videoId, const juce::String& title, bool autoplay)
+void YouTubeVideoComponent::loadVideo(const juce::String& videoId, const juce::String& title, bool autoplay, bool startMuted)
 {
     currentVideoId = videoId;
     currentVideoTitle = title;
-    currentVolume = 1.0f;
-    pimpl->loadVideo(videoId, autoplay, ++loadGeneration);
+    currentVolume = startMuted ? 0.0f : 1.0f;
+    pimpl->loadVideo(videoId, autoplay, startMuted, ++loadGeneration);
     repaint();
 }
 

@@ -168,6 +168,31 @@ bool LibraryCacheManager::getTrack(const juce::File& file, CachedTrackMetadata& 
     return false;
 }
 
+bool LibraryCacheManager::findTrackByYoutubeVideoId(const juce::String& videoId,
+                                                    juce::File& outFile,
+                                                    CachedTrackMetadata* outMeta)
+{
+    if (videoId.isEmpty())
+        return false;
+
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    for (const auto& [path, meta] : cache)
+    {
+        if (meta.youtubeVideoId == videoId)
+        {
+            juce::File candidate(path);
+            if (candidate.existsAsFile() && candidate.getSize() > 10000)
+            {
+                outFile = candidate;
+                if (outMeta != nullptr)
+                    *outMeta = meta;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMetadata& meta, bool autoSave)
 {
     auto path = file.getFullPathName();
@@ -193,6 +218,8 @@ void LibraryCacheManager::storeTrack(const juce::File& file, const CachedTrackMe
                 updated.gridFirstBeatOffset = existing->second.gridFirstBeatOffset;
             if (updated.rating == 0 && existing->second.rating > 0)
                 updated.rating = existing->second.rating;
+            if (updated.youtubeVideoId.isEmpty() && existing->second.youtubeVideoId.isNotEmpty())
+                updated.youtubeVideoId = existing->second.youtubeVideoId;
             for (size_t i = 0; i < updated.hotCues.size(); ++i)
             {
                 if (updated.hotCues[i] <= 0.0 && existing->second.hotCues[i] > 0.0)
@@ -684,6 +711,7 @@ void LibraryCacheManager::loadCache()
                 meta.title = itemObj->getProperty("title").toString();
                 meta.artist = itemObj->getProperty("artist").toString();
                 meta.album = itemObj->getProperty("album").toString();
+                meta.youtubeVideoId = itemObj->getProperty("youtubeVideoId").toString();
                 meta.duration = finiteNumber(itemObj->getProperty("duration")) ? static_cast<double>(itemObj->getProperty("duration")) : 0.0;
                 meta.bpm = finiteNumber(itemObj->getProperty("bpm")) ? static_cast<double>(itemObj->getProperty("bpm")) : 0.0;
                 const auto& beatVerVar = itemObj->getProperty("beatDetectorVersion");
@@ -1001,6 +1029,8 @@ void LibraryCacheManager::saveCache()
         itemObj->setProperty("title", meta.title);
         itemObj->setProperty("artist", meta.artist);
         itemObj->setProperty("album", meta.album);
+        if (meta.youtubeVideoId.isNotEmpty())
+            itemObj->setProperty("youtubeVideoId", meta.youtubeVideoId);
         itemObj->setProperty("duration", meta.duration);
         itemObj->setProperty("bpm", meta.bpm);
         itemObj->setProperty("beatDetectorVersion", meta.beatDetectorVersion);

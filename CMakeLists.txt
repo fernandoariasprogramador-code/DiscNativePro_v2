@@ -176,6 +176,8 @@ target_sources(DiscNativePro
         src/services/UsbDriveScanner.h
         src/services/UsbDriveScanner.cpp
         src/services/CachedTrackMetadata.h
+        src/services/LightweightTrackAnalyzer.h
+        src/services/LightweightTrackAnalyzer.cpp
         src/services/LibraryCacheManager.h
         src/services/LibraryCacheManager.cpp
         src/services/PortableCacheManager.h
@@ -231,6 +233,8 @@ target_sources(DiscNativePro
         src/ui/MixerComponent.cpp
         src/ui/AiMixControlPanel.h
         src/ui/AiMixControlPanel.cpp
+        src/ui/RadioAiControlPanel.h
+        src/ui/RadioAiControlPanel.cpp
         src/ui/LibraryComponent.h
         src/ui/LibraryComponent.cpp
         src/ui/YouTubeLibraryView.h

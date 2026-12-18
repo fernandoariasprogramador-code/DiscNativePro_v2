@@ -10,6 +10,7 @@ struct YouTubeVideoComponent::Pimpl
     std::unique_ptr<juce::WebBrowserComponent> browser;
     juce::String currentVideoId;
     bool currentAutoplay { false };
+    bool currentStartMuted { false };
     int currentGeneration { 0 };
 
     Pimpl()
@@ -29,6 +30,7 @@ struct YouTubeVideoComponent::Pimpl
                            .withResourceProvider([this](const juce::String& path) -> std::optional<juce::WebBrowserComponent::Resource> {
                                juce::String vid = currentVideoId;
                                bool autoPl = currentAutoplay;
+                               bool mutedInit = currentStartMuted;
                                int generation = currentGeneration;
 
                                if (path.contains("v="))
@@ -41,12 +43,14 @@ struct YouTubeVideoComponent::Pimpl
                                            vid = p.substring(2);
                                        else if (p.startsWith("a="))
                                            autoPl = (p.substring(2) == "1");
+                                       else if (p.startsWith("m="))
+                                           mutedInit = (p.substring(2) == "1");
                                        else if (p.startsWith("g="))
                                            generation = p.substring(2).getIntValue();
                                    }
                                }
 
-                               juce::String html = buildYouTubeEmbedHtml(vid, autoPl, "https://juce.backend", generation);
+                               juce::String html = buildYouTubeEmbedHtml(vid, autoPl, "https://juce.backend", generation, mutedInit);
                                auto rawUtf8 = html.toRawUTF8();
                                auto len = strlen(rawUtf8);
 
@@ -61,15 +65,17 @@ struct YouTubeVideoComponent::Pimpl
 
     ~Pimpl() = default;
 
-    void loadVideo(const juce::String& videoId, bool autoplay, int generation)
+    void loadVideo(const juce::String& videoId, bool autoplay, bool startMuted, int generation)
     {
         if (!browser) return;
 
         currentVideoId = videoId;
         currentAutoplay = autoplay;
+        currentStartMuted = startMuted;
         currentGeneration = generation;
         browser->goToURL(juce::WebBrowserComponent::getResourceProviderRoot() + "player.html?v=" + videoId
-                        + "&a=" + (autoplay ? "1" : "0") + "&g=" + juce::String(generation));
+                        + "&a=" + (autoplay ? "1" : "0") + "&m=" + (startMuted ? "1" : "0")
+                        + "&g=" + juce::String(generation));
     }
 
     void setVolume(float volume0to1)
@@ -128,12 +134,12 @@ YouTubeVideoComponent::YouTubeVideoComponent(int idx)
 
 YouTubeVideoComponent::~YouTubeVideoComponent() = default;
 
-void YouTubeVideoComponent::loadVideo(const juce::String& videoId, const juce::String& title, bool autoplay)
+void YouTubeVideoComponent::loadVideo(const juce::String& videoId, const juce::String& title, bool autoplay, bool startMuted)
 {
     currentVideoId = videoId;
     currentVideoTitle = title;
-    currentVolume = 1.0f;
-    pimpl->loadVideo(videoId, autoplay, ++loadGeneration);
+    currentVolume = startMuted ? 0.0f : 1.0f;
+    pimpl->loadVideo(videoId, autoplay, startMuted, ++loadGeneration);
     repaint();
 }
 

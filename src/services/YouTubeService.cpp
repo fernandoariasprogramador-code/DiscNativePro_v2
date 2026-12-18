@@ -884,3 +884,73 @@ std::vector<YouTubeSearchResult> YouTubeService::searchOfficialApi(const juce::S
 
     return results;
 }
+
+YouTubeSearchResult YouTubeService::searchRadioTrack(const juce::String& artist, const juce::String& title)
+{
+    const juce::String query = (artist.trim() + " - " + title.trim()).trim();
+    if (query.isEmpty())
+        return {};
+
+    auto raw = searchPublic(query);
+    if (raw.empty())
+        raw = searchPublic(artist.trim() + " " + title.trim() + " official audio");
+    if (raw.empty())
+        return {};
+
+    const auto normArtist = artist.toLowerCase().trim();
+    const auto normTitle = title.toLowerCase().trim();
+    const bool reqAsksLive = normTitle.contains("live") || normTitle.contains("en vivo");
+    const bool reqAsksMix = normTitle.contains("mix") || normTitle.contains("remix") || normTitle.contains("session");
+
+    int bestIdx = -1;
+    double bestScore = -1e9;
+
+    for (size_t i = 0; i < raw.size(); ++i)
+    {
+        const auto& r = raw[i];
+        if (r.id.isEmpty())
+            continue;
+        // Duración estricta entre 120 s y 420 s (descarta sets largos, directos y shorts)
+        if (r.durationSeconds < 120 || r.durationSeconds > 420)
+            continue;
+
+        const auto lt = r.title.toLowerCase();
+        const auto la = r.artist.toLowerCase();
+
+        if (lt.contains("#short") || lt.contains("shorts") || lt.contains("full set")
+            || lt.contains("dj set") || lt.contains("megamix") || lt.contains("1 hour")
+            || lt.contains("2 hours") || lt.contains("reaction") || lt.contains("tutorial"))
+            continue;
+        if (!reqAsksLive && (lt.contains("en vivo") || lt.contains("live at") || lt.contains("live from") || lt.contains("(live)")))
+            continue;
+        if (!reqAsksMix && (lt.contains("mixtape") || lt.contains("enganche") || lt.contains("enganchado")))
+            continue;
+
+        double score = static_cast<double>(25 - std::min<int>(25, static_cast<int>(i)));
+        if (lt.contains("official audio") || lt.contains("audio oficial"))
+            score += 45.0;
+        else if (lt.contains("official video") || lt.contains("video oficial") || lt.contains("official music video"))
+            score += 35.0;
+        if (la.endsWith("- topic"))
+            score += 20.0;
+        if (normArtist.isNotEmpty() && (la.contains(normArtist) || lt.contains(normArtist)))
+            score += 25.0;
+        if (normTitle.isNotEmpty() && lt.contains(normTitle))
+            score += 30.0;
+        if (lt.contains("cover") || lt.contains("karaoke") || lt.contains("instrumental")
+            || lt.contains("slowed") || lt.contains("nightcore") || lt.contains("8d audio"))
+            score -= 35.0;
+        if (r.viewCount > 0)
+            score += std::log10(static_cast<double>(std::max(1, r.viewCount))) * 2.0;
+
+        if (score > bestScore)
+        {
+            bestScore = score;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+
+    if (bestIdx >= 0)
+        return raw[static_cast<size_t>(bestIdx)];
+    return {};
+}

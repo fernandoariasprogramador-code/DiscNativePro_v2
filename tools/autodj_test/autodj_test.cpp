@@ -936,6 +936,51 @@ int main()
         pcm.clearMemory();
     }
 
+    // 10. Radio IA: LibraryCacheManager youtubeVideoId persistence & lookup + strict BPM x1 scoring
+    {
+        auto& lcm = LibraryCacheManager::getInstance();
+        const juce::File ytCacheFile = tempRoot.getChildFile("yt_radio_cache.json");
+        lcm.clear();
+        lcm.setCacheFileOverrideForTests(ytCacheFile);
+
+        const juce::File radioDir = tempRoot.getChildFile("AI_Radio").getChildFile("Reggaeton");
+        radioDir.createDirectory();
+        const juce::File savedM4a = radioDir.getChildFile("Daddy Yankee - Gasolina.m4a");
+        writeSyntheticWav(savedM4a, 2.0, [](double) { return 0.0f; });
+
+        CachedTrackMetadata ytMeta;
+        ytMeta.title = "Gasolina";
+        ytMeta.artist = "Daddy Yankee";
+        ytMeta.album = "AI Radio - Reggaeton";
+        ytMeta.bpm = 96.0;
+        ytMeta.key = "5A / Cm";
+        ytMeta.duration = 193.0;
+        ytMeta.youtubeVideoId = "ytTestVid01";
+        ytMeta.lastModifiedTime = savedM4a.getLastModificationTime().toMilliseconds();
+        ytMeta.fileSizeBytes = savedM4a.getSize();
+        lcm.storeTrack(savedM4a, ytMeta, false);
+        lcm.saveCache();
+
+        lcm.loadCache();
+        juce::File foundFile;
+        CachedTrackMetadata foundMeta;
+        check(lcm.findTrackByYoutubeVideoId("ytTestVid01", foundFile, &foundMeta)
+              && foundFile == savedM4a
+              && std::abs(foundMeta.bpm - 96.0) < 1e-6
+              && foundMeta.key == "5A / Cm",
+              "Radio IA Cache: finds AI_Radio/<Genre>/<Artist - Title>.m4a by youtubeVideoId with intact BPM/Key");
+
+        const auto x1Ok = classifyAutomixBpmMatch(102.0, 96.0, 10.0);
+        const auto x1Wide = classifyAutomixBpmMatch(106.5, 96.0, 10.0);
+        const auto incompatible = classifyAutomixBpmMatch(138.0, 96.0, 10.0);
+        check(x1Ok.tier == AutomixBpmTier::DirectX1Preferred
+              && x1Wide.tier == AutomixBpmTier::DirectX1Wide
+              && incompatible.tier == AutomixBpmTier::FallbackIncompatible,
+              "Radio IA BPM Scorer: accepts Tier 1 x1 (+6.25%) and rejects wide/incompatible tempos");
+        lcm.clear();
+        lcm.setCacheFileOverrideForTests({});
+    }
+
     tempRoot.deleteRecursively();
 
     if (gFailures > 0)

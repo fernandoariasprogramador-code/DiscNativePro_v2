@@ -10,6 +10,8 @@
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
 #include "../services/YouTubeService.h"
+#include "../services/YouTubeAudioDownloader.h"
+#include "../services/LightweightTrackAnalyzer.h"
 #include "../services/PlaylistStore.h"
 #include "../services/StemSeparationService.h"
 #include "QrCodeDjNotificationComponent.h"
@@ -258,10 +260,17 @@ MainComponent::MainComponent()
         onAutomixTransitionDone(newActiveDeckIdx);
     };
     automixEngine->onManualCrossfaderOverride = [this]() {
+        ++ytRadioGeneration;
+        if (ytLookaheadCancel != nullptr)
+            ytLookaheadCancel->store(true);
+        ytLookaheadInFlight = false;
+        ytBackupCandidates.clear();
+        ytBatchPlayedCount = 0;
         automixActive = false;
         automixCurrentIndex = -1;
         automixPlaylist.clear();
         automixRecipes.clear();
+        syncAiMixPanelsYoutubeStatus();
         library.setAutomixRunning(false);
         library.setAutomixPlayingIndex(-1);
         library.setQueueMessage(LanguageManager::trUtf8(
@@ -440,6 +449,32 @@ MainComponent::MainComponent()
     wireAiMixPanel(mixer.getAiMixPanel());
     wireAiMixPanel(ddj200Console.getAiMixPanel());
 
+    auto wireRadioAiPanel = [this](RadioAiControlPanel& panel) {
+        panel.onGenerateYoutubeRadio = [this](const juce::String& requestText) {
+            startYoutubeRadio(requestText, false);
+        };
+        panel.onAutomixSourceChanged = [this](AutomixSourceMode source) {
+            handleAutomixSourceChanged(source);
+        };
+        panel.onYoutubeCountChanged = [this](int count) {
+            ytBatchTargetCount = count;
+            mixer.getRadioAiPanel().syncFromEngine();
+            ddj200Console.getRadioAiPanel().syncFromEngine();
+            syncAiMixPanelsYoutubeStatus();
+        };
+        panel.onAfterYoutubeBatchChanged = [this](AutomixAfterYoutubeAction) {
+            mixer.getRadioAiPanel().syncFromEngine();
+            ddj200Console.getRadioAiPanel().syncFromEngine();
+        };
+        panel.onAutoSaveYoutubeChanged = [this](bool) {
+            mixer.getRadioAiPanel().syncFromEngine();
+            ddj200Console.getRadioAiPanel().syncFromEngine();
+        };
+    };
+    wireRadioAiPanel(mixer.getRadioAiPanel());
+    wireRadioAiPanel(ddj200Console.getRadioAiPanel());
+    ytBatchTargetCount = AudioEngine::getAutomixYoutubeTrackCountSetting();
+
     // P45 (Notion #21): clic derecho en biblioteca → editar BPM/beat grid
     // sin pasar por la bandeja (deck de previsualización del motor).
     library.onEditTrackGrid = [this](const juce::File& file) {
@@ -488,9 +523,49 @@ MainComponent::MainComponent()
     library.onSmartAutomix = [this]() {
         startSmartAutomix();
     };
+    library.onStartYoutubeAutomix = [this]() {
+        startYoutubeRadio(AudioEngine::getAutomixLiveRequestTextSetting(), false);
+    };
     library.onAutomixTracksReady = [this](const std::vector<TrackItem>& analyzedTracks, bool useAI) {
         startSmartAutomixFromBatch(analyzedTracks, useAI);
     };
+    library.onAutomixTrackSaveStateChanged = [this](int idx, const TrackItem& updated) {
+        if (idx >= 0 && idx < static_cast<int>(automixPlaylist.size()))
+            automixPlaylist[static_cast<size_t>(idx)] = updated;
+        deck1.refreshYoutubeSaveState();
+        deck2.refreshYoutubeSaveState();
+    };
+    library.onYoutubeSavedAny = [this](const juce::String& videoId, const juce::File& savedFile) {
+        for (auto& p : automixPlaylist)
+        {
+            if (videoId.isNotEmpty() && p.youtubeVideoId == videoId)
+            {
+                p.savedToDisk = true;
+                p.saveRequested = false;
+                p.file = savedFile;
+            }
+        }
+        deck1.refreshYoutubeSaveState();
+        deck2.refreshYoutubeSaveState();
+    };
+    auto syncDeckSavedToQueue = [this](const juce::String& videoId) {
+        auto savedFile = YouTubeAudioDownloader::getSavedDownloadsFile(videoId);
+        for (size_t i = 0; i < automixPlaylist.size(); ++i)
+        {
+            if (videoId.isNotEmpty() && automixPlaylist[i].youtubeVideoId == videoId)
+            {
+                automixPlaylist[i].savedToDisk = true;
+                automixPlaylist[i].saveRequested = false;
+                if (savedFile.existsAsFile())
+                    automixPlaylist[i].file = savedFile;
+                library.updateAutomixQueueItem(static_cast<int>(i), automixPlaylist[i]);
+            }
+        }
+        deck1.refreshYoutubeSaveState();
+        deck2.refreshYoutubeSaveState();
+    };
+    deck1.onYoutubeTrackSaved = syncDeckSavedToQueue;
+    deck2.onYoutubeTrackSaved = syncDeckSavedToQueue;
     library.onAutomixQueueChanged = [this](const std::vector<TrackItem>& newQueue) {
         if (!automixActive)
             return;
@@ -505,12 +580,20 @@ MainComponent::MainComponent()
         automixRecipes.clear();
         if (nextIndex >= 0 && nextIndex < (int)automixPlaylist.size())
         {
-            if (freeDeck == 0)
-                deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+            const auto& nextItem = automixPlaylist[static_cast<size_t>(nextIndex)];
+            if (nextItem.isYouTubeOrigin)
+            {
+                prepareNextYoutubeTrackLookahead(nextIndex, false);
+            }
             else
-                deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
-            if (automixEngine != nullptr)
-                automixEngine->startMonitoring(automixActiveDeck, freeDeck);
+            {
+                if (freeDeck == 0)
+                    deck1.loadAudioFile(nextItem.file, DeckComponent::LoadOrigin::Automix);
+                else
+                    deck2.loadAudioFile(nextItem.file, DeckComponent::LoadOrigin::Automix);
+                if (automixEngine != nullptr)
+                    automixEngine->startMonitoring(automixActiveDeck, freeDeck);
+            }
         }
     };
     library.onOpenSettings = [this](int targetTab) {
@@ -644,6 +727,9 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
+    ++ytRadioGeneration;
+    if (ytLookaheadCancel != nullptr)
+        ytLookaheadCancel->store(true);
     QrCodeDjService::getInstance().setListener(nullptr);
     QrCodeDjService::getInstance().stop();
     if (automixEngine != nullptr)
@@ -1230,17 +1316,31 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
         int otherDeck = (playingDeck == 0) ? 1 : 0;
         audioEngine.setCrossfader((playingDeck == 0) ? -1.0f : 1.0f);
 
-        if (otherDeck == 0)
-            deck1.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
-        else
-            deck2.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
-
         automixActiveDeck = playingDeck;
         automixCurrentIndex = -1;
         library.setAutomixPlayingIndex(-1);
 
-        if (automixEngine != nullptr)
-            automixEngine->startMonitoring(playingDeck, otherDeck, recipeAt(0));
+        if (automixPlaylist[0].isYouTubeOrigin)
+        {
+            prepareNextYoutubeTrackLookahead(0, false);
+        }
+        else
+        {
+            if (otherDeck == 0)
+                deck1.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
+            else
+                deck2.loadAudioFile(automixPlaylist[0].file, DeckComponent::LoadOrigin::Automix);
+
+            if (automixEngine != nullptr)
+                automixEngine->startMonitoring(playingDeck, otherDeck, recipeAt(0));
+        }
+    }
+    else if (automixPlaylist[0].isYouTubeOrigin)
+    {
+        automixActiveDeck = 0;
+        automixCurrentIndex = -1;
+        library.setAutomixPlayingIndex(-1);
+        prepareNextYoutubeTrackLookahead(0, true);
     }
     else
     {
@@ -1252,19 +1352,35 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
 
         if (automixPlaylist.size() >= 2)
         {
-            deck2.loadAudioFile(automixPlaylist[1].file, DeckComponent::LoadOrigin::Automix);
-            if (automixEngine != nullptr)
-                automixEngine->startMonitoring(0, 1, recipeAt(1));
+            if (automixPlaylist[1].isYouTubeOrigin)
+            {
+                prepareNextYoutubeTrackLookahead(1, false);
+            }
+            else
+            {
+                deck2.loadAudioFile(automixPlaylist[1].file, DeckComponent::LoadOrigin::Automix);
+                if (automixEngine != nullptr)
+                    automixEngine->startMonitoring(0, 1, recipeAt(1));
+            }
         }
 
         library.setAutomixPlayingIndex(0);
     }
 
     library.setAutomixRunning(true);
+    syncAiMixPanelsYoutubeStatus();
 }
 
 void MainComponent::stopAutomix()
 {
+    ++ytRadioGeneration;
+    if (ytLookaheadCancel != nullptr)
+        ytLookaheadCancel->store(true);
+    ytLookaheadInFlight = false;
+    ytBackupCandidates.clear();
+    ytBatchPlayedCount = 0;
+    syncAiMixPanelsYoutubeStatus();
+
     if (automixEngine != nullptr)
         automixEngine->stop();
     automixActive = false;
@@ -1701,11 +1817,47 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
     automixCurrentIndex += 1;
     library.setAutomixPlayingIndex(automixCurrentIndex);
 
+    {
+        auto& activeDeckComp = (automixActiveDeck == 0) ? deck1 : deck2;
+        const auto activeFile = audioEngine.getDeck(automixActiveDeck).getCurrentFile();
+        recordSessionTrackIfChanged(activeDeckComp.getTrackTitle(),
+                                    activeDeckComp.getTrackArtist(),
+                                    activeFile,
+                                    activeDeckComp.getVideoId());
+    }
+    deck1.refreshYoutubeSaveState();
+    deck2.refreshYoutubeSaveState();
+
+    if (automixCurrentIndex >= 0 && automixCurrentIndex < static_cast<int>(automixPlaylist.size()))
+    {
+        const auto& activeItem = automixPlaylist[static_cast<size_t>(automixCurrentIndex)];
+        if (activeItem.isYouTubeOrigin)
+        {
+            ++ytBatchPlayedCount;
+            syncAiMixPanelsYoutubeStatus();
+            if (ytBatchTargetCount == 0)
+                requestYoutubeReplenishIfNeeded();
+        }
+    }
+
     const int nextIndex = automixCurrentIndex + 1;
     if (nextIndex >= static_cast<int>(automixPlaylist.size()))
     {
+        if (AudioEngine::getAutomixSourceSetting() == AutomixSourceMode::YouTube)
+        {
+            if (AudioEngine::getAutomixAfterYoutubeActionSetting() == AutomixAfterYoutubeAction::KeepOnYouTube)
+            {
+                ytBatchPlayedCount = 0;
+                startYoutubeRadio(AudioEngine::getAutomixLiveRequestTextSetting(), true);
+                return;
+            }
+            resumeLocalAutomixFromCurrent();
+            return;
+        }
+
         // Última pista sonando: dejarla terminar naturalmente y limpiar la cola
         automixActive = false;
+        syncAiMixPanelsYoutubeStatus();
         juce::Component::SafePointer<MainComponent> safeThis(this);
         juce::Timer::callAfterDelay(1500, [safeThis]() {
             if (safeThis == nullptr)
@@ -1717,11 +1869,18 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
         return;
     }
 
+    const auto& nextItem = automixPlaylist[static_cast<size_t>(nextIndex)];
+    if (nextItem.isYouTubeOrigin)
+    {
+        prepareNextYoutubeTrackLookahead(nextIndex, false);
+        return;
+    }
+
     const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
     if (freeDeck == 0)
-        deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+        deck1.loadAudioFile(nextItem.file, DeckComponent::LoadOrigin::Automix);
     else
-        deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+        deck2.loadAudioFile(nextItem.file, DeckComponent::LoadOrigin::Automix);
 
     AutomixTransitionRecipe nextRecipe;
     if (nextIndex < static_cast<int>(automixRecipes.size()))
@@ -1729,6 +1888,630 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
 
     if (automixEngine != nullptr)
         automixEngine->startMonitoring(automixActiveDeck, freeDeck, nextRecipe);
+}
+
+void MainComponent::syncAiMixPanelsYoutubeStatus(const juce::String& statusOverride)
+{
+    const bool activeYt = automixActive && (AudioEngine::getAutomixSourceSetting() == AutomixSourceMode::YouTube);
+    const int target = AudioEngine::getAutomixYoutubeTrackCountSetting();
+    mixer.getRadioAiPanel().setYoutubeStatus(ytBatchPlayedCount, target, activeYt, statusOverride);
+    ddj200Console.getRadioAiPanel().setYoutubeStatus(ytBatchPlayedCount, target, activeYt, statusOverride);
+}
+
+void MainComponent::handleAutomixSourceChanged(AutomixSourceMode newSource)
+{
+    AudioEngine::setAutomixSourceSetting(newSource);
+    mixer.getRadioAiPanel().syncFromEngine();
+    ddj200Console.getRadioAiPanel().syncFromEngine();
+
+    if (!automixActive)
+    {
+        syncAiMixPanelsYoutubeStatus();
+        return;
+    }
+
+    if (newSource == AutomixSourceMode::YouTube)
+    {
+        // Cambio en caliente Local -> YouTube: mantener pista A sonando y preparar el siguiente en YouTube
+        startYoutubeRadio(AudioEngine::getAutomixLiveRequestTextSetting(), false);
+    }
+    else
+    {
+        // Cambio en caliente YouTube -> Local: cancelar look-ahead pendiente sin cortar pista A
+        ++ytRadioGeneration;
+        if (ytLookaheadCancel != nullptr)
+            ytLookaheadCancel->store(true);
+        ytLookaheadInFlight = false;
+        ytBackupCandidates.clear();
+        resumeLocalAutomixFromCurrent();
+    }
+}
+
+void MainComponent::startYoutubeRadio(const juce::String& requestText, bool isContinuation)
+{
+    const juce::String req = requestText.trim();
+    AudioEngine::setAutomixLiveRequestTextSetting(req);
+    AudioEngine::setAutomixSourceSetting(AutomixSourceMode::YouTube);
+    mixer.getRadioAiPanel().syncFromEngine();
+    ddj200Console.getRadioAiPanel().syncFromEngine();
+
+    ytBatchTargetCount = AudioEngine::getAutomixYoutubeTrackCountSetting();
+    if (!isContinuation)
+        ytBatchPlayedCount = 0;
+
+    if (ytLookaheadCancel != nullptr)
+        ytLookaheadCancel->store(true);
+    ytLookaheadCancel = std::make_shared<std::atomic<bool>>(false);
+    ytLookaheadInFlight = false;
+    const uint64_t gen = ++ytRadioGeneration;
+
+    // Determinar semilla desde el plato activo
+    const float xfader = audioEngine.getMixer().getCrossfader();
+    const bool d1Playing = deck1.isPlaying() || deck1.isVideoPlayingActive() || audioEngine.getDeck(0).isPlaying();
+    const bool d2Playing = deck2.isPlaying() || deck2.isVideoPlayingActive() || audioEngine.getDeck(1).isPlaying();
+    int activeDeckIdx = 0;
+    if (d2Playing && !d1Playing)
+        activeDeckIdx = 1;
+    else if (d1Playing && !d2Playing)
+        activeDeckIdx = 0;
+    else
+        activeDeckIdx = (xfader > 0.0f) ? 1 : 0;
+
+    auto& activeDeckComp = (activeDeckIdx == 0) ? deck1 : deck2;
+    const bool anyPlaying = d1Playing || d2Playing;
+    const bool hasSeed = activeDeckComp.isLoaded();
+
+    CurrentTrackContext seedCtx;
+    if (hasSeed)
+    {
+        const juce::File playingFile = audioEngine.getDeck(activeDeckIdx).getCurrentFile();
+        seedCtx.activeDeck = activeDeckIdx;
+        seedCtx.title = activeDeckComp.getTrackTitle();
+        seedCtx.artist = activeDeckComp.getTrackArtist();
+        seedCtx.bpm = activeDeckComp.getBpm();
+        seedCtx.key = activeDeckComp.getTrackKey();
+        seedCtx.isVideo = activeDeckComp.isVideoModeActive();
+        seedCtx.videoId = activeDeckComp.getVideoId();
+        const auto curSig = buildSessionTrackSignature(seedCtx.title, seedCtx.artist, playingFile, seedCtx.videoId);
+        seedCtx.recentTracks = getRecentSessionTrackLabels(curSig);
+    }
+    else
+    {
+        seedCtx.recentTracks = getRecentSessionTrackLabels();
+    }
+
+    const int askCount = (ytBatchTargetCount == 0) ? 8 : std::min(24, ytBatchTargetCount + 4);
+    library.setSmartBusy(true);
+    syncAiMixPanelsYoutubeStatus(LanguageManager::trUtf8("IA curando...", "AI curating..."));
+    library.setQueueMessage(LanguageManager::trUtf8("Radio IA buscando temas en YouTube...",
+                                                    "AI Radio curating YouTube tracks..."));
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    AIService::requestRadioPlaylistAsync(req, seedCtx, askCount,
+        [safeThis, gen, anyPlaying, activeDeckIdx, isContinuation]
+        (const std::vector<RadioPlaylistCandidate>& candidates, const juce::String& errorMsg) {
+            if (safeThis == nullptr || safeThis->ytRadioGeneration != gen)
+                return;
+
+            safeThis->library.setSmartBusy(false);
+            if (candidates.empty())
+            {
+                const auto msg = errorMsg.isNotEmpty()
+                    ? errorMsg
+                    : LanguageManager::trUtf8("Sin candidatos de Radio IA", "No AI Radio candidates found");
+                safeThis->syncAiMixPanelsYoutubeStatus(LanguageManager::trUtf8("Sin resultados", "No results"));
+                safeThis->library.setQueueMessage(msg);
+                return;
+            }
+
+            const int targetCount = safeThis->ytBatchTargetCount;
+            const size_t queueTake = (targetCount == 0)
+                ? std::min<size_t>(6, candidates.size())
+                : std::min<size_t>(static_cast<size_t>(targetCount), candidates.size());
+
+            std::vector<TrackItem> ytItems;
+            ytItems.reserve(queueTake);
+            for (size_t i = 0; i < queueTake; ++i)
+            {
+                TrackItem t;
+                t.id = "yt_radio_" + juce::String(static_cast<int>(i + 1));
+                t.title = candidates[i].title;
+                t.artist = candidates[i].artist;
+                t.youtubeGenre = candidates[i].genre;
+                t.album = "AI Radio · " + candidates[i].genre;
+                t.bpm = 0.0;
+                t.key = "--";
+                t.isYouTubeOrigin = true;
+                ytItems.push_back(std::move(t));
+            }
+
+            safeThis->ytBackupCandidates.clear();
+            for (size_t i = queueTake; i < candidates.size(); ++i)
+                safeThis->ytBackupCandidates.push_back(candidates[i]);
+
+            if (!anyPlaying && !safeThis->automixActive)
+            {
+                safeThis->automixRecipes.clear();
+                safeThis->automixPlaylist = ytItems;
+                safeThis->automixActive = true;
+                safeThis->automixActiveDeck = 0;
+                safeThis->automixCurrentIndex = -1;
+                safeThis->library.setAutomixQueue(safeThis->automixPlaylist);
+                safeThis->library.setAutomixPlayingIndex(-1);
+                safeThis->library.setAutomixRunning(true);
+                safeThis->library.updateAutomixPanelWidgets();
+                safeThis->syncAiMixPanelsYoutubeStatus();
+                safeThis->prepareNextYoutubeTrackLookahead(0, true);
+                return;
+            }
+
+            // Hay una pista sonando (manual o Automix en curso): preservar plato A intacto
+            if (!safeThis->automixActive)
+            {
+                safeThis->automixRecipes.clear();
+                safeThis->automixPlaylist = ytItems;
+                safeThis->automixActive = true;
+                safeThis->automixActiveDeck = activeDeckIdx;
+                safeThis->automixCurrentIndex = -1;
+                safeThis->library.setAutomixQueue(safeThis->automixPlaylist);
+                safeThis->library.setAutomixPlayingIndex(-1);
+                safeThis->library.setAutomixRunning(true);
+            }
+            else
+            {
+                const int keepCount = (safeThis->automixCurrentIndex >= 0)
+                    ? std::min<int>(safeThis->automixCurrentIndex + 1, static_cast<int>(safeThis->automixPlaylist.size()))
+                    : 0;
+                safeThis->automixPlaylist.resize(static_cast<size_t>(keepCount));
+                if (safeThis->automixRecipes.size() > static_cast<size_t>(keepCount))
+                    safeThis->automixRecipes.resize(static_cast<size_t>(keepCount));
+                for (auto& item : ytItems)
+                {
+                    safeThis->automixPlaylist.push_back(std::move(item));
+                    safeThis->automixRecipes.push_back({});
+                }
+                safeThis->library.setAutomixQueue(safeThis->automixPlaylist);
+                safeThis->library.setAutomixPlayingIndex(safeThis->automixCurrentIndex);
+            }
+
+            safeThis->library.updateAutomixPanelWidgets();
+            safeThis->syncAiMixPanelsYoutubeStatus();
+
+            const int nextIdx = safeThis->automixCurrentIndex + 1;
+            if (nextIdx >= 0 && nextIdx < static_cast<int>(safeThis->automixPlaylist.size()))
+                safeThis->prepareNextYoutubeTrackLookahead(nextIdx, false);
+            juce::ignoreUnused(isContinuation);
+        });
+}
+
+void MainComponent::prepareNextYoutubeTrackLookahead(int queueIndex, bool autoPlayIfFirst)
+{
+    if (!automixActive || queueIndex < 0 || queueIndex >= static_cast<int>(automixPlaylist.size()))
+        return;
+
+    const uint64_t gen = ytRadioGeneration;
+    if (ytLookaheadCancel != nullptr)
+        ytLookaheadCancel->store(true);
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    ytLookaheadCancel = cancelFlag;
+    ytLookaheadInFlight = true;
+
+    const int activeDeckIdx = automixActiveDeck;
+    const int targetDeckIdx = autoPlayIfFirst ? 0 : ((activeDeckIdx == 0) ? 1 : 0);
+    const double refBpm = (!autoPlayIfFirst && audioEngine.getDeck(activeDeckIdx).isLoaded())
+        ? (audioEngine.getDeck(activeDeckIdx).getBpm() >= 20.0
+               ? audioEngine.getDeck(activeDeckIdx).getBpm()
+               : audioEngine.getDeck(activeDeckIdx).getOriginalBpm())
+        : 0.0;
+    const double pitchRangePct = static_cast<double>(audioEngine.getPitchRange());
+
+    // Construir lista ordenada de intentos (el elemento queueIndex + los restantes/backups)
+    struct AttemptItem
+    {
+        int queueSlot { -1 };
+        TrackItem item;
+    };
+    std::vector<AttemptItem> attempts;
+    for (int i = queueIndex; i < static_cast<int>(automixPlaylist.size()); ++i)
+        attempts.push_back({ i, automixPlaylist[static_cast<size_t>(i)] });
+    for (const auto& b : ytBackupCandidates)
+    {
+        TrackItem t;
+        t.title = b.title;
+        t.artist = b.artist;
+        t.youtubeGenre = b.genre;
+        t.album = "AI Radio · " + b.genre;
+        t.isYouTubeOrigin = true;
+        attempts.push_back({ -1, std::move(t) });
+    }
+
+    syncAiMixPanelsYoutubeStatus(LanguageManager::trUtf8("Pre-cargando YT...", "Preloading YT..."));
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto* fmPtr = &audioEngine.getFormatManager();
+
+    std::thread([safeThis, gen, cancelFlag, fmPtr, attempts = std::move(attempts),
+                 queueIndex, targetDeckIdx, autoPlayIfFirst, refBpm, pitchRangePct]() mutable
+    {
+        struct ReadyMatch
+        {
+            bool found { false };
+            int acceptedSlot { -1 };
+            TrackItem item;
+            YouTubeSearchResult yt;
+            juce::File audioFile;
+            CachedTrackMetadata dspMeta;
+        };
+
+        ReadyMatch result;
+        ReadyMatch fallbackWide;
+
+        for (size_t idx = 0; idx < attempts.size() && !cancelFlag->load(); ++idx)
+        {
+            auto& cand = attempts[idx];
+            if (!cand.item.isYouTubeOrigin)
+                continue;
+
+            auto yt = YouTubeService::searchRadioTrack(cand.item.artist, cand.item.title);
+            if (cancelFlag->load())
+                return;
+            if (yt.id.isEmpty())
+                continue;
+
+            auto& downloader = YouTubeAudioDownloader::getInstance();
+            juce::File cachedFile = downloader.getCachedAudioFile(yt.id);
+            if (!cachedFile.existsAsFile())
+            {
+                auto doneEvent = std::make_shared<juce::WaitableEvent>();
+                auto dlSuccess = std::make_shared<std::atomic<bool>>(false);
+                auto dlFile = std::make_shared<juce::File>();
+
+                downloader.downloadAudioAsync(
+                    yt.id, yt.title, yt.artist,
+                    [](float, const juce::String&) {},
+                    [doneEvent, dlSuccess, dlFile](const juce::File& f, bool ok, const juce::String&) {
+                        *dlFile = f;
+                        dlSuccess->store(ok && f.existsAsFile());
+                        doneEvent->signal();
+                    },
+                    true); // cacheOnly = true -> solo caché temporal
+
+                const auto deadlineMs = juce::Time::getMillisecondCounter() + 90000u;
+                while (!cancelFlag->load() && juce::Time::getMillisecondCounter() < deadlineMs)
+                {
+                    if (doneEvent->wait(150))
+                        break;
+                }
+
+                if (cancelFlag->load())
+                {
+                    downloader.cancelDownload(yt.id);
+                    return;
+                }
+
+                if (!dlSuccess->load())
+                    continue;
+                cachedFile = *dlFile;
+            }
+
+            if (!cachedFile.existsAsFile() || cancelFlag->load())
+                continue;
+
+            // Análisis DSP liviano real OBLIGATORIO (BeatDetector + KeyDetector + Structure, 0 Stems)
+            const auto dsp = runLightweightDspAnalysisForFile(
+                *fmPtr, cachedFile, false,
+                [&cancelFlag]() { return cancelFlag->load(); },
+                false);
+            if (cancelFlag->load())
+                return;
+            if (!dsp.ok || dsp.meta.bpm < 40.0)
+                continue;
+
+            const auto bpmMatch = (refBpm >= 20.0)
+                ? classifyAutomixBpmMatch(dsp.meta.bpm, refBpm, pitchRangePct)
+                : AutomixBpmMatch{ AutomixBpmTier::DirectX1Preferred, dsp.meta.bpm, 0.0, 0.0, false, false };
+
+            if (bpmMatch.isQuadrupleMultiple)
+                continue; // Nunca aceptar múltiplos x4 / ÷4
+
+            TrackItem accepted = cand.item;
+            accepted.file = cachedFile;
+            accepted.bpm = dsp.meta.bpm;
+            accepted.key = dsp.meta.key;
+            accepted.duration = dsp.meta.duration;
+            accepted.beatDetectorVersion = dsp.meta.beatDetectorVersion;
+            accepted.firstBeatOffset = dsp.meta.firstBeatOffset;
+            accepted.analysisVersion = dsp.meta.analysisVersion;
+            accepted.introType = dsp.meta.introType;
+            accepted.mixInSeconds = dsp.meta.mixInSeconds;
+            accepted.mixOutSeconds = dsp.meta.mixOutSeconds;
+            accepted.mixOutMidSeconds = dsp.meta.mixOutMidSeconds;
+            accepted.mixOutFullSeconds = dsp.meta.mixOutFullSeconds;
+            accepted.noMixZones = dsp.meta.noMixZones;
+            accepted.energyProfile = dsp.meta.energyProfile;
+            accepted.youtubeVideoId = yt.id;
+            accepted.youtubeThumbnailUrl = yt.thumbnailUrl;
+
+            // Prioridad Nivel 1 (x1 directo ±8–10 %)
+            if (bpmMatch.tier == AutomixBpmTier::DirectX1Preferred)
+            {
+                result.found = true;
+                result.acceptedSlot = cand.queueSlot;
+                result.item = std::move(accepted);
+                result.yt = yt;
+                result.audioFile = cachedFile;
+                result.dspMeta = dsp.meta;
+                break;
+            }
+
+            // Guardar mejor fallback cercano (solo x1 hasta ±12% o x2/÷2 si toda la lista falla x1)
+            if (!fallbackWide.found && bpmMatch.tier != AutomixBpmTier::FallbackIncompatible)
+            {
+                fallbackWide.found = true;
+                fallbackWide.acceptedSlot = cand.queueSlot;
+                fallbackWide.item = std::move(accepted);
+                fallbackWide.yt = yt;
+                fallbackWide.audioFile = cachedFile;
+                fallbackWide.dspMeta = dsp.meta;
+            }
+        }
+
+        if (!result.found && fallbackWide.found)
+            result = std::move(fallbackWide);
+
+        if (cancelFlag->load())
+            return;
+
+        juce::MessageManager::callAsync([safeThis, gen, queueIndex, targetDeckIdx, autoPlayIfFirst,
+                                         result = std::move(result)]() mutable {
+            if (safeThis == nullptr || safeThis->ytRadioGeneration != gen || !safeThis->automixActive)
+                return;
+
+            safeThis->ytLookaheadInFlight = false;
+            if (!result.found)
+            {
+                safeThis->syncAiMixPanelsYoutubeStatus(LanguageManager::trUtf8("Sin match BPM", "No BPM match"));
+                safeThis->library.setQueueMessage(LanguageManager::trUtf8(
+                    "Ningún candidato de YouTube cumplió el rango BPM",
+                    "No YouTube candidate matched BPM range"));
+                return;
+            }
+
+            // Si el ganador vino de un slot posterior o de backup, limpiar los descartados intermedios
+            if (result.acceptedSlot > queueIndex)
+            {
+                const int eraseCount = result.acceptedSlot - queueIndex;
+                safeThis->automixPlaylist.erase(
+                    safeThis->automixPlaylist.begin() + queueIndex,
+                    safeThis->automixPlaylist.begin() + queueIndex + eraseCount);
+            }
+            else if (result.acceptedSlot < 0 && queueIndex < static_cast<int>(safeThis->automixPlaylist.size()))
+            {
+                // Preservar saveRequested si el usuario marcó la fila mientras se resolvía
+                if (safeThis->automixPlaylist[static_cast<size_t>(queueIndex)].saveRequested)
+                    result.item.saveRequested = true;
+            }
+
+            if (queueIndex < static_cast<int>(safeThis->automixPlaylist.size()))
+            {
+                if (safeThis->automixPlaylist[static_cast<size_t>(queueIndex)].saveRequested)
+                    result.item.saveRequested = true;
+                safeThis->automixPlaylist[static_cast<size_t>(queueIndex)] = result.item;
+            }
+
+            // Guardado atómico por género solo si fue ACEPTADO y (Auto-guardar ON o pedido en 1 clic)
+            const bool shouldPersist = AudioEngine::getAutomixAutoSaveYoutubeByGenreSetting()
+                                    || result.item.saveRequested;
+            if (shouldPersist)
+            {
+                const auto savedFile = YouTubeAudioDownloader::saveCachedToGenreFolder(
+                    result.yt.id, result.item.title, result.item.artist,
+                    result.item.youtubeGenre, result.dspMeta);
+                if (savedFile.existsAsFile())
+                {
+                    result.item.savedToDisk = true;
+                    result.item.saveRequested = false;
+                    result.item.file = savedFile;
+                    result.audioFile = savedFile;
+                    if (queueIndex < static_cast<int>(safeThis->automixPlaylist.size()))
+                        safeThis->automixPlaylist[static_cast<size_t>(queueIndex)] = result.item;
+                }
+            }
+
+            safeThis->library.setAutomixQueue(safeThis->automixPlaylist);
+            safeThis->library.setAutomixPlayingIndex(safeThis->automixCurrentIndex);
+            safeThis->library.updateAutomixPanelWidgets();
+
+            auto& targetDeck = (targetDeckIdx == 0) ? safeThis->deck1 : safeThis->deck2;
+            targetDeck.loadYouTubeHybridPrepared(
+                result.yt, result.audioFile, result.item.youtubeGenre, DeckComponent::LoadOrigin::Automix);
+
+            if (autoPlayIfFirst)
+            {
+                safeThis->automixActiveDeck = 0;
+                safeThis->automixCurrentIndex = 0;
+                safeThis->audioEngine.setTempoBlend(false);
+                safeThis->audioEngine.setCrossfader(-1.0f);
+                safeThis->audioEngine.getDeck(0).play();
+                safeThis->library.setAutomixPlayingIndex(0);
+                safeThis->ytBatchPlayedCount = 1;
+                safeThis->recordSessionTrackIfChanged(result.item.title, result.item.artist,
+                                                      result.audioFile, result.yt.id);
+                safeThis->syncAiMixPanelsYoutubeStatus();
+
+                if (safeThis->automixPlaylist.size() >= 2)
+                    safeThis->prepareNextYoutubeTrackLookahead(1, false);
+            }
+            else
+            {
+                safeThis->syncAiMixPanelsYoutubeStatus();
+                if (safeThis->automixEngine != nullptr)
+                    safeThis->automixEngine->startMonitoring(safeThis->automixActiveDeck, targetDeckIdx, {});
+            }
+        });
+    }).detach();
+}
+
+void MainComponent::requestYoutubeReplenishIfNeeded()
+{
+    if (!automixActive || AudioEngine::getAutomixSourceSetting() != AutomixSourceMode::YouTube)
+        return;
+
+    const int remaining = static_cast<int>(automixPlaylist.size()) - (automixCurrentIndex + 1);
+    if (remaining > 2)
+        return;
+
+    const uint64_t gen = ytRadioGeneration;
+    auto& activeDeckComp = (automixActiveDeck == 0) ? deck1 : deck2;
+    const juce::File playingFile = audioEngine.getDeck(automixActiveDeck).getCurrentFile();
+
+    CurrentTrackContext seedCtx;
+    seedCtx.activeDeck = automixActiveDeck;
+    seedCtx.title = activeDeckComp.getTrackTitle();
+    seedCtx.artist = activeDeckComp.getTrackArtist();
+    seedCtx.bpm = activeDeckComp.getBpm();
+    seedCtx.key = activeDeckComp.getTrackKey();
+    seedCtx.isVideo = activeDeckComp.isVideoModeActive();
+    seedCtx.videoId = activeDeckComp.getVideoId();
+    const auto curSig = buildSessionTrackSignature(seedCtx.title, seedCtx.artist, playingFile, seedCtx.videoId);
+    seedCtx.recentTracks = getRecentSessionTrackLabels(curSig);
+
+    const auto req = AudioEngine::getAutomixLiveRequestTextSetting();
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    AIService::requestRadioPlaylistAsync(req, seedCtx, 7,
+        [safeThis, gen](const std::vector<RadioPlaylistCandidate>& candidates, const juce::String&) {
+            if (safeThis == nullptr || safeThis->ytRadioGeneration != gen
+                || !safeThis->automixActive
+                || AudioEngine::getAutomixSourceSetting() != AutomixSourceMode::YouTube)
+                return;
+
+            for (const auto& c : candidates)
+            {
+                bool exists = false;
+                for (const auto& p : safeThis->automixPlaylist)
+                {
+                    if (AIService::matchesLocalTrack(p.title, p.artist, juce::File(), c.title, c.artist))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (exists)
+                    continue;
+                TrackItem t;
+                t.title = c.title;
+                t.artist = c.artist;
+                t.youtubeGenre = c.genre;
+                t.album = "AI Radio · " + c.genre;
+                t.isYouTubeOrigin = true;
+                safeThis->automixPlaylist.push_back(std::move(t));
+                safeThis->automixRecipes.push_back({});
+            }
+            safeThis->library.setAutomixQueue(safeThis->automixPlaylist);
+            safeThis->library.setAutomixPlayingIndex(safeThis->automixCurrentIndex);
+        });
+}
+
+void MainComponent::resumeLocalAutomixFromCurrent()
+{
+    AudioEngine::setAutomixSourceSetting(AutomixSourceMode::Local);
+    mixer.getRadioAiPanel().syncFromEngine();
+    ddj200Console.getRadioAiPanel().syncFromEngine();
+    ytBatchPlayedCount = 0;
+    syncAiMixPanelsYoutubeStatus();
+
+    const auto localItems = library.allLocalTrackItems();
+    const juce::File playingFile = audioEngine.getDeck(automixActiveDeck).getCurrentFile();
+    auto& activeDeckComp = (automixActiveDeck == 0) ? deck1 : deck2;
+    const auto curSig = buildSessionTrackSignature(
+        activeDeckComp.getTrackTitle(), activeDeckComp.getTrackArtist(), playingFile, activeDeckComp.getVideoId());
+    const auto recent = getRecentSessionTrackLabels(curSig);
+
+    std::vector<TrackItem> validLocal;
+    std::vector<CandidateTrackInfo> cands;
+    for (const auto& it : localItems)
+    {
+        if (it.isDemo || !it.file.existsAsFile() || it.file == playingFile)
+            continue;
+        CandidateTrackInfo c;
+        c.index = static_cast<int>(cands.size() + 1);
+        c.title = it.title;
+        c.artist = it.artist;
+        c.bpm = it.bpm;
+        c.key = it.key;
+        c.folder = it.folder;
+        c.duration = it.duration;
+        c.file = it.file;
+        c.rating = it.rating;
+        cands.push_back(std::move(c));
+        validLocal.push_back(it);
+    }
+
+    if (validLocal.empty())
+    {
+        automixActive = false;
+        library.setQueueMessage(LanguageManager::trUtf8(
+            "Lote YouTube completado (sin pistas locales disponibles)",
+            "YouTube batch completed (no local tracks available)"));
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::Timer::callAfterDelay(1500, [safeThis]() {
+            if (safeThis == nullptr) return;
+            safeThis->library.setAutomixRunning(false);
+            safeThis->library.setAutomixPlayingIndex(-1);
+            safeThis->library.clearAutomixQueue();
+        });
+        return;
+    }
+
+    CurrentTrackContext ctx;
+    ctx.activeDeck = automixActiveDeck;
+    ctx.title = activeDeckComp.getTrackTitle();
+    ctx.artist = activeDeckComp.getTrackArtist();
+    ctx.bpm = activeDeckComp.getBpm();
+    ctx.key = activeDeckComp.getTrackKey();
+    ctx.recentTracks = recent;
+
+    const auto chained = AIService::orderCandidatesChain(
+        ctx, cands, true, static_cast<double>(audioEngine.getPitchRange()));
+    std::vector<TrackItem> orderedLocal;
+    orderedLocal.reserve(std::min<size_t>(40, chained.size()));
+    for (const auto& sc : chained)
+    {
+        if (orderedLocal.size() >= 40)
+            break;
+        orderedLocal.push_back(validLocal[static_cast<size_t>(sc.originalIndex)]);
+    }
+    if (orderedLocal.empty())
+        orderedLocal = validLocal;
+
+    const int keepCount = (automixCurrentIndex >= 0)
+        ? std::min<int>(automixCurrentIndex + 1, static_cast<int>(automixPlaylist.size()))
+        : 0;
+    automixPlaylist.resize(static_cast<size_t>(keepCount));
+    if (automixRecipes.size() > static_cast<size_t>(keepCount))
+        automixRecipes.resize(static_cast<size_t>(keepCount));
+    for (auto& loc : orderedLocal)
+    {
+        automixPlaylist.push_back(std::move(loc));
+        automixRecipes.push_back({});
+    }
+
+    library.setAutomixQueue(automixPlaylist);
+    library.setAutomixPlayingIndex(automixCurrentIndex);
+    library.setQueueMessage(LanguageManager::trUtf8("Volviendo a biblioteca local", "Resuming local library"));
+
+    const int nextIndex = automixCurrentIndex + 1;
+    if (nextIndex >= 0 && nextIndex < static_cast<int>(automixPlaylist.size()))
+    {
+        const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+        if (freeDeck == 0)
+            deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+        else
+            deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file, DeckComponent::LoadOrigin::Automix);
+
+        if (automixEngine != nullptr)
+            automixEngine->startMonitoring(automixActiveDeck, freeDeck, {});
+    }
 }
 
 void MainComponent::openSettings(int targetTab)

@@ -96,6 +96,11 @@ namespace
     constexpr const char* mixWindowMaxProperty = "automix.mixWindowMaxPct";
     constexpr const char* automixTransBeatsProperty = "automix.transitionBeats";
     constexpr const char* automixCrossfaderCurveProperty = "automix.crossfaderCurve";
+    constexpr const char* automixSourceProperty = "automix.source";
+    constexpr const char* automixYoutubeCountProperty = "automix.youtubeTrackCount";
+    constexpr const char* automixAfterYtProperty = "automix.afterYoutubeBatch";
+    constexpr const char* automixAutoSaveYtProperty = "automix.autoSaveYoutubeByGenre";
+    constexpr const char* automixLiveRequestProperty = "automix.liveRequestText";
     constexpr const char* waveformFpsProperty = "ui.waveformFps";
 
     // Merge sobre el settings.json existente: se respetan las demas claves
@@ -1052,6 +1057,65 @@ void AudioEngine::setAutomixCrossfaderCurveSetting(AutomixCrossfaderCurve curve)
     else if (curve == AutomixCrossfaderCurve::Cut)
         name = "cut";
     writeStringSetting(automixCrossfaderCurveProperty, name);
+}
+
+AutomixSourceMode AudioEngine::getAutomixSourceSetting()
+{
+    const auto v = readStringSetting(automixSourceProperty, "local").toLowerCase().trim();
+    return (v == "youtube") ? AutomixSourceMode::YouTube : AutomixSourceMode::Local;
+}
+
+void AudioEngine::setAutomixSourceSetting(AutomixSourceMode source)
+{
+    writeStringSetting(automixSourceProperty,
+                       source == AutomixSourceMode::YouTube ? "youtube" : "local");
+}
+
+int AudioEngine::getAutomixYoutubeTrackCountSetting()
+{
+    const int c = readIntSetting(automixYoutubeCountProperty, 5);
+    if (c == 0 || c == 3 || c == 5 || c == 10 || c == 20)
+        return c;
+    return 5;
+}
+
+void AudioEngine::setAutomixYoutubeTrackCountSetting(int count)
+{
+    const int sanitized = (count == 0 || count == 3 || count == 5 || count == 10 || count == 20) ? count : 5;
+    writeIntSetting(automixYoutubeCountProperty, sanitized);
+}
+
+AutomixAfterYoutubeAction AudioEngine::getAutomixAfterYoutubeActionSetting()
+{
+    const auto v = readStringSetting(automixAfterYtProperty, "resume_local").toLowerCase().trim();
+    return (v == "keep_youtube") ? AutomixAfterYoutubeAction::KeepOnYouTube
+                                 : AutomixAfterYoutubeAction::ResumeLocal;
+}
+
+void AudioEngine::setAutomixAfterYoutubeActionSetting(AutomixAfterYoutubeAction action)
+{
+    writeStringSetting(automixAfterYtProperty,
+                       action == AutomixAfterYoutubeAction::KeepOnYouTube ? "keep_youtube" : "resume_local");
+}
+
+bool AudioEngine::getAutomixAutoSaveYoutubeByGenreSetting()
+{
+    return readBoolSetting(automixAutoSaveYtProperty, false);
+}
+
+void AudioEngine::setAutomixAutoSaveYoutubeByGenreSetting(bool enabled)
+{
+    writeBoolSetting(automixAutoSaveYtProperty, enabled);
+}
+
+juce::String AudioEngine::getAutomixLiveRequestTextSetting()
+{
+    return readStringSetting(automixLiveRequestProperty, "");
+}
+
+void AudioEngine::setAutomixLiveRequestTextSetting(const juce::String& text)
+{
+    writeStringSetting(automixLiveRequestProperty, text.trim());
 }
 
 int AudioEngine::getWaveformFpsSetting()

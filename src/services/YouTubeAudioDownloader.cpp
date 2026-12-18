@@ -1,5 +1,7 @@
 #include "YouTubeAudioDownloader.h"
 #include "YouTubeService.h"
+#include "AIService.h"
+#include "LibraryCacheManager.h"
 #include "LanguageManager.h"
 
 #include <algorithm>
@@ -145,18 +147,10 @@ juce::File YouTubeAudioDownloader::getCachedAudioFile(const juce::String& videoI
     if (videoId.isEmpty())
         return {};
 
-    // 1. Verificar primero si reside en la carpeta permanente de Descargas
-    auto dlFolder = YouTubeService::getDownloadsFolder();
-    if (dlFolder.isDirectory())
-    {
-        juce::Array<juce::File> dlFiles;
-        dlFolder.findChildFiles(dlFiles, juce::File::findFiles, false, "*" + videoId + "*.m4a");
-        for (const auto& f : dlFiles)
-        {
-            if (f.existsAsFile() && f.getSize() > 10000 && hasM4aHeader(f))
-                return f;
-        }
-    }
+    // 1. Verificar primero si reside en la carpeta permanente de Descargas (incluye AI_Radio)
+    auto saved = getSavedDownloadsFile(videoId);
+    if (saved.existsAsFile() && hasM4aHeader(saved))
+        return saved;
 
     // 2. Verificar en la caché temporal
     auto file = getCacheFolder().getChildFile(videoId + ".m4a");
@@ -688,14 +682,115 @@ juce::File YouTubeAudioDownloader::saveCachedToDownloads(const juce::String& vid
     return {};
 }
 
+juce::File YouTubeAudioDownloader::saveCachedToGenreFolder(const juce::String& videoId,
+                                                           const juce::String& title,
+                                                           const juce::String& artist,
+                                                           const juce::String& genre,
+                                                           const CachedTrackMetadata& analyzedMeta)
+{
+    if (videoId.isEmpty())
+        return {};
+
+    // Si este videoId ya fue persistido en Descargas / AI_Radio, reutilizarlo sin duplicar.
+    if (auto existing = getSavedDownloadsFile(videoId); existing.existsAsFile())
+        return existing;
+
+    auto cached = getInstance().getCacheFolder().getChildFile(videoId + ".m4a");
+    if (!cached.existsAsFile() || cached.getSize() <= 10000)
+        return {};
+
+    auto cleanPathToken = [](const juce::String& raw, const juce::String& fallback) {
+        auto s = YouTubeService::sanitizeFilename(raw.isNotEmpty() ? raw : fallback);
+        while (s.endsWithChar('.') || s.endsWithChar(' '))
+            s = s.dropLastCharacters(1);
+        return s.isNotEmpty() ? s : fallback;
+    };
+
+    const juce::String safeGenre = cleanPathToken(AIService::normalizeRadioGenre(genre), "Otros");
+    const juce::String safeTitle = cleanPathToken(title, "YouTube_" + videoId);
+    const juce::String safeArtist = (artist.isNotEmpty()
+                                     && !artist.equalsIgnoreCase("Artista Local")
+                                     && !artist.equalsIgnoreCase("Local Artist")
+                                     && !artist.equalsIgnoreCase("YouTube DJ"))
+        ? cleanPathToken(artist, {})
+        : juce::String();
+
+    const juce::String baseName = safeArtist.isNotEmpty()
+        ? (safeArtist + " - " + safeTitle)
+        : safeTitle;
+
+    auto dlFolder = YouTubeService::getDownloadsFolder();
+    auto genreFolder = dlFolder.getChildFile("AI_Radio").getChildFile(safeGenre);
+    if (!genreFolder.exists())
+        genreFolder.createDirectory();
+
+    auto persistent = genreFolder.getChildFile(baseName + ".m4a");
+    int suffix = 2;
+    while (persistent.existsAsFile() && suffix < 1000)
+    {
+        persistent = genreFolder.getChildFile(baseName + " (" + juce::String(suffix++) + ").m4a");
+    }
+
+    auto tmp = genreFolder.getChildFile(persistent.getFileName() + ".part");
+    tmp.deleteFile();
+    if (cached.copyFileTo(tmp) && tmp.getSize() == cached.getSize() && tmp.moveFileTo(persistent)
+        && persistent.existsAsFile() && persistent.getSize() > 10000)
+    {
+        CachedTrackMetadata meta = analyzedMeta;
+        if (meta.bpm <= 0.0 || meta.key.isEmpty() || meta.analysisVersion == 0)
+        {
+            CachedTrackMetadata tempMeta;
+            if (LibraryCacheManager::getInstance().getTrack(cached, tempMeta))
+                meta = tempMeta;
+        }
+        meta.title = title.isNotEmpty() ? title : safeTitle;
+        meta.artist = artist.isNotEmpty() ? artist : "YouTube";
+        meta.album = "AI Radio - " + safeGenre;
+        meta.youtubeVideoId = videoId;
+        meta.lastModifiedTime = persistent.getLastModificationTime().toMilliseconds();
+        meta.fileSizeBytes = persistent.getSize();
+        LibraryCacheManager::getInstance().storeTrack(persistent, meta, true);
+
+        const auto savedTitle = meta.title;
+        const auto savedArtist = meta.artist;
+        auto dispatch = [persistent, videoId, savedTitle, savedArtist, safeGenre]() {
+            auto& notify = getInstance().onTrackSavedToGenreFolder;
+            if (notify)
+                notify(persistent, videoId, savedTitle, savedArtist, safeGenre);
+        };
+        if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
+            && juce::MessageManager::getInstanceWithoutCreating()->isThisTheMessageThread())
+        {
+            dispatch();
+        }
+        else
+        {
+            juce::MessageManager::callAsync(dispatch);
+        }
+        return persistent;
+    }
+
+    tmp.deleteFile();
+    return {};
+}
+
 juce::File YouTubeAudioDownloader::getSavedDownloadsFile(const juce::String& videoId)
 {
     if (videoId.isEmpty())
         return {};
 
+    auto dlFolder = YouTubeService::getDownloadsFolder();
+    juce::File cachedById;
+    if (LibraryCacheManager::getInstance().findTrackByYoutubeVideoId(videoId, cachedById))
+    {
+        if (cachedById.existsAsFile() && cachedById.getSize() > 10000
+            && (dlFolder == cachedById.getParentDirectory() || cachedById.isAChildOf(dlFolder)))
+            return cachedById;
+    }
+
     const juce::String suffix = "[" + videoId + "].m4a";
     juce::Array<juce::File> files;
-    YouTubeService::getDownloadsFolder().findChildFiles(files, juce::File::findFiles, false, "*.m4a");
+    dlFolder.findChildFiles(files, juce::File::findFiles, true, "*.m4a");
 
     for (const auto& f : files)
         if (f.getFileName().endsWith(suffix) && f.getSize() > 10000)

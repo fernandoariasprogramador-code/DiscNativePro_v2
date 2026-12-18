@@ -8,6 +8,7 @@
 #include "DjLookAndFeel.h"
 #include "DjButton.h"
 #include "AiMixControlPanel.h"
+#include "RadioAiControlPanel.h"
 #include <functional>
 
 class CenterColumnComponent : public juce::Component,
@@ -26,11 +27,15 @@ public:
     // sigue igual.
     void setOndaMode(bool active);
     void setAiMixMode(bool active);
+    void setRadioAiMode(bool active);
     bool isAiMixMode() const { return aiMixMode; }
+    bool isRadioAiMode() const { return radioAiMode; }
 
     AiMixControlPanel& getAiMixPanel() { return aiMixPanel; }
+    RadioAiControlPanel& getRadioAiPanel() { return radioAiPanel; }
     VerticalWaveform& getVerticalWaveform() { return verticalWaveform; }
     std::function<void(bool active)> onAiMixModeChanged;
+    std::function<void(bool active)> onRadioAiModeChanged;
 
 private:
     void syncTempoBlendState();
@@ -46,11 +51,14 @@ private:
     DjKnob phonesKnob { "PHONES", juce::Colour::fromRGB(156, 163, 175) };
     juce::Label loudnessLabel;
 
-    // Middle section: Dual Vertical Waveform & AI MIX Panel
+    // Middle section: Dual Vertical Waveform, AI MIX Panel & RADIO IA Panel
     VerticalWaveform verticalWaveform;
     AiMixControlPanel aiMixPanel;
+    RadioAiControlPanel radioAiPanel;
     DjButton aiMixButton { "AI MIX" };
+    DjButton radioAiButton { "RADIO IA" };
     bool aiMixMode { false };
+    bool radioAiMode { false };
 
     // Bottom section: Crossfader Controls
     juce::Label deck1Label;

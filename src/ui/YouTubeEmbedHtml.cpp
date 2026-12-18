@@ -1,7 +1,8 @@
 #include "YouTubeEmbedHtml.h"
 
 juce::String buildYouTubeEmbedHtml(const juce::String& videoId, bool autoplay,
-                                  const juce::String& originHost, int generation)
+                                  const juce::String& originHost, int generation,
+                                  bool startMuted)
 {
     juce::String html;
     html << "<!DOCTYPE html><html><head>"
@@ -17,6 +18,7 @@ juce::String buildYouTubeEmbedHtml(const juce::String& videoId, bool autoplay,
 
     juce::String iframeSrc = "https://www.youtube.com/embed/" + videoId
                            + "?autoplay=" + (autoplay ? "1" : "0")
+                           + "&mute=" + (startMuted ? "1" : "0")
                            + "&controls=0&disablekb=1&fs=0&rel=0&enablejsapi=1";
 
     if (originHost.isNotEmpty())
@@ -28,7 +30,8 @@ juce::String buildYouTubeEmbedHtml(const juce::String& videoId, bool autoplay,
          << "allowfullscreen></iframe>"
          << "<div id='blocker'></div>"
          << "<script>"
-         << "var player=null,ready=false,volume=100,audioMuted=false,pendingSeek=null;"
+         << "var player=null,ready=false,volume=" << (startMuted ? "0" : "100")
+         << ",audioMuted=" << (startMuted ? "true" : "false") << ",pendingSeek=null;"
          << "var generation=" << generation << ",videoId=" << juce::JSON::toString(videoId) << ";"
          << "var wantsPlay=" << (autoplay ? "true" : "false") << ";"
          << R"JS(

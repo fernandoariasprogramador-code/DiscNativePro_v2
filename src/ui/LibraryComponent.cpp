@@ -8,6 +8,7 @@
 #include "../services/YouTubeService.h"
 #include "../services/YouTubeAudioDownloader.h"
 #include "../services/AsyncFolderScanner.h"
+#include "../services/LightweightTrackAnalyzer.h"
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
 #include "../services/FolderCacheStore.h"
@@ -424,6 +425,58 @@ public:
                 owner.deleteTrackFromAutomixQueue(rowIndex);
             };
             addAndMakeVisible(deleteBtn);
+
+            if (track.isYouTubeOrigin)
+            {
+                const bool isSaved = track.savedToDisk
+                    || (track.youtubeVideoId.isNotEmpty()
+                        && YouTubeAudioDownloader::getSavedDownloadsFile(track.youtubeVideoId).existsAsFile());
+                saveBtn.setFontSize(8.0f);
+                saveBtn.setCornerRadius(3.0f);
+                if (isSaved)
+                {
+                    saveBtn.setIcon(LucideIcons::IconType::Check, 10.0f);
+                    saveBtn.setText(LanguageManager::trUtf8("Guardado", "Saved"));
+                    saveBtn.setEnabled(false);
+                    saveBtn.setCustomColours(
+                        juce::Colour::fromRGB(16, 185, 129).withAlpha(0.24f),
+                        juce::Colour::fromRGB(74, 222, 128),
+                        juce::Colour::fromRGB(74, 222, 128),
+                        juce::Colour::fromRGB(16, 185, 129).withAlpha(0.6f));
+                    saveBtn.setTooltip(LanguageManager::trUtf8(
+                        "Guardado en Descargas/AI_Radio por género",
+                        "Saved to Downloads/AI_Radio by genre"));
+                }
+                else if (track.saveRequested)
+                {
+                    saveBtn.setIcon(LucideIcons::IconType::Download, 10.0f);
+                    saveBtn.setEnabled(false);
+                    saveBtn.setCustomColours(
+                        juce::Colour::fromRGB(245, 158, 11).withAlpha(0.22f),
+                        juce::Colour::fromRGB(251, 191, 36),
+                        juce::Colour::fromRGB(251, 191, 36),
+                        juce::Colour::fromRGB(245, 158, 11).withAlpha(0.55f));
+                    saveBtn.setTooltip(LanguageManager::trUtf8(
+                        "Se guardará al completar la descarga",
+                        "Will save once download completes"));
+                }
+                else
+                {
+                    saveBtn.setIcon(LucideIcons::IconType::Download, 10.0f);
+                    saveBtn.setCustomColours(
+                        juce::Colour::fromRGB(22, 26, 36),
+                        UiPalette::accentBright,
+                        juce::Colours::white,
+                        UiPalette::accent.withAlpha(0.45f));
+                    saveBtn.setTooltip(LanguageManager::trUtf8(
+                        "Guardar este tema en disco por género",
+                        "Save this track to disk by genre"));
+                    saveBtn.onClick = [this]() {
+                        owner.requestSaveAutomixTrack(rowIndex);
+                    };
+                }
+                addAndMakeVisible(saveBtn);
+            }
         }
 
         void mouseEnter(const juce::MouseEvent&) override { isHover = true; repaint(); }
@@ -487,6 +540,13 @@ public:
 
             // Delete button on the right (20px reserved)
             numArea.removeFromRight(20);
+            if (saveBtn.isVisible())
+            {
+                const bool isSaved = track.savedToDisk
+                    || (track.youtubeVideoId.isNotEmpty()
+                        && YouTubeAudioDownloader::getSavedDownloadsFile(track.youtubeVideoId).existsAsFile());
+                numArea.removeFromRight(isSaved ? 56 : 24);
+            }
 
             // P22: badge de stems (verde = ready, ámbar = processing; oculto si no hay)
             // Estado en vivo del servicio + cache: la cache no se guarda a tiempo
@@ -524,6 +584,14 @@ public:
                 g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
                 g.drawText("NEXT", badgeArea, juce::Justification::centred, false);
             }
+            else if (track.isYouTubeOrigin && track.bpm <= 0.0)
+            {
+                g.setColour(juce::Colour::fromRGB(239, 68, 68).withAlpha(0.16f));
+                g.fillRoundedRectangle(badgeArea.toFloat(), 3.0f);
+                g.setColour(juce::Colour::fromRGB(252, 165, 165));
+                g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
+                g.drawText("YT", badgeArea, juce::Justification::centred, false);
+            }
             else
             {
                 g.setColour(UiPalette::accent.withAlpha(0.1f));
@@ -548,6 +616,13 @@ public:
         {
             auto r = getLocalBounds();
             deleteBtn.setBounds(r.removeFromRight(20).reduced(2, 8));
+            if (saveBtn.isVisible())
+            {
+                const bool isSaved = track.savedToDisk
+                    || (track.youtubeVideoId.isNotEmpty()
+                        && YouTubeAudioDownloader::getSavedDownloadsFile(track.youtubeVideoId).existsAsFile());
+                saveBtn.setBounds(r.removeFromRight(isSaved ? 56 : 24).reduced(1, 6));
+            }
         }
 
     private:
@@ -560,6 +635,7 @@ public:
         bool hasStartedDrag { false };
         juce::Point<float> mouseDownPos;
         DeleteButton deleteBtn;
+        DjButton saveBtn;
     };
 
     class ListContentComponent : public juce::Component
@@ -876,268 +952,6 @@ private:
     DjButton actionBtn;
     bool isSaveEnabled { false };
 };
-
-    struct LightweightDspResult
-    {
-        bool ok { false };
-        CachedTrackMetadata meta;
-    };
-
-    // Análisis liviano DSP compartido entre BackgroundBpmScanner y el Gate de Automix.
-    // NUNCA dispara StemSeparationService / OnnxStemEngine / TwoStemEngine.
-    LightweightDspResult runLightweightDspAnalysisForFile(juce::AudioFormatManager& fm,
-                                                          const juce::File& nextFile,
-                                                          bool force,
-                                                          const std::function<bool()>& shouldExit,
-                                                          bool includeSections = true)
-    {
-        LightweightDspResult out;
-        if (!nextFile.existsAsFile() || (shouldExit && shouldExit()))
-            return out;
-
-        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(nextFile));
-        if (reader == nullptr || (shouldExit && shouldExit()))
-            return out;
-
-        const double duration = (reader->lengthInSamples > 0 && reader->sampleRate > 0)
-                                    ? (double) reader->lengthInSamples / reader->sampleRate
-                                    : 0.0;
-
-        CachedTrackMetadata cachedMeta;
-        bool haveCache = PortableCacheManager::getInstance().getTrack(nextFile, cachedMeta);
-        CachedTrackMetadata localMeta;
-        const bool haveLocal = LibraryCacheManager::getInstance().getTrack(nextFile, localMeta);
-        auto mergeMissingFrom = [](CachedTrackMetadata& dst, const CachedTrackMetadata& src)
-        {
-            if (dst.bpm < 40.0 && src.bpm >= 40.0) dst.bpm = src.bpm;
-            if (dst.firstBeatOffset < 0.0 && src.firstBeatOffset >= 0.0) dst.firstBeatOffset = src.firstBeatOffset;
-            if (dst.beatDetectorVersion == 0 && src.beatDetectorVersion > 0) dst.beatDetectorVersion = src.beatDetectorVersion;
-            if (dst.gridBpm <= 0.0 && src.gridBpm > 0.0) dst.gridBpm = src.gridBpm;
-            if (dst.gridFirstBeatOffset < 0.0 && src.gridFirstBeatOffset >= 0.0) dst.gridFirstBeatOffset = src.gridFirstBeatOffset;
-            if ((dst.key.isEmpty() || dst.key == "--") && src.key.isNotEmpty() && src.key != "--") dst.key = src.key;
-            if (dst.sections.empty() && !src.sections.empty())
-            {
-                dst.sections = src.sections;
-                dst.structureSignature = src.structureSignature;
-                dst.sectionsVersion = src.sectionsVersion;
-                dst.sectionsBpm = src.sectionsBpm;
-                dst.sectionsOffset = src.sectionsOffset;
-            }
-            if (dst.analysisVersion != TrackStructureAnalyzer::version
-                && src.analysisVersion == TrackStructureAnalyzer::version
-                && src.mixOutSeconds > 0.0)
-            {
-                dst.analysisVersion = src.analysisVersion;
-                dst.introType = src.introType;
-                dst.mixInSeconds = src.mixInSeconds;
-                dst.mixOutSeconds = src.mixOutSeconds;
-                dst.mixOutMidSeconds = src.mixOutMidSeconds;
-                dst.mixOutFullSeconds = src.mixOutFullSeconds;
-                dst.bestBassLoopSeconds = src.bestBassLoopSeconds;
-                dst.mixOutManualOverride = src.mixOutManualOverride;
-                dst.manualMixOutSeconds = src.manualMixOutSeconds;
-                dst.vocalInMixWindow = src.vocalInMixWindow;
-                dst.noMixZones = src.noMixZones;
-                dst.energyProfile = src.energyProfile;
-            }
-        };
-
-        if (!haveCache)
-        {
-            if (haveLocal)
-            {
-                cachedMeta = localMeta;
-                haveCache = true;
-            }
-        }
-        else if (haveLocal)
-        {
-            mergeMissingFrom(cachedMeta, localMeta);
-        }
-
-        if (!haveCache || cachedMeta.bpm < 40.0 || cachedMeta.key.isEmpty() || cachedMeta.key == "--"
-            || cachedMeta.sections.empty())
-        {
-            CachedTrackMetadata folderMeta;
-            if (FolderCacheStore::readEntry(nextFile, folderMeta))
-            {
-                if (!haveCache)
-                {
-                    cachedMeta = folderMeta;
-                    haveCache = true;
-                }
-                else
-                {
-                    mergeMissingFrom(cachedMeta, folderMeta);
-                }
-            }
-        }
-
-        double detectedBpm = (haveCache && !force && cachedMeta.bpm >= 40.0 && cachedMeta.bpm <= 250.0)
-                                ? cachedMeta.bpm : 0.0;
-        double detectedOffset = (haveCache && !force && cachedMeta.firstBeatOffset >= 0.0)
-                                   ? cachedMeta.firstBeatOffset : -1.0;
-        int detectedBeatVer = (haveCache && !force) ? cachedMeta.beatDetectorVersion : 0;
-
-        const double prevEffectiveBpm = (cachedMeta.gridBpm > 0.0) ? cachedMeta.gridBpm : detectedBpm;
-        const double prevEffectiveOffset = (cachedMeta.gridFirstBeatOffset >= 0.0)
-                                               ? cachedMeta.gridFirstBeatOffset
-                                               : std::max(0.0, detectedOffset);
-
-        const bool needBeatAnalysis = force
-            || (detectedBeatVer != BeatDetector::version)
-            || (detectedBpm <= 0.0);
-
-        if (needBeatAnalysis)
-        {
-            auto beatRes = BeatDetector::analyze(reader.get());
-            const double analyzedBpm = (beatRes.bpm >= 40.0 && beatRes.bpm <= 250.0) ? beatRes.bpm : 0.0;
-            const double analyzedOffset = (analyzedBpm > 0.0 && beatRes.offset >= 0.0) ? beatRes.offset : -1.0;
-            if (analyzedBpm > 0.0)
-            {
-                detectedBpm = analyzedBpm;
-                detectedOffset = analyzedOffset;
-            }
-            detectedBeatVer = BeatDetector::version;
-            // Actualización no destructiva: nunca pisa gridBpm (> 0), gridFirstBeatOffset (>= 0),
-            // rating, hotCues ni manualMixOutSeconds.
-            LibraryCacheManager::getInstance().updateBeatAnalysis(
-                nextFile, detectedBpm, detectedOffset, detectedBeatVer, duration);
-            PortableCacheManager::getInstance().updateBeatAnalysis(
-                nextFile, detectedBpm, detectedOffset, detectedBeatVer, duration);
-        }
-
-        const double effectiveBpm = (cachedMeta.gridBpm > 0.0) ? cachedMeta.gridBpm : detectedBpm;
-        const double effectiveOffset = (cachedMeta.gridFirstBeatOffset >= 0.0)
-                                           ? cachedMeta.gridFirstBeatOffset
-                                           : std::max(0.0, detectedOffset);
-        const bool gridShifted = needBeatAnalysis && effectiveBpm > 0.0
-            && (std::abs(effectiveBpm - prevEffectiveBpm) > 0.15
-                || std::abs(effectiveOffset - prevEffectiveOffset) > 0.010);
-
-        juce::String detectedKey = (haveCache && !force && cachedMeta.key.isNotEmpty() && cachedMeta.key != "--")
-                                     ? cachedMeta.key : juce::String();
-        if (detectedKey.isEmpty() && (!shouldExit || !shouldExit()))
-        {
-            auto keyRes = KeyDetector::analyze(reader.get(), 45.0);
-            detectedKey = (keyRes.formattedKey.isNotEmpty() && keyRes.formattedKey != "--")
-                          ? keyRes.formattedKey
-                          : keyRes.camelot;
-        }
-
-        juce::String structure;
-        std::vector<TrackSection> sections = cachedMeta.sections;
-        if (!sections.empty())
-            structure = cachedMeta.structureSignature.isNotEmpty()
-                            ? cachedMeta.structureSignature
-                            : sectionStructureSignature(sections);
-        if (includeSections && (!shouldExit || !shouldExit()))
-        {
-            const bool cachedSections = haveCache && !force && !gridShifted
-                && cachedMeta.sectionsVersion == SectionAnalyzer::version
-                && validTrackSections(cachedMeta.sections, duration);
-            if (!cachedSections && effectiveBpm > 0.0)
-            {
-                sections = SectionAnalyzer::analyze(reader.get(), effectiveBpm, effectiveOffset,
-                                                    shouldExit ? shouldExit : [] { return false; });
-                if (!sections.empty() && (!shouldExit || !shouldExit()))
-                {
-                    LibraryCacheManager::getInstance().updateSections(
-                        nextFile, sections, effectiveBpm, effectiveOffset);
-                    structure = sectionStructureSignature(sections);
-                }
-                else
-                {
-                    sections.clear();
-                }
-            }
-        }
-
-        TrackStructureResult structResult;
-        if (!shouldExit || !shouldExit())
-        {
-            const bool cachedStruct = haveCache && !force && !gridShifted
-                && cachedMeta.analysisVersion == TrackStructureAnalyzer::version
-                && isValidIntroType(cachedMeta.introType)
-                && cachedMeta.mixOutSeconds > 0.0;
-            if (cachedStruct)
-            {
-                structResult.analysisVersion = cachedMeta.analysisVersion;
-                structResult.introType = cachedMeta.introType;
-                structResult.mixInSeconds = cachedMeta.mixInSeconds;
-                structResult.mixOutSeconds = cachedMeta.mixOutSeconds;
-                structResult.mixOutMidSeconds = cachedMeta.mixOutMidSeconds > 0.0 ? cachedMeta.mixOutMidSeconds : cachedMeta.mixOutSeconds;
-                structResult.mixOutFullSeconds = cachedMeta.mixOutFullSeconds > 0.0 ? cachedMeta.mixOutFullSeconds : cachedMeta.mixOutSeconds;
-                structResult.bestBassLoopSeconds = cachedMeta.bestBassLoopSeconds;
-                structResult.mixOutManualOverride = cachedMeta.mixOutManualOverride;
-                structResult.manualMixOutSeconds = cachedMeta.manualMixOutSeconds;
-                structResult.vocalInMixWindow = cachedMeta.vocalInMixWindow;
-                structResult.noMixZones = cachedMeta.noMixZones;
-                structResult.energyProfile = cachedMeta.energyProfile;
-                structResult.valid = true;
-            }
-            else if (effectiveBpm > 0.0)
-            {
-                structResult = TrackStructureAnalyzer::analyze(reader.get(), effectiveBpm, effectiveOffset,
-                                                               shouldExit ? shouldExit : [] { return false; });
-                if (structResult.valid && (!shouldExit || !shouldExit()))
-                {
-                    if (cachedMeta.mixOutManualOverride && cachedMeta.manualMixOutSeconds > 0.0)
-                    {
-                        structResult.mixOutManualOverride = true;
-                        structResult.manualMixOutSeconds = cachedMeta.manualMixOutSeconds;
-                        structResult.mixOutSeconds = cachedMeta.manualMixOutSeconds;
-                    }
-                    LibraryCacheManager::getInstance().updateTrackStructureAnalysis(nextFile, structResult, duration);
-                }
-            }
-        }
-
-        if (shouldExit && shouldExit())
-            return out;
-
-        LibraryCacheManager::getInstance().updateBpmAndKey(nextFile, detectedBpm, detectedKey, duration);
-
-        CachedTrackMetadata folderMeta = cachedMeta;
-        folderMeta.duration = duration;
-        if (detectedBpm > 0.0) folderMeta.bpm = detectedBpm;
-        if (detectedOffset >= 0.0) folderMeta.firstBeatOffset = detectedOffset;
-        if (detectedBeatVer > 0) folderMeta.beatDetectorVersion = detectedBeatVer;
-        if (detectedKey.isNotEmpty()) folderMeta.key = detectedKey;
-        if (!sections.empty())
-        {
-            folderMeta.sections = std::move(sections);
-            folderMeta.structureSignature = structure;
-            folderMeta.sectionsVersion = SectionAnalyzer::version;
-            folderMeta.sectionsBpm = effectiveBpm;
-            folderMeta.sectionsOffset = effectiveOffset;
-        }
-        if (structResult.valid)
-        {
-            folderMeta.analysisVersion = structResult.analysisVersion;
-            folderMeta.introType = structResult.introType;
-            folderMeta.mixInSeconds = structResult.mixInSeconds;
-            folderMeta.mixOutSeconds = structResult.mixOutSeconds;
-            folderMeta.mixOutMidSeconds = structResult.mixOutMidSeconds;
-            folderMeta.mixOutFullSeconds = structResult.mixOutFullSeconds;
-            if (structResult.bestBassLoopSeconds > 0.0)
-                folderMeta.bestBassLoopSeconds = structResult.bestBassLoopSeconds;
-            if (structResult.mixOutManualOverride)
-            {
-                folderMeta.mixOutManualOverride = true;
-                folderMeta.manualMixOutSeconds = structResult.manualMixOutSeconds;
-            }
-            folderMeta.vocalInMixWindow = structResult.vocalInMixWindow;
-            folderMeta.noMixZones = structResult.noMixZones;
-            folderMeta.energyProfile = structResult.energyProfile;
-        }
-        if (!PortableCacheManager::getInstance().storeTrack(nextFile, folderMeta, false))
-            FolderCacheStore::writeEntry(nextFile, folderMeta);
-
-        out.ok = true;
-        out.meta = std::move(folderMeta);
-        return out;
-    }
 
     void hydrateTrackFromCache(TrackItem& t)
     {
@@ -1982,6 +1796,10 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         {
             return;
         }
+        else if (AudioEngine::getAutomixSourceSetting() == AutomixSourceMode::YouTube && onStartYoutubeAutomix)
+        {
+            onStartYoutubeAutomix();
+        }
         else if (!automixQueue.empty() && onStartAutomix)
         {
             onStartAutomix(automixQueue);
@@ -2003,7 +1821,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     smartAutomixBtn.onClick = [this]() {
         if (smartBusy || automixGateBusy || automixRunning)
             return;
-        if (!automixQueue.empty())
+        if (AudioEngine::getAutomixSourceSetting() == AutomixSourceMode::YouTube && onStartYoutubeAutomix)
+            onStartYoutubeAutomix();
+        else if (!automixQueue.empty())
             ensureTracksAnalyzedAndRun(automixQueue, true);
         else
             startAutomixFromActiveFolder(true);
@@ -2115,6 +1935,29 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         folderTree.updateTree(allTracks);
         filterTracks(searchBox.getText());
     };
+
+    YouTubeAudioDownloader::getInstance().onTrackSavedToGenreFolder =
+        [this](const juce::File& file, const juce::String& videoId, const juce::String& /*title*/,
+               const juce::String& /*artist*/, const juce::String& genre) {
+            auto dlFolder = YouTubeService::getDownloadsFolder();
+            const juce::String safeGenre = genre.isNotEmpty() ? genre : "Otros";
+            addTrack(file, "Descargas / AI_Radio / " + safeGenre, dlFolder.getFullPathName(), false);
+            for (auto& q : automixQueue)
+            {
+                if (videoId.isNotEmpty() && q.youtubeVideoId == videoId)
+                {
+                    q.savedToDisk = true;
+                    q.saveRequested = false;
+                    q.file = file;
+                }
+            }
+            folderTree.updateTree(allTracks);
+            filterTracks(searchBox.getText());
+            if (automixQueueView != nullptr)
+                automixQueueView->updateContent();
+            if (onYoutubeSavedAny)
+                onYoutubeSavedAny(videoId, file);
+        };
 
     filteredTracks = allTracks;
     folderTree.updateTree(allTracks);
@@ -2724,11 +2567,19 @@ void LibraryComponent::scanDownloadsFolder()
         dlFolder.createDirectory();
 
     juce::Array<juce::File> files;
-    dlFolder.findChildFiles(files, juce::File::findFiles, false, "*.wav;*.mp3;*.flac;*.aiff;*.aif;*.m4a;*.ogg;*.aac");
+    dlFolder.findChildFiles(files, juce::File::findFiles, true, "*.wav;*.mp3;*.flac;*.aiff;*.aif;*.m4a;*.ogg;*.aac");
 
     for (const auto& f : files)
     {
-        addTrack(f, "Descargas", dlFolder.getFullPathName(), false);
+        juce::String folderTag = "Descargas";
+        const auto parentDir = f.getParentDirectory();
+        if (parentDir != dlFolder)
+        {
+            const auto rel = parentDir.getRelativePathFrom(dlFolder).replaceCharacter('\\', '/').trim();
+            if (rel.isNotEmpty() && rel != ".")
+                folderTag = "Descargas / " + rel.replace("/", " / ");
+        }
+        addTrack(f, folderTag, dlFolder.getFullPathName(), false);
     }
 }
 
@@ -4304,6 +4155,63 @@ void LibraryComponent::reorderAutomixQueue(int fromIndex, int toIndex)
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
 
+    repaint();
+}
+
+void LibraryComponent::requestSaveAutomixTrack(int index)
+{
+    if (index < 0 || index >= static_cast<int>(automixQueue.size()))
+        return;
+
+    auto& item = automixQueue[static_cast<size_t>(index)];
+    if (!item.isYouTubeOrigin)
+        return;
+
+    if (item.youtubeVideoId.isNotEmpty()
+        && YouTubeAudioDownloader::getSavedDownloadsFile(item.youtubeVideoId).existsAsFile())
+    {
+        item.savedToDisk = true;
+        item.saveRequested = false;
+        if (automixQueueView != nullptr)
+            automixQueueView->updateContent();
+        if (onAutomixTrackSaveStateChanged)
+            onAutomixTrackSaveStateChanged(index, item);
+        return;
+    }
+
+    if (item.youtubeVideoId.isNotEmpty()
+        && YouTubeAudioDownloader::getInstance().getCachedAudioFile(item.youtubeVideoId).existsAsFile())
+    {
+        const auto savedFile = YouTubeAudioDownloader::saveCachedToGenreFolder(
+            item.youtubeVideoId, item.title, item.artist, item.youtubeGenre);
+        if (savedFile.existsAsFile())
+        {
+            item.savedToDisk = true;
+            item.saveRequested = false;
+            item.file = savedFile;
+            if (automixQueueView != nullptr)
+                automixQueueView->updateContent();
+            if (onAutomixTrackSaveStateChanged)
+                onAutomixTrackSaveStateChanged(index, item);
+            return;
+        }
+    }
+
+    // Aún en cola sin bajar: marcar para auto-guardar al terminar pre-descarga y validación
+    item.saveRequested = true;
+    if (automixQueueView != nullptr)
+        automixQueueView->updateContent();
+    if (onAutomixTrackSaveStateChanged)
+        onAutomixTrackSaveStateChanged(index, item);
+}
+
+void LibraryComponent::updateAutomixQueueItem(int index, const TrackItem& updated)
+{
+    if (index < 0 || index >= static_cast<int>(automixQueue.size()))
+        return;
+    automixQueue[static_cast<size_t>(index)] = updated;
+    if (automixQueueView != nullptr)
+        automixQueueView->updateContent();
     repaint();
 }
 

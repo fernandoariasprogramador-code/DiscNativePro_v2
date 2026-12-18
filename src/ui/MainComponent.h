@@ -13,7 +13,9 @@
 #include "Ddj200ConsoleComponent.h"
 #include "../services/UpdateService.h"
 #include "../services/QrCodeDjService.h"
+#include "../services/AIService.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <atomic>
 #include <memory>
 
 class WelcomeModalComponent;
@@ -99,6 +101,21 @@ private:
     bool automixActive { false };
     int automixActiveDeck { 0 };
     bool smartAutomixBusy { false };
+
+    // Radio IA / YouTube look-ahead orchestration state
+    uint64_t ytRadioGeneration { 0 };
+    std::shared_ptr<std::atomic<bool>> ytLookaheadCancel;
+    int ytBatchTargetCount { 5 };
+    int ytBatchPlayedCount { 0 };
+    bool ytLookaheadInFlight { false };
+    std::vector<RadioPlaylistCandidate> ytBackupCandidates;
+
+    void syncAiMixPanelsYoutubeStatus(const juce::String& statusOverride = {});
+    void startYoutubeRadio(const juce::String& requestText, bool isContinuation);
+    void handleAutomixSourceChanged(AutomixSourceMode newSource);
+    void prepareNextYoutubeTrackLookahead(int queueIndex, bool autoPlayIfFirst);
+    void requestYoutubeReplenishIfNeeded();
+    void resumeLocalAutomixFromCurrent();
 
     // Session playback history (to prevent repeating recently played tracks in AI Match / AutoMix)
     struct SessionTrackEntry

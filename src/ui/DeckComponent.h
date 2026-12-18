@@ -60,6 +60,12 @@ public:
 
     void loadAudioFile(const juce::File& file, LoadOrigin origin = LoadOrigin::User);
     void loadYouTubeVideo(const struct YouTubeSearchResult& result, LoadOrigin origin = LoadOrigin::User);
+    // Carga modo Video Híbrido sin stopgap desde audio ya pre-descargado y validado por DSP.
+    void loadYouTubeHybridPrepared(const struct YouTubeSearchResult& result,
+                                   const juce::File& preloadedAudioFile,
+                                   const juce::String& genre,
+                                   LoadOrigin origin = LoadOrigin::Automix);
+    void refreshYoutubeSaveState();
     // P79: precarga el audio en la caché global por videoId (beneficia ambos
     // decks). No toca el deck ni el estado visible y deduplica con isDownloading.
     void prefetchYouTubeAudio(const struct YouTubeSearchResult& result);
@@ -86,6 +92,7 @@ public:
     // no la del tramo que el badge muestra ahora mismo.
     juce::String getTrackKey() const { return isVideoMode ? keyBadge.getText() : deck.getTrackKey(); }
     juce::String getVideoId() const { return loadedVideoId; }
+    juce::String getYoutubeGenre() const { return loadedYoutubeGenre; }
     bool isLoaded() const { return deck.isLoaded() || isVideoMode; }
     // P45 (Notion #21): archivo cargado en esta bandeja (comparación para el
     // clic derecho → editar grid de una pista ya cargada).
@@ -99,6 +106,7 @@ public:
     // P16: abre el editor de beat grid de este deck (MainComponent lo aloja).
     std::function<void(int deckIndex)> onEditGrid;
     std::function<void()> onMixOutEdited;
+    std::function<void(const juce::String& videoId)> onYoutubeTrackSaved;
 
 private:
     // P6: guarda centralizada del Load Lock + carga real separada de la publica.
@@ -119,6 +127,7 @@ private:
 
     void refreshJogWheelVisibility();
     void updateLabels();
+    void updateSaveYoutubeButton();
     void updateKeyLockButton();
     void updateKeyShiftDisplay();
     // F2: pinta el badge con la tonalidad del tramo actual y el estado de
@@ -160,6 +169,7 @@ private:
     // nadie lo veía.
     bool loadErrorVisible { false };
     juce::String loadedVideoId;
+    juce::String loadedYoutubeGenre { "Otros" };
     std::unique_ptr<class YouTubeVideoComponent> videoPlayer;
     double videoPositionSeconds { 0.0 };
     double videoDurationSeconds { 0.0 };
@@ -169,6 +179,7 @@ private:
     // Header elements (Matching DiscPro DeckHeader.tsx)
     MarqueeLabel titleLabel;
     MarqueeLabel artistLabel;
+    DjButton saveYoutubeTrackBtn;
     juce::Label timeRemainingLabel;
     juce::Label keyBadge;
     juce::Label bpmLabel;
