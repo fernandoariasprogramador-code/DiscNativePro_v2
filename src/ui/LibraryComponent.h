@@ -11,6 +11,8 @@
 #include "../services/LanguageManager.h"
 #include <vector>
 #include <functional>
+#include <unordered_map>
+#include <unordered_set>
 
 class DjLookAndFeel;
 
@@ -153,11 +155,10 @@ public:
     void updateActiveTrackContext(const CurrentTrackContext& ctx);
 
     std::function<void(int deckIndex, const juce::File& file)> onLoadTrack;
+    std::function<int()> resolveIdleDeck;
     // P45 (Notion #21): clic derecho → editar BPM/beat grid sin cargar bandeja.
     std::function<void(const juce::File& file)> onEditTrackGrid;
     std::function<void(int deckIndex, const struct YouTubeSearchResult& video)> onLoadYouTubeTrack;
-    // P79: prefetch de audio de YouTube (caché global por videoId, alcanza con un deck).
-    std::function<void(const struct YouTubeSearchResult&)> onPrefetchYouTubeTrack;
     std::function<void(const std::vector<TrackItem>&)> onStartAutomix;
     std::function<void()> onStopAutomix;
     std::function<void()> onSmartAutomix;
@@ -278,6 +279,7 @@ private:
 
     std::vector<TrackItem> allTracks;
     std::vector<TrackItem> filteredTracks;
+    std::unordered_map<juce::String, juce::uint32> recentlyAddedAutomixUntilMs;
     void applySorting();
     int currentSortColumnId { 0 };
     bool currentSortForwards { true };
@@ -299,9 +301,13 @@ private:
     int automixGateTotal { 0 };
     int automixPlayingIndex { -1 };
 
-    // P91: el panel Automix se muestra en Local y USB.
+    // El panel Automix se muestra en Local, USB y YouTube.
     bool automixPanelVisible() const
-    { return currentMode == LibraryMode::Local || currentMode == LibraryMode::USB; }
+    {
+        return currentMode == LibraryMode::Local
+            || currentMode == LibraryMode::USB
+            || currentMode == LibraryMode::YouTube;
+    }
     void layoutAutomixPanel(juce::Rectangle<int> panelArea);
 
     // P92: grip + pestaña en el borde izquierdo del panel Automix

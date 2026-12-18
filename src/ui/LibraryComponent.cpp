@@ -1,4 +1,5 @@
 #include "LibraryComponent.h"
+#include "AiMixCellButton.h"
 #include "DjLookAndFeel.h"
 #include "BpmFormat.h"
 #include "DeckComponent.h"
@@ -192,44 +193,6 @@ namespace
             return juce::String::formatted("%d:%02d:%02d", hours, mins, secs);
         return juce::String::formatted("%02d:%02d", mins, secs);
     }
-
-    // Custom button strip for Column 9 ("CARGAR 1 / 2")
-    class LoadButtonsComponent : public juce::Component
-    {
-    public:
-        LoadButtonsComponent(std::function<void(int)> onClickCallback)
-            : onDeckLoad(onClickCallback)
-        {
-            btn1.setButtonText("1");
-            btn1.setColour(juce::TextButton::buttonColourId, UiPalette::accent.withAlpha(0.15f));
-            btn1.setColour(juce::TextButton::textColourOffId, UiPalette::accentBright);
-            btn1.onClick = [this]() { if (onDeckLoad) onDeckLoad(0); };
-            addAndMakeVisible(btn1);
-
-            btn2.setButtonText("2");
-            btn2.setColour(juce::TextButton::buttonColourId, UiPalette::deckTwoLoadFill);
-            btn2.setColour(juce::TextButton::textColourOffId, UiPalette::deckTwoLoadText);
-            btn2.onClick = [this]() { if (onDeckLoad) onDeckLoad(1); };
-            addAndMakeVisible(btn2);
-        }
-
-        void resized() override
-        {
-            auto area = getLocalBounds().reduced(2, 2);
-            btn1.setBounds(area.removeFromLeft(30).reduced(1, 1));
-            area.removeFromLeft(2);
-            btn2.setBounds(area.removeFromLeft(30).reduced(1, 1));
-        }
-
-        // P88: las celdas de TableListBox se reciclan al hacer scroll/ordenar;
-        // el callback se reasigna en cada refresh con la fila ACTUAL.
-        void setCallbacks(std::function<void(int)> cb) { onDeckLoad = std::move(cb); }
-
-    private:
-        juce::TextButton btn1;
-        juce::TextButton btn2;
-        std::function<void(int)> onDeckLoad;
-    };
 }
 
 // Columna 9: valoración con 5 estrellas (0 = sin valorar, 1–5 = estrellas).
@@ -415,16 +378,116 @@ public:
         bool isHover { false };
     };
 
+    class SaveDiskButton : public juce::Component, public juce::SettableTooltipClient
+    {
+    public:
+        std::function<void()> onClick;
+        bool isSaved { false };
+
+        SaveDiskButton()
+        {
+            setMouseCursor(juce::MouseCursor::PointingHandCursor);
+            refreshTooltip();
+        }
+
+        void refreshTooltip()
+        {
+            setTooltip(isSaved
+                ? LanguageManager::trUtf8("Guardado permanentemente en disco", "Permanently saved to disk")
+                : LanguageManager::trUtf8("Guardar en disco", "Save to disk"));
+        }
+
+        void mouseEnter(const juce::MouseEvent&) override { isHover = true; repaint(); }
+        void mouseExit(const juce::MouseEvent&) override  { isHover = false; repaint(); }
+        void mouseUp(const juce::MouseEvent& e) override
+        {
+            if (e.mods.isLeftButtonDown() && !isSaved && onClick)
+                onClick();
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto b = getLocalBounds().toFloat().reduced(2.0f);
+            if (isSaved)
+            {
+                g.setColour(juce::Colour::fromRGB(16, 185, 129).withAlpha(0.18f));
+                g.fillEllipse(b);
+                LucideIcons::draw(g, LucideIcons::IconType::Check, b.reduced(3.0f),
+                                  juce::Colour::fromRGB(52, 211, 153), 1.6f);
+            }
+            else
+            {
+                if (isHover)
+                {
+                    g.setColour(UiPalette::accent.withAlpha(0.22f));
+                    g.fillEllipse(b);
+                }
+                LucideIcons::draw(g, LucideIcons::IconType::Download, b.reduced(3.0f),
+                                  isHover ? UiPalette::accentBright : juce::Colour::fromRGB(142, 149, 165), 1.5f);
+            }
+        }
+
+    private:
+        bool isHover { false };
+    };
+
     class RowItem : public juce::Component
     {
     public:
+        static juce::String extractTempYouTubeId(const TrackItem& item)
+        {
+            if (!item.file.existsAsFile())
+                return {};
+            const auto cacheDir = YouTubeAudioDownloader::getInstance().getCacheFolder();
+            if (item.file.getParentDirectory() == cacheDir)
+                return item.file.getFileNameWithoutExtension();
+            return {};
+        }
+
         RowItem(LibraryComponent& parentLibrary, int index, const TrackItem& item, bool isPlaying, bool isNext)
-            : owner(parentLibrary), rowIndex(index), track(item), playing(isPlaying), next(isNext)
+            : owner(parentLibrary), rowIndex(index), track(item), playing(isPlaying), next(isNext),
+              ytVideoId(extractTempYouTubeId(item))
         {
             deleteBtn.onClick = [this]() {
                 owner.deleteTrackFromAutomixQueue(rowIndex);
             };
             addAndMakeVisible(deleteBtn);
+
+            if (ytVideoId.isNotEmpty())
+            {
+                saveBtn.isSaved = YouTubeAudioDownloader::getSavedDownloadsFile(ytVideoId).existsAsFile();
+                saveBtn.refreshTooltip();
+                saveBtn.onClick = [this]() { saveTrackToDisk(); };
+                addAndMakeVisible(saveBtn);
+            }
+            else
+            {
+                addChildComponent(saveBtn);
+            }
+        }
+
+        void saveTrackToDisk()
+        {
+            if (ytVideoId.isEmpty() || saveBtn.isSaved)
+                return;
+
+            juce::File saved;
+            if (track.album.startsWith("AI Radio \xC2\xB7 ") || track.album.startsWith(juce::String::fromUTF8("AI Radio · ")))
+            {
+                const auto genre = track.album.fromFirstOccurrenceOf(juce::String::fromUTF8("AI Radio · "), false, false).trim();
+                if (genre.isNotEmpty())
+                    saved = YouTubeAudioDownloader::saveCachedToGenreFolder(ytVideoId, track.title, track.artist, genre);
+            }
+            if (!saved.existsAsFile())
+                saved = YouTubeAudioDownloader::saveCachedToDownloads(ytVideoId, track.title, track.artist);
+
+            if (saved.existsAsFile())
+            {
+                saveBtn.isSaved = true;
+                saveBtn.refreshTooltip();
+                saveBtn.repaint();
+                owner.setQueueMessage(LanguageManager::trUtf8("Guardado en disco: ", "Saved to disk: ") + saved.getFileName());
+            }
         }
 
         void mouseEnter(const juce::MouseEvent&) override { isHover = true; repaint(); }
@@ -448,9 +511,26 @@ public:
             }
         }
 
-        void mouseUp(const juce::MouseEvent&) override
+        void mouseUp(const juce::MouseEvent& e) override
         {
             hasStartedDrag = false;
+            if (e.mods.isPopupMenu() && ytVideoId.isNotEmpty())
+            {
+                const bool alreadySaved = YouTubeAudioDownloader::getSavedDownloadsFile(ytVideoId).existsAsFile();
+                saveBtn.isSaved = alreadySaved;
+                saveBtn.refreshTooltip();
+
+                juce::PopupMenu m;
+                m.addItem(1,
+                          alreadySaved ? LanguageManager::trUtf8("Guardado en disco", "Saved to disk")
+                                       : LanguageManager::trUtf8("Guardar en disco", "Save to disk"),
+                          !alreadySaved, false);
+                m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
+                    [safe = juce::Component::SafePointer<RowItem>(this)](int result) {
+                        if (safe != nullptr && result == 1)
+                            safe->saveTrackToDisk();
+                    });
+            }
         }
 
         void paint(juce::Graphics& g) override
@@ -486,8 +566,10 @@ public:
             auto numArea = itemRect;
             g.drawText(juce::String(rowIndex + 1), numArea.removeFromLeft(20).reduced(2, 0), juce::Justification::centred, false);
 
-            // Delete button on the right (20px reserved)
+            // Delete button (+ optional Save-to-disk button for cached YouTube) on the right
             numArea.removeFromRight(20);
+            if (saveBtn.isVisible())
+                numArea.removeFromRight(20);
 
             // P22: badge de stems (verde = ready, ámbar = processing; oculto si no hay)
             // Estado en vivo del servicio + cache: la cache no se guarda a tiempo
@@ -549,6 +631,8 @@ public:
         {
             auto r = getLocalBounds();
             deleteBtn.setBounds(r.removeFromRight(20).reduced(2, 8));
+            if (saveBtn.isVisible())
+                saveBtn.setBounds(r.removeFromRight(20).reduced(2, 8));
         }
 
     private:
@@ -560,7 +644,9 @@ public:
         bool isHover { false };
         bool hasStartedDrag { false };
         juce::Point<float> mouseDownPos;
+        juce::String ytVideoId;
         DeleteButton deleteBtn;
+        SaveDiskButton saveBtn;
     };
 
     class ListContentComponent : public juce::Component
@@ -1647,9 +1733,15 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
 
     // USB View
     usbView = std::make_unique<UsbLibraryView>(formatManager);
+    usbView->resolveIdleDeck = [this]() {
+        return resolveIdleDeck ? resolveIdleDeck() : 0;
+    };
     usbView->onLoadTrack = [this](int deckIndex, const juce::File& file) {
         if (onLoadTrack)
             onLoadTrack(deckIndex, file);
+    };
+    usbView->onAddToAutomix = [this](const TrackItem& track) {
+        addToAutomixQueue({ track });
     };
     usbView->onFolderFocusChanged = [this](const juce::String& /*folderPath*/) {
         restoreFolders.clear();
@@ -1666,13 +1758,12 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
 
     // YouTube View
     youtubeView = std::make_unique<YouTubeLibraryView>();
+    youtubeView->resolveIdleDeck = [this]() {
+        return resolveIdleDeck ? resolveIdleDeck() : 0;
+    };
     youtubeView->onLoadTrack = [this](int deckIndex, const YouTubeSearchResult& video) {
         if (onLoadYouTubeTrack)
             onLoadYouTubeTrack(deckIndex, video);
-    };
-    youtubeView->onPrefetchResult = [this](const YouTubeSearchResult& video) {
-        if (onPrefetchYouTubeTrack)
-            onPrefetchYouTubeTrack(video);
     };
     youtubeView->onOpenSettings = [this]() {
         if (onOpenSettings) onOpenSettings(5);
@@ -1914,7 +2005,7 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     table.setColour(juce::TableListBox::backgroundColourId, juce::Colour::fromRGB(12, 13, 18));
 
     // Solo el header recibe el LF: aplicarlo a `table` cambiaría el dibujo de las
-    // estrellas y de los botones 1/2 de CARGAR (CA7).
+    // estrellas y del botón + AI MIX (CA7).
     headerLookAndFeel = std::make_unique<DjLookAndFeel>();
     table.getHeader().setLookAndFeel(headerLookAndFeel.get());
 
@@ -1939,7 +2030,7 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     table.getHeader().addColumn(juce::String::fromUTF8("VALORACIÓN"), 9, 104, 84, 160, sortableFlags);
     // F8: columna ordenable que agrupa por firma de estructura (F0).
     table.getHeader().addColumn(juce::String::fromUTF8("ESTRUCTURA"), 11, 92, 70, 140, sortableFlags);
-    table.getHeader().addColumn(juce::String::fromUTF8("CARGAR"), 10, 74, 68, 110, fixedFlags);
+    table.getHeader().addColumn(LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"), 10, 92, 68, 120, fixedFlags);
     table.getHeader().setColour(juce::TableHeaderComponent::backgroundColourId, juce::Colour::fromRGB(16, 18, 24));
     table.getHeader().setColour(juce::TableHeaderComponent::textColourId, juce::Colour::fromRGB(142, 149, 165));
 
@@ -2120,11 +2211,23 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     }
 
     // Listener para registrar inmediatamente nuevas canciones descargadas de YouTube
-    YouTubeAudioDownloader::getInstance().onTrackSavedToDownloads = [this](const juce::File& file, const juce::String& /*id*/, const juce::String& /*title*/, const juce::String& /*artist*/) {
+    auto safeSelf = juce::Component::SafePointer<LibraryComponent>(this);
+    YouTubeAudioDownloader::getInstance().onTrackSavedToDownloads = [safeSelf](const juce::File& file, const juce::String& /*id*/, const juce::String& /*title*/, const juce::String& /*artist*/) {
+        if (safeSelf == nullptr)
+            return;
         auto dlFolder = YouTubeService::getDownloadsFolder();
-        addTrack(file, "Descargas", dlFolder.getFullPathName(), false);
-        folderTree.updateTree(allTracks);
-        filterTracks(searchBox.getText());
+        safeSelf->addTrack(file, "Descargas", dlFolder.getFullPathName(), false);
+        safeSelf->folderTree.updateTree(safeSelf->allTracks);
+        safeSelf->filterTracks(safeSelf->searchBox.getText());
+    };
+    YouTubeAudioDownloader::getInstance().onTrackSavedToGenreFolder = [safeSelf](const juce::File& file, const juce::String& /*id*/, const juce::String& /*title*/, const juce::String& /*artist*/, const juce::String& genre) {
+        if (safeSelf == nullptr)
+            return;
+        auto dlFolder = YouTubeService::getDownloadsFolder();
+        const juce::String tag = genre.isNotEmpty() ? ("Descargas / AI_Radio / " + genre) : "Descargas";
+        safeSelf->addTrack(file, tag, dlFolder.getFullPathName(), false);
+        safeSelf->folderTree.updateTree(safeSelf->allTracks);
+        safeSelf->filterTracks(safeSelf->searchBox.getText());
     };
 
     filteredTracks = allTracks;
@@ -2143,6 +2246,8 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
 
 LibraryComponent::~LibraryComponent()
 {
+    YouTubeAudioDownloader::getInstance().onTrackSavedToDownloads = nullptr;
+    YouTubeAudioDownloader::getInstance().onTrackSavedToGenreFolder = nullptr;
     stopTimer();
     table.getHeader().removeMouseListener(this);
     table.getHeader().removeListener(this);
@@ -2216,7 +2321,7 @@ void LibraryComponent::restoreColumnLayout()
     // pertenencia de ids, no por orden.
     static constexpr int limits[11][2] = {
         { 28, 55 }, { 28, 45 }, { 100, 900 }, { 80, 600 }, { 70, 500 },
-        { 50, 130 }, { 48, 120 }, { 55, 130 }, { 84, 160 }, { 68, 110 },
+        { 50, 130 }, { 48, 120 }, { 55, 130 }, { 84, 160 }, { 68, 120 },
         { 70, 140 }
     };
 
@@ -2493,7 +2598,7 @@ void LibraryComponent::refreshLanguage()
     table.getHeader().setColumnName(5, LanguageManager::trUtf8("ÁLBUM", "ALBUM"));
     table.getHeader().setColumnName(6, LanguageManager::trUtf8("DURACIÓN", "DURATION"));
     table.getHeader().setColumnName(9, LanguageManager::trUtf8("VALORACIÓN", "RATING"));
-    table.getHeader().setColumnName(10, LanguageManager::trUtf8("CARGAR", "LOAD"));
+    table.getHeader().setColumnName(10, LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"));
     table.getHeader().setColumnName(11, LanguageManager::trUtf8("ESTRUCTURA", "STRUCTURE"));
 
     addBtn.setText(LanguageManager::trUtf8("Añadir", "Add"));
@@ -2995,7 +3100,7 @@ void LibraryComponent::setLibraryMode(LibraryMode mode)
     columnsBtn.setVisible(isLocal);
     analyzeFolderBtn.setVisible(isLocal);
     table.setVisible(isLocal);
-    // P91: el panel Automix está disponible en Local y USB (P92: visibilidad
+    // El panel Automix está disponible en Local, USB y YouTube (visibilidad
     // centralizada, incluye el estado oculto y la pestaña).
     updateAutomixPanelWidgets();
 
@@ -3473,22 +3578,49 @@ juce::Component* LibraryComponent::refreshComponentForCell(int rowNumber, int co
         return comp;
     }
 
-    if (columnId == 10) // Column 10: CARGAR
+    if (columnId == 10) // Column 10: AUTOMIX IA
     {
-        auto* comp = static_cast<LoadButtonsComponent*>(existingComponentToUpdate);
-        if (comp == nullptr)
-            comp = new LoadButtonsComponent({});
+        if (rowNumber < 0 || rowNumber >= (int)filteredTracks.size())
+        {
+            delete existingComponentToUpdate;
+            return nullptr;
+        }
 
-        // P88: reasignar el callback con la fila ACTUAL (celdas recicladas).
-        comp->setCallbacks([this, rowNumber](int deckIndex) {
-            if (rowNumber >= 0 && rowNumber < (int)filteredTracks.size() && onLoadTrack)
-            {
-                onLoadTrack(deckIndex, filteredTracks[static_cast<size_t>(rowNumber)].file);
-            }
-        });
+        auto* comp = dynamic_cast<AiMixCellButton*>(existingComponentToUpdate);
+        if (comp == nullptr)
+        {
+            delete existingComponentToUpdate;
+            comp = new AiMixCellButton();
+        }
+
+        const auto& track = filteredTracks[static_cast<size_t>(rowNumber)];
+        const juce::String trackKey = track.file.getFullPathName();
+        const auto now = juce::Time::getMillisecondCounter();
+        auto it = recentlyAddedAutomixUntilMs.find(trackKey);
+        const bool showAdded = (it != recentlyAddedAutomixUntilMs.end()
+                                && static_cast<juce::int32>(it->second - now) > 0);
+        if (it != recentlyAddedAutomixUntilMs.end() && !showAdded)
+            recentlyAddedAutomixUntilMs.erase(it);
+
+        // P88: reasignar siempre el callback con la fila ACTUAL (celdas recicladas).
+        comp->configure(
+            trackKey,
+            showAdded ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle,
+            [this, rowNumber, comp]() {
+                if (rowNumber >= 0 && rowNumber < (int)filteredTracks.size())
+                {
+                    const auto& currentTrack = filteredTracks[static_cast<size_t>(rowNumber)];
+                    addToAutomixQueue({ currentTrack });
+                    recentlyAddedAutomixUntilMs[currentTrack.file.getFullPathName()]
+                        = juce::Time::getMillisecondCounter() + 800u;
+                    if (comp != nullptr)
+                        comp->setTemporaryAddedFeedback();
+                }
+            });
         return comp;
     }
 
+    delete existingComponentToUpdate;
     return nullptr;
 }
 
@@ -3496,7 +3628,8 @@ void LibraryComponent::cellDoubleClicked(int rowNumber, int /*columnId*/, const 
 {
     if (rowNumber >= 0 && rowNumber < (int)filteredTracks.size() && onLoadTrack)
     {
-        onLoadTrack(0, filteredTracks[static_cast<size_t>(rowNumber)].file);
+        const int targetDeck = resolveIdleDeck ? resolveIdleDeck() : 0;
+        onLoadTrack(targetDeck, filteredTracks[static_cast<size_t>(rowNumber)].file);
     }
 }
 
@@ -3572,9 +3705,16 @@ void LibraryComponent::showTrackContextMenu(int rowNumber)
     const auto& store = PlaylistStore::getInstance();
     auto playlists = store.getPlaylists();
 
-    enum { idEditGrid = 3, idRemove = 1, idNew = 2, idDeleteFile = 4, idFirstPlaylist = 100 };
+    enum { idLoadDeck1 = 5, idLoadDeck2 = 6, idEditGrid = 3, idRemove = 1, idNew = 2, idDeleteFile = 4, idFirstPlaylist = 100 };
 
     juce::PopupMenu m;
+    m.addItem(idLoadDeck1,
+              LanguageManager::trUtf8("Cargar en Bandeja 1", "Load on Deck 1"),
+              true, false);
+    m.addItem(idLoadDeck2,
+              LanguageManager::trUtf8("Cargar en Bandeja 2", "Load on Deck 2"),
+              true, false);
+    m.addSeparator();
     // P45 (Notion #21): edición de BPM/beat grid estilo Virtual DJ — aplica
     // sobre la fila clicada (editor mono-pista), sin cargar la bandeja.
     m.addItem(idEditGrid,
@@ -3609,6 +3749,11 @@ void LibraryComponent::showTrackContextMenu(int rowNumber)
 
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
         [this, inPlaylistView, itemToPlaylist, tracks, clickedFile = filteredTracks[static_cast<size_t>(rowNumber)].file](int result) {
+            if ((result == idLoadDeck1 || result == idLoadDeck2) && onLoadTrack)
+            {
+                onLoadTrack(result == idLoadDeck1 ? 0 : 1, clickedFile);
+                return;
+            }
             // P45 (Notion #21): editar BPM/beat grid de la fila clicada.
             if (result == idEditGrid && onEditTrackGrid)
             {
@@ -3795,14 +3940,11 @@ void LibraryComponent::paint(juce::Graphics& g)
     // Panel vertical dividers
     g.drawVerticalLine(42, 0.0f, bounds.getHeight());  // after icon rail
 
-    if (currentMode != LibraryMode::Local)
-    {
-        return;
-    }
+    if (currentMode == LibraryMode::Local)
+        g.drawVerticalLine(42 + folderTreeWidth, 0.0f, bounds.getHeight()); // after "Mis Archivos" sidebar (P83: sigue al ancho arrastrable)
 
-    g.drawVerticalLine(42 + folderTreeWidth, 0.0f, bounds.getHeight()); // after "Mis Archivos" sidebar (P83: sigue al ancho arrastrable)
-    // P92: divisoria del panel Automix sigue su ancho real (no se dibuja oculto).
-    if (!automixPanelHidden)
+    // P92: divisoria del panel Automix sigue su ancho real (no se dibuja oculto) en Local, USB y YouTube.
+    if (automixPanelVisible() && !automixPanelHidden)
         g.drawVerticalLine(getWidth() - automixPanelWidth, 0.0f, bounds.getHeight()); // before Automix panel
 }
 
@@ -3926,8 +4068,12 @@ void LibraryComponent::resized()
 
     if (currentMode == LibraryMode::YouTube)
     {
+        const int automixW = automixPanelHidden ? 0 : automixPanelWidth;
+        auto automixPanel = area.removeFromRight(automixW);
         if (youtubeView != nullptr)
             youtubeView->setBounds(area);
+        layoutAutomixPanel(automixPanel);
+        placeAutomixEdge(area);
         return;
     }
 
@@ -4153,7 +4299,7 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
                 }
             }
         }
-        // 3. Fallback: if it's a cached YouTube drag ("yt:<id>\t...") or valid local file dropped
+        // 3. Fallback: if it's a YouTube drag ("yt:<id>\t...") or valid local file dropped
         if (!found && trimmed.startsWith("yt:"))
         {
             juce::StringArray cols;
@@ -4161,31 +4307,53 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
             const juce::String vid = cols.size() > 0 ? cols[0].trim() : juce::String();
             const juce::String ytTitle = cols.size() > 1 ? cols[1].trim() : juce::String();
             const juce::String ytArtist = cols.size() > 2 ? cols[2].trim() : juce::String();
-            const juce::File cachedYt = YouTubeAudioDownloader::getInstance().getCachedAudioFile(vid);
-            if (cachedYt.existsAsFile())
-            {
+            const double ytDuration = cols.size() > 4 ? cols[4].getDoubleValue() : 0.0;
+            juce::File cachedYt = YouTubeAudioDownloader::getInstance().getCachedAudioFile(vid);
+            if (!cachedYt.existsAsFile())
+                cachedYt = YouTubeAudioDownloader::getSavedDownloadsFile(vid);
+
+            auto makeYtTrackItem = [this, ytTitle, ytArtist, ytDuration](const juce::File& audioFile) {
                 TrackItem ti;
                 ti.id = juce::String(juce::Random::getSystemRandom().nextInt());
-                ti.file = cachedYt;
-                ti.title = ytTitle.isNotEmpty() ? ytTitle : cachedYt.getFileNameWithoutExtension();
+                ti.file = audioFile;
+                ti.title = ytTitle.isNotEmpty() ? ytTitle : audioFile.getFileNameWithoutExtension();
                 ti.artist = ytArtist.isNotEmpty() ? ytArtist : "YouTube";
                 ti.album = "YouTube Cache";
                 ti.bpm = 0.0;
                 ti.key = "--";
-                CachedTrackMetadata meta;
-                if (LibraryCacheManager::getInstance().getTrack(cachedYt, meta))
-                {
-                    if (meta.bpm >= 40.0) ti.bpm = meta.bpm;
-                    if (meta.key.isNotEmpty()) ti.key = meta.key;
-                    if (meta.duration > 0.0) ti.duration = meta.duration;
-                }
+                ti.duration = ytDuration;
+                hydrateTrackFromCache(ti);
                 if (ti.duration <= 0.0)
                 {
-                    if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(cachedYt)))
+                    if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(audioFile)))
                         ti.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
                 }
+                return ti;
+            };
+
+            if (cachedYt.existsAsFile())
+            {
+                auto ti = makeYtTrackItem(cachedYt);
                 if (ti.duration <= 0.0 || ti.duration >= 60.0)
                     tracksToAdd.push_back(std::move(ti));
+                found = true;
+            }
+            else if (vid.isNotEmpty())
+            {
+                juce::Component::SafePointer<LibraryComponent> safeThis(this);
+                YouTubeAudioDownloader::getInstance().downloadAudioAsync(
+                    vid,
+                    ytTitle,
+                    ytArtist,
+                    {},
+                    [safeThis, makeYtTrackItem](const juce::File& file, bool success, const juce::String&) {
+                        if (safeThis == nullptr || !success || !file.existsAsFile())
+                            return;
+                        auto ti = makeYtTrackItem(file);
+                        if (ti.duration <= 0.0 || ti.duration >= 60.0)
+                            safeThis->addToAutomixQueue({ std::move(ti) });
+                    },
+                    true);
                 found = true;
             }
         }
@@ -4249,8 +4417,19 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
 
 void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
 {
-    for (const auto& t : tracks)
-        automixQueue.push_back(t);
+    for (auto t : tracks)
+    {
+        if (t.file.existsAsFile())
+        {
+            hydrateTrackFromCache(t);
+            if (t.duration <= 0.0)
+            {
+                if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(t.file)))
+                    t.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
+            }
+        }
+        automixQueue.push_back(std::move(t));
+    }
 
     updateAutomixPanelWidgets();
 

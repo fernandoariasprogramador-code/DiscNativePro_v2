@@ -1,165 +1,107 @@
 #include "YouTubeLibraryView.h"
 #include "LibraryComponent.h"
+#include "AiMixCellButton.h"
 #include "../services/YouTubeAudioDownloader.h"
+#include "../services/LibraryCacheManager.h"
 #include "UiPalette.h"
 #include <algorithm>
 #include <thread>
 
 namespace
 {
-    class YtLoadButtonsComponent : public juce::Component
-    {
-    public:
-        YtLoadButtonsComponent()
-        {
-            btn1.setButtonText("1");
-            btn1.setColour(juce::TextButton::buttonColourId, UiPalette::accent.withAlpha(0.15f));
-            btn1.setColour(juce::TextButton::textColourOffId, UiPalette::accentBright);
-            btn1.onClick = [this]() { if (onDeckLoad) onDeckLoad(0); };
-            addAndMakeVisible(btn1);
-
-            btn2.setButtonText("2");
-            btn2.setColour(juce::TextButton::buttonColourId, UiPalette::deckTwoLoadFill);
-            btn2.setColour(juce::TextButton::textColourOffId, UiPalette::deckTwoLoadText);
-            btn2.onClick = [this]() { if (onDeckLoad) onDeckLoad(1); };
-            addAndMakeVisible(btn2);
-        }
-
-        void setCallback(std::function<void(int)> onClickCallback)
-        {
-            onDeckLoad = std::move(onClickCallback);
-        }
-
-        void resized() override
-        {
-            auto area = getLocalBounds();
-            int btnH = 28;
-            int btnW = 32;
-            int y = (area.getHeight() - btnH) / 2;
-            int startX = (area.getWidth() - (btnW * 2 + 4)) / 2;
-            btn1.setBounds(startX, y, btnW, btnH);
-            btn2.setBounds(startX + btnW + 4, y, btnW, btnH);
-        }
-
-    private:
-        juce::TextButton btn1;
-        juce::TextButton btn2;
-        std::function<void(int)> onDeckLoad;
-
-        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(YtLoadButtonsComponent)
-    };
-
     class YtDownloadButtonComponent : public juce::Component
     {
     public:
         YtDownloadButtonComponent()
         {
-            btn.setFontSize(10.5f);
+            btn.setFontSize(10.0f);
             btn.setCornerRadius(3.0f);
             btn.onClick = [this]() {
-                if (videoId.isEmpty()) return;
-                if (YouTubeAudioDownloader::getInstance().isDownloading(videoId))
+                if (videoId.isEmpty() || YouTubeAudioDownloader::getInstance().isDownloading(videoId))
                     return;
 
-                // P95: ya está en Descargas aunque la caché temporal se haya podado
                 if (YouTubeAudioDownloader::getSavedDownloadsFile(videoId).existsAsFile())
                 {
-                    updateState(1.0f, LanguageManager::trUtf8("Guardado", "Saved"), false);
+                    refreshFromCacheState();
                     return;
                 }
 
-                // Si ya está en la caché temporal, guardarlo en disco por género (o Descargas) en 1 clic
+                // Solo guarda permanentemente si ya está en caché temporal (acción explícita del usuario).
                 if (YouTubeAudioDownloader::getInstance().getCachedAudioFile(videoId).existsAsFile())
                 {
-                    juce::File saved;
-                    if (trackGenre.isNotEmpty())
-                        saved = YouTubeAudioDownloader::saveCachedToGenreFolder(videoId, trackTitle, trackArtist, trackGenre);
-                    if (!saved.existsAsFile() && YouTubeService::isSaveDownloadsEnabled())
-                        saved = YouTubeAudioDownloader::saveCachedToDownloads(videoId, trackTitle, trackArtist);
-                    if (saved.existsAsFile())
-                        updateState(1.0f, LanguageManager::trUtf8("Guardado", "Saved"), false);
-                    return;
+                    if (onSaveRequested && onSaveRequested())
+                        refreshFromCacheState();
                 }
-
-                updateState(0.05f, LanguageManager::trUtf8("Descargando...", "Downloading..."), true);
-                YouTubeAudioDownloader::getInstance().downloadAudioAsync(
-                    videoId,
-                    trackTitle,
-                    trackArtist,
-                    [safe = juce::Component::SafePointer<YtDownloadButtonComponent>(this), id = videoId](float progress, const juce::String& /*status*/) {
-                        if (safe == nullptr || safe->videoId != id) return;
-                        safe->updateState(progress, juce::String((int)(progress * 100)) + "%", true);
-                    },
-                    [safe = juce::Component::SafePointer<YtDownloadButtonComponent>(this), id = videoId](const juce::File& file, bool success, const juce::String& /*error*/) {
-                        if (safe == nullptr || safe->videoId != id) return;
-                        if (success && file.existsAsFile())
-                            safe->updateState(1.0f, LanguageManager::trUtf8("Listo", "Ready"), false);
-                        else
-                            safe->updateState(0.0f, LanguageManager::trUtf8("Error", "Error"), false);
-                    },
-                    true // caché temporal por defecto
-                );
             };
             addAndMakeVisible(btn);
         }
 
-        void setTrack(const YouTubeSearchResult& item, const juce::String& genre)
+        void setTrack(const YouTubeSearchResult& item,
+                      const juce::String& genre,
+                      std::function<bool()> onSaveCallback)
         {
             videoId = item.id;
             trackTitle = item.title;
             trackArtist = item.artist;
             trackGenre = genre;
-            bool isCached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(videoId).existsAsFile();
-            bool isDown = YouTubeAudioDownloader::getInstance().isDownloading(videoId);
-
-            if (isCached)
-                updateState(1.0f, LanguageManager::trUtf8("Listo", "Ready"), false);
-            else if (isDown)
-                updateState(0.5f, LanguageManager::trUtf8("Descargando...", "Downloading..."), true);
-            else
-                updateState(0.0f, LanguageManager::trUtf8("Descargar", "Download"), false);
+            onSaveRequested = std::move(onSaveCallback);
+            refreshFromCacheState();
         }
 
-        void updateState(float progress, const juce::String& text, bool downloading)
+        void refreshFromCacheState()
         {
-            juce::ignoreUnused(progress);
-            bool isSaved = !downloading
-                           && YouTubeAudioDownloader::getSavedDownloadsFile(videoId).existsAsFile();
-            bool isCached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(videoId).existsAsFile();
+            if (videoId.isEmpty())
+                return;
 
-            if (isSaved || isCached)
+            const bool isSaved = YouTubeAudioDownloader::getSavedDownloadsFile(videoId).existsAsFile();
+            const bool isDown = YouTubeAudioDownloader::getInstance().isDownloading(videoId);
+            const bool isCached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(videoId).existsAsFile();
+
+            if (isSaved)
             {
+                btn.setEnabled(false);
                 btn.setIcon(LucideIcons::IconType::Check, 11.0f);
-                btn.setText(isSaved ? LanguageManager::trUtf8("Guardado", "Saved")
-                                    : LanguageManager::trUtf8("Listo", "Ready"));
-                btn.setCustomColours(juce::Colour::fromRGB(16, 185, 129).withAlpha(0.2f),
+                btn.setText(LanguageManager::trUtf8("Guardado", "Saved"));
+                btn.setCustomColours(juce::Colour::fromRGB(16, 185, 129).withAlpha(0.20f),
                                      juce::Colour::fromRGB(52, 211, 153),
                                      juce::Colour::fromRGB(52, 211, 153),
                                      juce::Colour::fromRGB(16, 185, 129).withAlpha(0.35f));
-                btn.setTooltip(isSaved
-                    ? LanguageManager::trUtf8("Guardado en Descargas", "Saved to Downloads")
-                    : LanguageManager::trUtf8("Listo en caché temporal (clic para guardar en Descargas/AI_Radio)",
-                                              "Ready in temp cache (click to save in Downloads/AI_Radio)"));
+                btn.setTooltip(LanguageManager::trUtf8("Guardado permanentemente en disco", "Permanently saved to disk"));
             }
-            else if (downloading)
+            else if (isDown)
             {
+                btn.setEnabled(false);
                 btn.setIcon(LucideIcons::IconType::Download, 11.0f);
-                btn.setText(text);
-                btn.setCustomColours(juce::Colour::fromRGB(245, 158, 11).withAlpha(0.2f),
+                btn.setText(LanguageManager::trUtf8("Bajando...", "Downloading..."));
+                btn.setCustomColours(juce::Colour::fromRGB(245, 158, 11).withAlpha(0.20f),
                                      juce::Colour::fromRGB(251, 191, 36),
                                      juce::Colour::fromRGB(251, 191, 36),
                                      juce::Colour::fromRGB(245, 158, 11).withAlpha(0.35f));
-                btn.setTooltip(LanguageManager::trUtf8("Descargando audio...", "Downloading audio..."));
+                btn.setTooltip(LanguageManager::trUtf8("Descargando audio a caché temporal...", "Downloading audio to temp cache..."));
+            }
+            else if (isCached)
+            {
+                btn.setEnabled(true);
+                btn.setIcon(LucideIcons::IconType::Download, 11.0f);
+                btn.setText(LanguageManager::trUtf8("Guardar en disco", "Save to disk"));
+                btn.setCustomColours(UiPalette::accent.withAlpha(0.20f),
+                                     UiPalette::accentBright,
+                                     UiPalette::accentBright,
+                                     UiPalette::accent.withAlpha(0.45f));
+                btn.setTooltip(LanguageManager::trUtf8("Guardar esta pista de caché permanentemente en disco",
+                                                       "Save this cached track permanently to disk"));
             }
             else
             {
-                btn.setIcon(LucideIcons::IconType::Download, 11.0f);
-                btn.setText(LanguageManager::trUtf8("Descargar", "Download"));
-                btn.setCustomColours(juce::Colour::fromRGB(20, 24, 34),
-                                     UiPalette::accentBright,
-                                     UiPalette::accentBright,
-                                     juce::Colour::fromRGB(38, 43, 58));
-                btn.setTooltip(LanguageManager::trUtf8("Descarga el audio a caché temporal", "Downloads audio to temporary cache"));
+                btn.setEnabled(false);
+                btn.setIcon(LucideIcons::IconType::Music, 10.5f);
+                btn.setText(LanguageManager::trUtf8("Solo lista", "List only"));
+                btn.setCustomColours(juce::Colour::fromRGB(18, 21, 29),
+                                     juce::Colour::fromRGB(100, 108, 125),
+                                     juce::Colour::fromRGB(100, 108, 125),
+                                     juce::Colour::fromRGB(32, 36, 48));
+                btn.setTooltip(LanguageManager::trUtf8("Carga en un plato o pulsa + AI MIX para bajarlo a caché temporal",
+                                                       "Load to a deck or click + AI MIX to download to temp cache"));
             }
         }
 
@@ -177,6 +119,7 @@ namespace
         juce::String trackTitle;
         juce::String trackArtist;
         juce::String trackGenre;
+        std::function<bool()> onSaveRequested;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(YtDownloadButtonComponent)
     };
@@ -311,8 +254,8 @@ YouTubeLibraryView::YouTubeLibraryView()
     table.getHeader().addColumn("CANAL / ARTISTA", 4, 150, 100, 300);
     table.getHeader().addColumn("FECHA", 8, 105, 80, 140, juce::TableHeaderComponent::notSortable, 5);
     table.getHeader().addColumn(juce::String::fromUTF8("DURACIÓN"), 5, 75, 55, 95);
-    table.getHeader().addColumn("CARGAR", 6, 80, 70, 95, juce::TableHeaderComponent::notSortable);
-    table.getHeader().addColumn(juce::String::fromUTF8("DESCARGAR"), 7, 95, 80, 115, juce::TableHeaderComponent::notSortable);
+    table.getHeader().addColumn(LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"), 6, 98, 88, 118, juce::TableHeaderComponent::notSortable);
+    table.getHeader().addColumn(LanguageManager::trUtf8("DISCO", "DISK"), 7, 120, 96, 150, juce::TableHeaderComponent::notSortable);
     table.getHeader().setColour(juce::TableHeaderComponent::backgroundColourId, juce::Colour::fromRGB(16, 18, 24));
     table.getHeader().setColour(juce::TableHeaderComponent::textColourId, juce::Colour::fromRGB(142, 149, 165));
     table.setRowHeight(56);
@@ -321,14 +264,40 @@ YouTubeLibraryView::YouTubeLibraryView()
 
     LanguageManager::getInstance().addListener(this);
     refreshLanguage();
+    startTimer(1000);
 }
 
 YouTubeLibraryView::~YouTubeLibraryView()
 {
+    stopTimer();
     ++radioGeneration;
     if (radioCancelFlag != nullptr)
         radioCancelFlag->store(true);
     LanguageManager::getInstance().removeListener(this);
+}
+
+void YouTubeLibraryView::timerCallback()
+{
+    if (!isVisible() || searchResults.empty())
+        return;
+
+    auto& downloader = YouTubeAudioDownloader::getInstance();
+    bool anyDownloading = false;
+    for (const auto& yt : searchResults)
+    {
+        if (downloader.isDownloading(yt.id))
+        {
+            anyDownloading = true;
+            break;
+        }
+    }
+
+    if (anyDownloading || hadActiveDownloadsOnTick)
+    {
+        hadActiveDownloadsOnTick = anyDownloading;
+        table.updateContent();
+        table.repaint();
+    }
 }
 
 void YouTubeLibraryView::languageChanged()
@@ -395,8 +364,8 @@ void YouTubeLibraryView::refreshLanguage()
                                                      "Tracks to fetch (click to cycle: 3/5/10/20)"));
     radioGenerateBtn.setText(LanguageManager::trUtf8("Radio IA", "AI Radio"));
     radioGenerateBtn.setTooltip(LanguageManager::trUtf8(
-        "Busca temas con IA en YouTube y los descarga en la carpeta temporal sin tocar Automix",
-        "Curates tracks with AI on YouTube and downloads them to temp cache without touching Automix"));
+        "Lista temas curados con IA en YouTube (sin descargar hasta que los cargues o envíes a Automix)",
+        "Lists AI-curated YouTube tracks (no download until loaded or sent to Automix)"));
     addCachedQueueBtn.setText(LanguageManager::trUtf8("+ Automix", "+ Automix"));
     addCachedQueueBtn.setTooltip(LanguageManager::trUtf8(
         "Agrega los temas ya descargados en caché temporal a la cola de Automix",
@@ -410,8 +379,8 @@ void YouTubeLibraryView::refreshLanguage()
     table.getHeader().setColumnName(4, LanguageManager::trUtf8("CANAL / ARTISTA", "CHANNEL / ARTIST"));
     table.getHeader().setColumnName(8, LanguageManager::trUtf8("FECHA", "DATE"));
     table.getHeader().setColumnName(5, LanguageManager::trUtf8("DURACIÓN", "DURATION"));
-    table.getHeader().setColumnName(6, LanguageManager::trUtf8("CARGAR", "LOAD"));
-    table.getHeader().setColumnName(7, LanguageManager::trUtf8("DESCARGAR", "DOWNLOAD"));
+    table.getHeader().setColumnName(6, LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"));
+    table.getHeader().setColumnName(7, LanguageManager::trUtf8("DISCO", "DISK"));
 
     updateApiStatus();
     updateModeButtons();
@@ -554,79 +523,69 @@ void YouTubeLibraryView::performRadioAiSearch(const juce::String& requestText)
                         return;
                     }
 
-                    safeThis->downloadRadioResultsToTempCache(safeThis->searchResults, gen);
+                    safeThis->statusLabel.setText(
+                        LanguageManager::trUtf8("Radio IA lista (", "AI Radio ready (")
+                            + juce::String(static_cast<int>(safeThis->searchResults.size()))
+                            + LanguageManager::trUtf8(" temas). Doble clic para cargar o '+ AI MIX' para cola.",
+                                                      " tracks). Double-click to load or '+ AI MIX' for queue."),
+                        juce::dontSendNotification);
                 });
             }).detach();
         });
 }
 
-void YouTubeLibraryView::downloadRadioResultsToTempCache(const std::vector<YouTubeSearchResult>& items, uint64_t generation)
+bool YouTubeLibraryView::saveVideoToDisk(const YouTubeSearchResult& item)
 {
-    if (items.empty() || generation != radioGeneration)
-        return;
+    if (item.id.isEmpty())
+        return false;
 
-    auto cancel = radioCancelFlag;
-    juce::Component::SafePointer<YouTubeLibraryView> safeThis(this);
-    const int total = static_cast<int>(items.size());
+    if (YouTubeAudioDownloader::getSavedDownloadsFile(item.id).existsAsFile())
+        return true;
 
-    statusLabel.setText(LanguageManager::trUtf8("Descargando a caché temporal (0/", "Caching to temp folder (0/")
-                            + juce::String(total) + ")...",
-                        juce::dontSendNotification);
+    const auto cached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(item.id);
+    if (!cached.existsAsFile())
+        return false;
 
-    std::thread([safeThis, generation, cancel, items, total]() {
-        auto& downloader = YouTubeAudioDownloader::getInstance();
-        int done = 0;
+    const auto genre = genreForVideo(item.id);
+    juce::File saved;
+    if (genre.isNotEmpty())
+        saved = YouTubeAudioDownloader::saveCachedToGenreFolder(item.id, item.title, item.artist, genre);
+    if (!saved.existsAsFile())
+        saved = YouTubeAudioDownloader::saveCachedToDownloads(item.id, item.title, item.artist);
 
-        for (const auto& yt : items)
-        {
-            if (cancel->load())
-                return;
+    if (saved.existsAsFile())
+    {
+        statusLabel.setText(
+            LanguageManager::trUtf8("Guardado en disco: ", "Saved to disk: ") + saved.getFileName(),
+            juce::dontSendNotification);
+        table.updateContent();
+        table.repaint();
+        return true;
+    }
+    return false;
+}
 
-            if (!downloader.getCachedAudioFile(yt.id).existsAsFile())
-            {
-                auto ev = std::make_shared<juce::WaitableEvent>();
-                downloader.downloadAudioAsync(
-                    yt.id, yt.title, yt.artist,
-                    [](float, const juce::String&) {},
-                    [ev](const juce::File&, bool, const juce::String&) { ev->signal(); },
-                    true); // solo carpeta caché temporal
+TrackItem YouTubeLibraryView::buildTrackItemFromYouTube(const YouTubeSearchResult& yt, const juce::File& localFile) const
+{
+    TrackItem t;
+    t.id = juce::String(juce::Random::getSystemRandom().nextInt());
+    t.file = localFile;
+    t.title = yt.title.isNotEmpty() ? yt.title : localFile.getFileNameWithoutExtension();
+    t.artist = yt.artist.isNotEmpty() ? yt.artist : "YouTube";
+    const auto g = genreForVideo(yt.id);
+    t.album = g.isNotEmpty() ? ("AI Radio · " + g) : "YouTube Cache";
+    t.bpm = 0.0;
+    t.key = "--";
+    t.duration = yt.durationSeconds > 0 ? static_cast<double>(yt.durationSeconds) : 0.0;
 
-                const auto deadline = juce::Time::getMillisecondCounter() + 90000u;
-                while (!cancel->load() && juce::Time::getMillisecondCounter() < deadline)
-                {
-                    if (ev->wait(150))
-                        break;
-                }
-                if (cancel->load())
-                    downloader.cancelDownload(yt.id);
-            }
-
-            ++done;
-            juce::MessageManager::callAsync([safeThis, generation, cancel, done, total]() {
-                if (safeThis == nullptr || safeThis->radioGeneration != generation || cancel->load())
-                    return;
-
-                safeThis->table.updateContent();
-                safeThis->table.repaint();
-                if (done < total)
-                {
-                    safeThis->statusLabel.setText(
-                        LanguageManager::trUtf8("Descargando a caché temporal (", "Caching to temp folder (")
-                            + juce::String(done) + "/" + juce::String(total) + ")...",
-                        juce::dontSendNotification);
-                }
-                else
-                {
-                    safeThis->statusLabel.setText(
-                        LanguageManager::trUtf8("Radio IA lista en caché temporal (", "AI Radio cached in temp folder (")
-                            + juce::String(total)
-                            + LanguageManager::trUtf8(" pistas). Usa 1/2 o '+ Automix' cuando quieras.",
-                                                      " tracks). Use 1/2 or '+ Automix' when ready."),
-                        juce::dontSendNotification);
-                }
-            });
-        }
-    }).detach();
+    CachedTrackMetadata meta;
+    if (LibraryCacheManager::getInstance().getTrack(localFile, meta))
+    {
+        if (meta.bpm >= 40.0) t.bpm = meta.bpm;
+        if (meta.key.isNotEmpty()) t.key = meta.key;
+        if (meta.duration > 0.0) t.duration = meta.duration;
+    }
+    return t;
 }
 
 void YouTubeLibraryView::sendCachedResultsToAutomix()
@@ -644,17 +603,7 @@ void YouTubeLibraryView::sendCachedResultsToAutomix()
         if (!cached.existsAsFile())
             continue;
 
-        TrackItem t;
-        t.id = juce::String(juce::Random::getSystemRandom().nextInt());
-        t.file = cached;
-        t.title = yt.title.isNotEmpty() ? yt.title : cached.getFileNameWithoutExtension();
-        t.artist = yt.artist.isNotEmpty() ? yt.artist : "YouTube";
-        const auto g = genreForVideo(yt.id);
-        t.album = g.isNotEmpty() ? ("AI Radio · " + g) : "YouTube Cache";
-        t.bpm = 0.0;
-        t.key = "--";
-        t.duration = yt.durationSeconds > 0 ? static_cast<double>(yt.durationSeconds) : 0.0;
-        toQueue.push_back(std::move(t));
+        toQueue.push_back(buildTrackItemFromYouTube(yt, cached));
     }
 
     if (toQueue.empty())
@@ -696,9 +645,6 @@ void YouTubeLibraryView::navigateResults(int delta)
         cur = juce::jlimit(0, numRows - 1, cur + delta);
     table.selectRow(cur, false, true);
     table.scrollToEnsureRowIsOnscreen(cur);
-
-    if (onPrefetchResult && cur >= 0 && cur < numRows)
-        onPrefetchResult(searchResults[static_cast<size_t>(cur)]);
 }
 
 void YouTubeLibraryView::loadSelectedToDeck(int deckIndex)
@@ -872,27 +818,138 @@ juce::Component* YouTubeLibraryView::refreshComponentForCell(int rowNumber, int 
 {
     if (columnId == 6)
     {
-        auto* comp = dynamic_cast<YtLoadButtonsComponent*>(existingComponentToUpdate);
-        if (comp == nullptr)
-            comp = new YtLoadButtonsComponent();
+        if (rowNumber < 0 || rowNumber >= (int)searchResults.size())
+        {
+            delete existingComponentToUpdate;
+            return nullptr;
+        }
 
-        comp->setCallback([this, rowNumber](int deckIndex) {
-            if (rowNumber >= 0 && rowNumber < (int)searchResults.size() && onLoadTrack)
-                onLoadTrack(deckIndex, searchResults[static_cast<size_t>(rowNumber)]);
+        auto* comp = dynamic_cast<AiMixCellButton*>(existingComponentToUpdate);
+        if (comp == nullptr)
+        {
+            delete existingComponentToUpdate;
+            comp = new AiMixCellButton();
+        }
+
+        const auto& item = searchResults[static_cast<size_t>(rowNumber)];
+        const juce::String videoId = item.id;
+
+        const auto now = juce::Time::getMillisecondCounter();
+        auto itAdded = recentlyAddedUntilMs.find(videoId);
+        const bool showAdded = (itAdded != recentlyAddedUntilMs.end()
+                                && static_cast<juce::int32>(itAdded->second - now) > 0);
+        if (itAdded != recentlyAddedUntilMs.end() && !showAdded)
+            recentlyAddedUntilMs.erase(itAdded);
+
+        const bool isPending = (pendingAutomixDownloads.find(videoId) != pendingAutomixDownloads.end());
+        const auto state = isPending
+            ? AiMixCellButton::VisualState::Downloading
+            : (showAdded ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle);
+
+        comp->configure(videoId, state, [this, rowNumber, comp]() {
+            if (rowNumber < 0 || rowNumber >= (int)searchResults.size())
+                return;
+
+            const auto yt = searchResults[static_cast<size_t>(rowNumber)];
+            if (yt.id.isEmpty())
+                return;
+
+            if (pendingAutomixDownloads.find(yt.id) != pendingAutomixDownloads.end())
+                return;
+
+            auto& downloader = YouTubeAudioDownloader::getInstance();
+            juce::File localFile = downloader.getCachedAudioFile(yt.id);
+            if (!localFile.existsAsFile())
+                localFile = YouTubeAudioDownloader::getSavedDownloadsFile(yt.id);
+
+            if (localFile.existsAsFile())
+            {
+                if (onAddTracksToAutomix)
+                    onAddTracksToAutomix({ buildTrackItemFromYouTube(yt, localFile) });
+
+                recentlyAddedUntilMs[yt.id] = juce::Time::getMillisecondCounter() + 800u;
+                if (comp != nullptr)
+                    comp->setTemporaryAddedFeedback();
+                statusLabel.setText(
+                    LanguageManager::trUtf8("Añadida a la cola Automix: ", "Added to Automix queue: ") + yt.title,
+                    juce::dontSendNotification);
+                return;
+            }
+
+            pendingAutomixDownloads.insert(yt.id);
+            table.updateContent();
+            table.repaint();
+            statusLabel.setText(
+                LanguageManager::trUtf8("Descargando a caché temporal para Automix: ",
+                                        "Downloading to temp cache for Automix: ") + yt.title,
+                juce::dontSendNotification);
+
+            juce::Component::SafePointer<YouTubeLibraryView> safeThis(this);
+            downloader.downloadAudioAsync(
+                yt.id,
+                yt.title,
+                yt.artist,
+                [](float, const juce::String&) {},
+                [safeThis, yt](const juce::File& file, bool success, const juce::String& error) {
+                    if (safeThis == nullptr)
+                        return;
+
+                    safeThis->pendingAutomixDownloads.erase(yt.id);
+
+                    if (success && file.existsAsFile())
+                    {
+                        if (safeThis->onAddTracksToAutomix)
+                            safeThis->onAddTracksToAutomix({ safeThis->buildTrackItemFromYouTube(yt, file) });
+
+                        const juce::String completedId = yt.id;
+                        safeThis->recentlyAddedUntilMs[completedId] = juce::Time::getMillisecondCounter() + 800u;
+                        juce::Timer::callAfterDelay(850, [safeThis, completedId]() {
+                            if (safeThis == nullptr)
+                                return;
+                            safeThis->recentlyAddedUntilMs.erase(completedId);
+                            safeThis->table.updateContent();
+                            safeThis->table.repaint();
+                        });
+                        safeThis->statusLabel.setText(
+                            LanguageManager::trUtf8("Añadida a la cola Automix: ", "Added to Automix queue: ") + yt.title,
+                            juce::dontSendNotification);
+                    }
+                    else
+                    {
+                        safeThis->statusLabel.setText(
+                            error.isNotEmpty()
+                                ? error
+                                : LanguageManager::trUtf8("No se pudo descargar el audio para Automix.",
+                                                          "Could not download audio for Automix."),
+                            juce::dontSendNotification);
+                    }
+
+                    safeThis->table.updateContent();
+                    safeThis->table.repaint();
+                },
+                true);
         });
         return comp;
     }
     else if (columnId == 7)
     {
+        if (rowNumber < 0 || rowNumber >= (int)searchResults.size())
+        {
+            delete existingComponentToUpdate;
+            return nullptr;
+        }
+
         auto* comp = dynamic_cast<YtDownloadButtonComponent*>(existingComponentToUpdate);
         if (comp == nullptr)
-            comp = new YtDownloadButtonComponent();
-
-        if (rowNumber >= 0 && rowNumber < (int)searchResults.size())
         {
-            const auto& item = searchResults[static_cast<size_t>(rowNumber)];
-            comp->setTrack(item, genreForVideo(item.id));
+            delete existingComponentToUpdate;
+            comp = new YtDownloadButtonComponent();
         }
+
+        const auto item = searchResults[static_cast<size_t>(rowNumber)];
+        comp->setTrack(item, genreForVideo(item.id), [this, item]() {
+            return saveVideoToDisk(item);
+        });
         return comp;
     }
     delete existingComponentToUpdate;
@@ -902,7 +959,46 @@ juce::Component* YouTubeLibraryView::refreshComponentForCell(int rowNumber, int 
 void YouTubeLibraryView::cellDoubleClicked(int rowNumber, int /*columnId*/, const juce::MouseEvent&)
 {
     if (rowNumber >= 0 && rowNumber < (int)searchResults.size() && onLoadTrack)
-        onLoadTrack(0, searchResults[static_cast<size_t>(rowNumber)]);
+    {
+        const int targetDeck = resolveIdleDeck ? resolveIdleDeck() : 0;
+        onLoadTrack(targetDeck, searchResults[static_cast<size_t>(rowNumber)]);
+    }
+}
+
+void YouTubeLibraryView::cellClicked(int rowNumber, int /*columnId*/, const juce::MouseEvent& e)
+{
+    if (!e.mods.isPopupMenu())
+        return;
+    if (rowNumber < 0 || rowNumber >= (int)searchResults.size())
+        return;
+
+    table.selectRow(rowNumber);
+    const YouTubeSearchResult item = searchResults[static_cast<size_t>(rowNumber)];
+
+    juce::PopupMenu m;
+    m.addItem(1, LanguageManager::trUtf8("Cargar en Bandeja 1", "Load on Deck 1"));
+    m.addItem(2, LanguageManager::trUtf8("Cargar en Bandeja 2", "Load on Deck 2"));
+
+    const bool isSaved = YouTubeAudioDownloader::getSavedDownloadsFile(item.id).existsAsFile();
+    const bool isCached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(item.id).existsAsFile();
+    if (isSaved || isCached)
+    {
+        m.addSeparator();
+        m.addItem(3,
+                  isSaved ? LanguageManager::trUtf8("Guardado en disco", "Saved to disk")
+                          : LanguageManager::trUtf8("Guardar en disco", "Save to disk"),
+                  !isSaved, false);
+    }
+
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
+        [safe = juce::Component::SafePointer<YouTubeLibraryView>(this), item](int result) {
+            if (safe == nullptr)
+                return;
+            if ((result == 1 || result == 2) && safe->onLoadTrack)
+                safe->onLoadTrack(result - 1, item);
+            else if (result == 3)
+                safe->saveVideoToDisk(item);
+        });
 }
 
 juce::var YouTubeLibraryView::getDragSourceDescription(const juce::SparseSet<int>& currentlySelectedRows)

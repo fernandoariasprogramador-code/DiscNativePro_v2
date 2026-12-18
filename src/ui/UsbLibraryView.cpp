@@ -1,4 +1,5 @@
 #include "UsbLibraryView.h"
+#include "AiMixCellButton.h"
 #include "../services/AsyncFolderScanner.h"
 #include "../services/PortableCacheManager.h"
 #include "../audio/AudioEngine.h"
@@ -127,53 +128,6 @@ namespace
         file.replaceWithText(juce::JSON::toString(json));
     }
 
-    class UsbLoadButtonsComponent : public juce::Component
-    {
-    public:
-        UsbLoadButtonsComponent(std::function<void(int)> cb)
-        {
-            btnDeck1.setText("1");
-            btnDeck1.setFontSize(10.5f);
-            btnDeck1.setCornerRadius(3.0f);
-            btnDeck1.setCustomColours(UiPalette::accent.withAlpha(0.25f),
-                                     UiPalette::accentBright,
-                                     UiPalette::accentBright,
-                                     UiPalette::accent.withAlpha(0.45f));
-            btnDeck1.onClick = [this]() { if (onDeckLoad) onDeckLoad(0); };
-            addAndMakeVisible(btnDeck1);
-
-            btnDeck2.setText("2");
-            btnDeck2.setFontSize(10.5f);
-            btnDeck2.setCornerRadius(3.0f);
-            btnDeck2.setCustomColours(UiPalette::deckTwoLoadFill,
-                                      UiPalette::deckTwoLoadText,
-                                      UiPalette::deckTwoLoadText,
-                                      UiPalette::deckTwoLoadBorder);
-            btnDeck2.onClick = [this]() { if (onDeckLoad) onDeckLoad(1); };
-            addAndMakeVisible(btnDeck2);
-
-            setCallbacks(std::move(cb));
-        }
-
-        // P88: las celdas de TableListBox se reciclan al hacer scroll/ordenar;
-        // el callback se reasigna en cada refresh con la fila ACTUAL.
-        void setCallbacks(std::function<void(int)> cb) { onDeckLoad = std::move(cb); }
-
-        void resized() override
-        {
-            auto area = getLocalBounds().reduced(2, 4);
-            int btnW = 32;
-            btnDeck1.setBounds(area.removeFromLeft(btnW));
-            area.removeFromLeft(4);
-            btnDeck2.setBounds(area.removeFromLeft(btnW));
-        }
-
-    private:
-        DjButton btnDeck1;
-        DjButton btnDeck2;
-        std::function<void(int)> onDeckLoad;
-    };
-
     juce::String formatDuration(double seconds)
     {
         if (seconds <= 0.0) return "--:--";
@@ -273,7 +227,7 @@ UsbLibraryView::UsbLibraryView(juce::AudioFormatManager& fm)
     hdr.addColumn("BPM", 4, 55, 45, 75);
     hdr.addColumn("Key", 5, 50, 40, 65);
     hdr.addColumn(LanguageManager::trUtf8("Duración", "Time"), 6, 65, 50, 80);
-    hdr.addColumn(LanguageManager::trUtf8("Cargar", "Load"), 7, 85, 75, 95);
+    hdr.addColumn(LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"), 7, 92, 82, 110, juce::TableHeaderComponent::notSortable);
     addAndMakeVisible(table);
 
     // 4. Center Empty State Action Button
@@ -387,7 +341,7 @@ void UsbLibraryView::refreshLanguage()
     hdr.setColumnName(2, LanguageManager::trUtf8("Título", "Title"));
     hdr.setColumnName(3, LanguageManager::trUtf8("Artista", "Artist"));
     hdr.setColumnName(6, LanguageManager::trUtf8("Duración", "Time"));
-    hdr.setColumnName(7, LanguageManager::trUtf8("Cargar", "Load"));
+    hdr.setColumnName(7, LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"));
 
     filterTracks(searchBox.getText());
     repaint();
@@ -1159,21 +1113,47 @@ void UsbLibraryView::paintCell(juce::Graphics& g, int rowNumber, int columnId, i
 
 juce::Component* UsbLibraryView::refreshComponentForCell(int rowNumber, int columnId, bool /*isRowSelected*/, juce::Component* existingComponentToUpdate)
 {
-    if (columnId == 7) // CARGAR 1 / 2
+    if (columnId == 7) // AUTOMIX IA
     {
-        auto* comp = dynamic_cast<UsbLoadButtonsComponent*>(existingComponentToUpdate);
+        if (rowNumber < 0 || rowNumber >= (int)filteredUsbTracks.size())
+        {
+            delete existingComponentToUpdate;
+            return nullptr;
+        }
+
+        auto* comp = dynamic_cast<AiMixCellButton*>(existingComponentToUpdate);
         if (comp == nullptr)
-            comp = new UsbLoadButtonsComponent({});
+        {
+            delete existingComponentToUpdate;
+            comp = new AiMixCellButton();
+        }
+
+        const auto& track = filteredUsbTracks[static_cast<size_t>(rowNumber)];
+        const juce::String trackKey = track.file.getFullPathName();
+        const auto now = juce::Time::getMillisecondCounter();
+        auto it = recentlyAddedUntilMs.find(trackKey);
+        const bool showAdded = (it != recentlyAddedUntilMs.end()
+                                && static_cast<juce::int32>(it->second - now) > 0);
+        if (it != recentlyAddedUntilMs.end() && !showAdded)
+            recentlyAddedUntilMs.erase(it);
 
         // P88: reasignar el callback con la fila ACTUAL en cada refresh;
-        // TableListBox recicla la celda al hacer scroll/ordenar y el rowNumber
-        // capturado al crear quedaba viejo (cargaba otra pista o nada).
-        comp->setCallbacks([this, rowNumber](int deckIndex) {
-            if (rowNumber >= 0 && rowNumber < (int)filteredUsbTracks.size() && onLoadTrack)
-            {
-                onLoadTrack(deckIndex, filteredUsbTracks[static_cast<size_t>(rowNumber)].file);
-            }
-        });
+        // TableListBox recicla la celda al hacer scroll/ordenar.
+        comp->configure(
+            trackKey,
+            showAdded ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle,
+            [this, rowNumber, comp]() {
+                if (rowNumber >= 0 && rowNumber < (int)filteredUsbTracks.size())
+                {
+                    const auto& currentTrack = filteredUsbTracks[static_cast<size_t>(rowNumber)];
+                    if (onAddToAutomix)
+                        onAddToAutomix(currentTrack);
+                    recentlyAddedUntilMs[currentTrack.file.getFullPathName()]
+                        = juce::Time::getMillisecondCounter() + 800u;
+                    if (comp != nullptr)
+                        comp->setTemporaryAddedFeedback();
+                }
+            });
         return comp;
     }
 
@@ -1185,8 +1165,38 @@ void UsbLibraryView::cellDoubleClicked(int rowNumber, int /*columnId*/, const ju
 {
     if (rowNumber >= 0 && rowNumber < (int)filteredUsbTracks.size() && onLoadTrack)
     {
-        onLoadTrack(0, filteredUsbTracks[static_cast<size_t>(rowNumber)].file);
+        const int targetDeck = resolveIdleDeck ? resolveIdleDeck() : 0;
+        onLoadTrack(targetDeck, filteredUsbTracks[static_cast<size_t>(rowNumber)].file);
     }
+}
+
+void UsbLibraryView::cellClicked(int rowNumber, int /*columnId*/, const juce::MouseEvent& e)
+{
+    if (!e.mods.isPopupMenu())
+        return;
+    if (rowNumber < 0 || rowNumber >= (int)filteredUsbTracks.size())
+        return;
+
+    if (!table.isRowSelected(rowNumber))
+    {
+        table.deselectAllRows();
+        table.selectRow(rowNumber);
+    }
+
+    const juce::File clickedFile = filteredUsbTracks[static_cast<size_t>(rowNumber)].file;
+    juce::PopupMenu m;
+    m.addItem(1, LanguageManager::trUtf8("Cargar en Bandeja 1", "Load on Deck 1"));
+    m.addItem(2, LanguageManager::trUtf8("Cargar en Bandeja 2", "Load on Deck 2"));
+
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
+        [safe = juce::Component::SafePointer<UsbLibraryView>(this), clickedFile](int result) {
+            if (safe == nullptr || !safe->onLoadTrack)
+                return;
+            if (result == 1)
+                safe->onLoadTrack(0, clickedFile);
+            else if (result == 2)
+                safe->onLoadTrack(1, clickedFile);
+        });
 }
 
 juce::var UsbLibraryView::getDragSourceDescription(const juce::SparseSet<int>& currentlySelectedRows)

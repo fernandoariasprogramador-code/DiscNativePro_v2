@@ -1,10 +1,189 @@
 #include "YouTubeService.h"
 #include "SecretStore.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <mutex>
 #include <map>
+#include <unordered_set>
+
+namespace
+{
+    juce::String extractYtText(const juce::var& node)
+    {
+        if (!node.isObject())
+            return {};
+        auto simple = node["simpleText"].toString();
+        if (simple.isNotEmpty())
+            return simple;
+        auto runs = node["runs"];
+        if (runs.isArray() && runs.size() > 0)
+        {
+            juce::String combined;
+            for (int i = 0; i < runs.size(); ++i)
+                combined << runs[i]["text"].toString();
+            return combined;
+        }
+        return {};
+    }
+
+    int64_t parseViewCountText(const juce::String& vcText)
+    {
+        if (vcText.isEmpty())
+            return 0;
+
+        const auto lower = vcText.toLowerCase();
+        double mult = 1.0;
+        if (lower.contains("mil millones") || lower.contains("millardo")
+            || lower.contains("millard") || lower.contains("billion")
+            || lower.contains(" b ") || lower.endsWith(" b"))
+            mult = 1e9;
+        else if (lower.contains("millones") || lower.contains("millón")
+                 || lower.contains("million") || lower.contains(" m ")
+                 || lower.endsWith(" m"))
+            mult = 1e6;
+        else if (lower.contains("mil") || lower.contains("thousand")
+                 || lower.contains(" k ") || lower.endsWith(" k"))
+            mult = 1e3;
+        else
+        {
+            // Compact forms without space, e.g. "1.2M views" or "450K views"
+            for (int i = 0; i < lower.length(); ++i)
+            {
+                if (!juce::CharacterFunctions::isDigit(lower[i]))
+                    continue;
+                int j = i;
+                while (j < lower.length()
+                       && (juce::CharacterFunctions::isDigit(lower[j]) || lower[j] == '.' || lower[j] == ','))
+                    ++j;
+                if (j < lower.length())
+                {
+                    const auto suffix = lower[j];
+                    if (suffix == 'b') { mult = 1e9; break; }
+                    if (suffix == 'm') { mult = 1e6; break; }
+                    if (suffix == 'k') { mult = 1e3; break; }
+                }
+                break;
+            }
+        }
+
+        juce::String digits;
+        for (int d = 0; d < vcText.length(); ++d)
+        {
+            const auto ch = vcText[d];
+            if (juce::CharacterFunctions::isDigit(ch))
+                digits += ch;
+            else if (ch == '.' || ch == ',')
+            {
+                if (mult > 1.0)
+                    digits += '.';
+                // When mult == 1.0 (e.g. "1.234.567 vistas"), separators are thousands separators.
+            }
+            else if (digits.isNotEmpty())
+                break;
+        }
+
+        if (digits.isEmpty())
+            return 0;
+
+        if (mult > 1.0)
+            return static_cast<int64_t>(std::llround(digits.getDoubleValue() * mult));
+        return digits.getLargeIntValue();
+    }
+
+    bool isExtendedDjTitle(const juce::String& lowerTitle)
+    {
+        return lowerTitle.contains("extended")
+            || lowerTitle.contains("extended mix")
+            || lowerTitle.contains("intro outro")
+            || lowerTitle.contains("intro/outro")
+            || lowerTitle.contains("club mix")
+            || lowerTitle.contains("dj edit")
+            || lowerTitle.contains("club edit");
+    }
+
+    bool isNoiseOrShortCandidate(const YouTubeSearchResult& r, bool allowLive, bool allowSetOrMix)
+    {
+        const auto lt = r.title.toLowerCase();
+        if (lt.contains("#short") || lt.contains("shorts") || lt.contains("reaction")
+            || lt.contains("tutorial") || lt.contains("tiktok") || lt.contains("podcast")
+            || lt.contains("entrevista") || lt.contains("interview"))
+            return true;
+
+        if (!allowSetOrMix && (r.durationSeconds > 720
+            || lt.contains("full set") || lt.contains("dj set") || lt.contains("megamix")
+            || lt.contains("1 hour") || lt.contains("2 hours")
+            || lt.contains("mixtape") || lt.contains("enganche") || lt.contains("enganchado")))
+            return true;
+
+        if (!allowLive && (lt.contains("en vivo") || lt.contains("live at")
+            || lt.contains("live from") || lt.contains("(live)")))
+            return true;
+
+        return false;
+    }
+
+    double scoreYouTubeCandidate(const YouTubeSearchResult& r,
+                                 const juce::String& normArtist,
+                                 const juce::String& normTitle,
+                                 const juce::StringArray& queryTokens,
+                                 bool allowDerivatives)
+    {
+        const auto lt = r.title.toLowerCase();
+        const auto la = r.artist.toLowerCase();
+
+        double score = 0.0;
+        if (r.viewCount > 0)
+            score += std::log10(static_cast<double>(std::max<int64_t>(1, r.viewCount))) * 8.0;
+
+        // Bono de prioridad para versiones Extended legítimas en rango DJ (2:00 - 8:30 min).
+        if (isExtendedDjTitle(lt) && r.durationSeconds >= 120 && r.durationSeconds <= 510)
+        {
+            if (r.viewCount >= 50000)
+                score += 20.0;
+            else if (r.viewCount >= 5000)
+                score += 12.0;
+            else if (r.viewCount == 0)
+                score += 10.0;
+            else
+                score += 4.0;
+        }
+
+        if (lt.contains("official audio") || lt.contains("audio oficial"))
+            score += 10.0;
+        else if (lt.contains("official video") || lt.contains("video oficial") || lt.contains("official music video"))
+            score += 8.0;
+        if (la.endsWith("- topic"))
+            score += 6.0;
+
+        if (normArtist.isNotEmpty() && (la.contains(normArtist) || lt.contains(normArtist)))
+            score += 16.0;
+        if (normTitle.isNotEmpty() && lt.contains(normTitle))
+            score += 20.0;
+
+        if (!queryTokens.isEmpty())
+        {
+            const auto combined = lt + " " + la;
+            int hits = 0;
+            for (const auto& tok : queryTokens)
+                if (tok.length() >= 2 && combined.contains(tok))
+                    ++hits;
+            score += (static_cast<double>(hits) / static_cast<double>(queryTokens.size())) * 20.0;
+        }
+
+        if (!allowDerivatives
+            && (lt.contains("cover") || lt.contains("karaoke") || lt.contains("instrumental")
+                || lt.contains("slowed") || lt.contains("nightcore") || lt.contains("8d audio")
+                || lt.contains("sped up") || lt.contains("reverb")))
+        {
+            score -= 35.0;
+        }
+
+        return score;
+    }
+}
 
 juce::File YouTubeService::getSettingsFile()
 {
@@ -716,13 +895,13 @@ std::vector<YouTubeSearchResult> YouTubeService::searchPublic(const juce::String
     if (!sectionList.isArray())
         return results;
 
-    for (int s = 0; s < sectionList.size() && results.size() < 20; ++s)
+    for (int s = 0; s < sectionList.size() && results.size() < 30; ++s)
     {
         auto itemSection = sectionList[s]["itemSectionRenderer"]["contents"];
         if (!itemSection.isArray())
             continue;
 
-        for (int i = 0; i < itemSection.size() && results.size() < 20; ++i)
+        for (int i = 0; i < itemSection.size() && results.size() < 30; ++i)
         {
             auto item = itemSection[i];
             if (item.hasProperty("videoRenderer"))
@@ -735,30 +914,19 @@ std::vector<YouTubeSearchResult> YouTubeService::searchPublic(const juce::String
                 res.id = vidId;
 
                 // Title
-                auto runs = vr["title"]["runs"];
-                if (runs.isArray() && runs.size() > 0)
-                    res.title = runs[0]["text"].toString();
-                else
-                    res.title = vr["title"]["simpleText"].toString();
-
+                res.title = extractYtText(vr["title"]);
                 if (res.title.isEmpty())
                     res.title = "YouTube Video (" + vidId + ")";
 
                 // Channel / Artist
-                auto ownerRuns = vr["ownerText"]["runs"];
-                if (ownerRuns.isArray() && ownerRuns.size() > 0)
-                    res.artist = ownerRuns[0]["text"].toString();
-                else
-                {
-                    auto bylineRuns = vr["longBylineText"]["runs"];
-                    if (bylineRuns.isArray() && bylineRuns.size() > 0)
-                        res.artist = bylineRuns[0]["text"].toString();
-                    else
-                        res.artist = "YouTube Creator";
-                }
+                res.artist = extractYtText(vr["ownerText"]);
+                if (res.artist.isEmpty())
+                    res.artist = extractYtText(vr["longBylineText"]);
+                if (res.artist.isEmpty())
+                    res.artist = "YouTube Creator";
 
                 // Duration
-                res.durationText = vr["lengthText"]["simpleText"].toString();
+                res.durationText = extractYtText(vr["lengthText"]);
                 if (res.durationText.isNotEmpty())
                 {
                     auto parts = juce::StringArray::fromTokens(res.durationText, ":", "");
@@ -775,54 +943,14 @@ std::vector<YouTubeSearchResult> YouTubeService::searchPublic(const juce::String
                     res.durationText = "3:00";
                 }
 
-                // Fecha de publicación: los resultados de búsqueda solo traen el
-                // texto relativo ("hace 2 años"), que es justo lo que se pinta.
-                res.publishedText = vr["publishedTimeText"]["simpleText"].toString();
-                if (res.publishedText.isEmpty())
-                {
-                    auto pubRuns = vr["publishedTimeText"]["runs"];
-                    if (pubRuns.isArray() && pubRuns.size() > 0)
-                        res.publishedText = pubRuns[0]["text"].toString();
-                }
+                // Fecha de publicación relativa ("hace 2 años")
+                res.publishedText = extractYtText(vr["publishedTimeText"]);
 
-                // Reproducciones: texto relativo ("1,2 M de vistas" / "1.2K views").
-                res.viewCount = 0;
-                auto vcText = vr["viewCountText"]["simpleText"].toString();
+                // Reproducciones: viewCountText / shortViewCountText
+                auto vcText = extractYtText(vr["viewCountText"]);
                 if (vcText.isEmpty())
-                {
-                    auto vcRuns = vr["viewCountText"]["runs"];
-                    if (vcRuns.isArray() && vcRuns.size() > 0)
-                        vcText = vcRuns[0]["text"].toString();
-                }
-                if (vcText.isNotEmpty())
-                {
-                    juce::String digits;
-                    for (int d = 0; d < vcText.length(); ++d)
-                    {
-                        const auto ch = vcText[d];
-                        if (juce::CharacterFunctions::isDigit(ch))
-                            digits += ch;
-                        else if (ch == '.' || ch == ',')
-                            digits += '.';
-                        else
-                            break;
-                    }
-                    const auto rest = vcText.toLowerCase();
-                    double mult = 1.0;
-                    if (rest.contains("mil millones") || rest.contains("millardo")
-                        || rest.contains("millard") || rest.contains("billion"))
-                        mult = 1e9;
-                    else if (rest.contains("millones") || rest.contains("million"))
-                        mult = 1e6;
-                    else if (rest.contains("mil") || rest.contains("thousand"))
-                        mult = 1e3;
-                    else if (rest.contains("k"))
-                        mult = 1e3;
-                    else if (rest.contains("m"))
-                        mult = 1e6;
-                    if (digits.isNotEmpty())
-                        res.viewCount = static_cast<int>(digits.getDoubleValue() * mult);
-                }
+                    vcText = extractYtText(vr["shortViewCountText"]);
+                res.viewCount = parseViewCountText(vcText);
 
                 // Thumbnail (always clean 16:9 JPEG)
                 res.thumbnailUrl = "https://i.ytimg.com/vi/" + vidId + "/mqdefault.jpg";
@@ -831,6 +959,42 @@ std::vector<YouTubeSearchResult> YouTubeService::searchPublic(const juce::String
             }
         }
     }
+
+    const auto normQuery = query.toLowerCase().trim();
+    const bool allowLive = normQuery.contains("live") || normQuery.contains("en vivo");
+    const bool allowSetOrMix = normQuery.contains("set") || normQuery.contains("mix")
+                            || normQuery.contains("session") || normQuery.contains("hour");
+    const bool allowDerivatives = normQuery.contains("cover") || normQuery.contains("karaoke")
+                               || normQuery.contains("instrumental") || normQuery.contains("slowed")
+                               || normQuery.contains("nightcore");
+
+    juce::StringArray qTokens;
+    qTokens.addTokens(normQuery, " -_.,/()", "\"");
+    qTokens.removeEmptyStrings();
+
+    std::vector<YouTubeSearchResult> filtered;
+    filtered.reserve(results.size());
+    for (const auto& r : results)
+    {
+        if (!allowSetOrMix && r.durationSeconds < 45)
+            continue; // descarta #shorts
+        if (isNoiseOrShortCandidate(r, allowLive, allowSetOrMix))
+            continue;
+        filtered.push_back(r);
+    }
+
+    if (!filtered.empty())
+        results = std::move(filtered);
+
+    std::stable_sort(results.begin(), results.end(),
+        [&normQuery, &qTokens, allowDerivatives](const YouTubeSearchResult& a, const YouTubeSearchResult& b) {
+            const double sa = scoreYouTubeCandidate(a, {}, normQuery, qTokens, allowDerivatives);
+            const double sb = scoreYouTubeCandidate(b, {}, normQuery, qTokens, allowDerivatives);
+            return sa > sb;
+        });
+
+    if (results.size() > 20)
+        results.resize(20);
 
     return results;
 }
@@ -892,6 +1056,32 @@ YouTubeSearchResult YouTubeService::searchRadioTrack(const juce::String& artist,
         return {};
 
     auto raw = searchPublic(query);
+
+    // Evaluar si ya vino una versión Extended popular; si no, buscar explícitamente Extended.
+    bool hasPopularExtended = false;
+    for (const auto& r : raw)
+    {
+        if (r.durationSeconds >= 120 && r.durationSeconds <= 510
+            && isExtendedDjTitle(r.title.toLowerCase())
+            && r.viewCount >= 5000)
+        {
+            hasPopularExtended = true;
+            break;
+        }
+    }
+
+    if (!hasPopularExtended)
+    {
+        auto extRaw = searchPublic(artist.trim() + " " + title.trim() + " extended");
+        std::unordered_set<juce::String> seenIds;
+        for (const auto& r : raw)
+            if (r.id.isNotEmpty())
+                seenIds.insert(r.id);
+        for (const auto& r : extRaw)
+            if (r.id.isNotEmpty() && seenIds.insert(r.id).second)
+                raw.push_back(r);
+    }
+
     if (raw.empty())
         raw = searchPublic(artist.trim() + " " + title.trim() + " official audio");
     if (raw.empty())
@@ -901,6 +1091,12 @@ YouTubeSearchResult YouTubeService::searchRadioTrack(const juce::String& artist,
     const auto normTitle = title.toLowerCase().trim();
     const bool reqAsksLive = normTitle.contains("live") || normTitle.contains("en vivo");
     const bool reqAsksMix = normTitle.contains("mix") || normTitle.contains("remix") || normTitle.contains("session");
+    const bool reqAsksDerivatives = normTitle.contains("cover") || normTitle.contains("karaoke")
+                                 || normTitle.contains("instrumental") || normTitle.contains("slowed");
+
+    juce::StringArray tokens;
+    tokens.addTokens(normArtist + " " + normTitle, " -_.,/()", "\"");
+    tokens.removeEmptyStrings();
 
     int bestIdx = -1;
     double bestScore = -1e9;
@@ -910,39 +1106,13 @@ YouTubeSearchResult YouTubeService::searchRadioTrack(const juce::String& artist,
         const auto& r = raw[i];
         if (r.id.isEmpty())
             continue;
-        // Duración estricta entre 120 s y 420 s (descarta sets largos, directos y shorts)
-        if (r.durationSeconds < 120 || r.durationSeconds > 420)
+        // Duración DJ razonable: 2:00 a 8:30 min (descarta sets largos >12 min, directos y shorts).
+        if (r.durationSeconds < 120 || r.durationSeconds > 510)
+            continue;
+        if (isNoiseOrShortCandidate(r, reqAsksLive, reqAsksMix))
             continue;
 
-        const auto lt = r.title.toLowerCase();
-        const auto la = r.artist.toLowerCase();
-
-        if (lt.contains("#short") || lt.contains("shorts") || lt.contains("full set")
-            || lt.contains("dj set") || lt.contains("megamix") || lt.contains("1 hour")
-            || lt.contains("2 hours") || lt.contains("reaction") || lt.contains("tutorial"))
-            continue;
-        if (!reqAsksLive && (lt.contains("en vivo") || lt.contains("live at") || lt.contains("live from") || lt.contains("(live)")))
-            continue;
-        if (!reqAsksMix && (lt.contains("mixtape") || lt.contains("enganche") || lt.contains("enganchado")))
-            continue;
-
-        double score = static_cast<double>(25 - std::min<int>(25, static_cast<int>(i)));
-        if (lt.contains("official audio") || lt.contains("audio oficial"))
-            score += 45.0;
-        else if (lt.contains("official video") || lt.contains("video oficial") || lt.contains("official music video"))
-            score += 35.0;
-        if (la.endsWith("- topic"))
-            score += 20.0;
-        if (normArtist.isNotEmpty() && (la.contains(normArtist) || lt.contains(normArtist)))
-            score += 25.0;
-        if (normTitle.isNotEmpty() && lt.contains(normTitle))
-            score += 30.0;
-        if (lt.contains("cover") || lt.contains("karaoke") || lt.contains("instrumental")
-            || lt.contains("slowed") || lt.contains("nightcore") || lt.contains("8d audio"))
-            score -= 35.0;
-        if (r.viewCount > 0)
-            score += std::log10(static_cast<double>(std::max(1, r.viewCount))) * 2.0;
-
+        const double score = scoreYouTubeCandidate(r, normArtist, normTitle, tokens, reqAsksDerivatives);
         if (score > bestScore)
         {
             bestScore = score;

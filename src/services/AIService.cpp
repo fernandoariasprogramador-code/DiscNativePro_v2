@@ -2301,14 +2301,20 @@ juce::String buildRadioPlaylistPrompt(const juce::String& userRequestText,
             "Reglas para el pedido:\n"
             "- TOLERANCIA ORTOGRÁFICA: interpreta y corrige automáticamente nombres de artistas, canciones o géneros mal escritos "
             "(ej: 'daddy yankye' -> 'Daddy Yankee', 'wising' -> 'Wisin', 'carol g' -> 'Karol G', 'regeton' -> 'Reggaeton').\n"
-            "- REPARTO EQUILIBRADO Y HITS: si el pedido menciona varios artistas, reparte las ")
+            "- REPARTO EQUILIBRADO Y ORDEN ESTRICTO:\n"
+            "  1) PRIMERO ordena los temas más escuchados / hits principales y más bailables del pedido.\n"
+            "  2) SEGUNDO ordena por afinidad de BPM cercano (±8-10% respecto al plato activo si hay uno sonando), mismo género/estilo y vibra de pista.\n"
+            "  - Si el pedido menciona varios artistas, reparte las ")
                << juce::String(targetCount)
-               << juce::String::fromUTF8(" canciones de forma equilibrada entre ellos, priorizando sus éxitos más conocidos, escuchados y bailables de pista.\n");
+               << juce::String::fromUTF8(" canciones de forma equilibrada entre ellos.\n"
+            "  - Prioriza temas que habitualmente tienen versiones de pista/club (Extended Mix, Intro/Outro, Club Edit).\n");
     }
     else
     {
         prompt << juce::String::fromUTF8(
-            "MODO RADIO IA (semilla actual): genera una continuación coherente del set actual sin pedido manual.\n");
+            "MODO RADIO IA (semilla actual): genera una continuación coherente del set actual sin pedido manual.\n"
+            "Ordena estrictamente: 1) primero los hits más escuchados compatibles; 2) segundo afinidad de BPM cercano (±8-10%), mismo género y vibra de pista.\n"
+            "Prioriza temas con versiones de club/DJ (Extended Mix, Intro/Outro, Club Edit).\n");
     }
 
     if (seed.title.isNotEmpty() || seed.artist.isNotEmpty() || seed.bpm > 0.0)
@@ -2566,7 +2572,7 @@ void AIService::requestRadioPlaylistAsync(
                     const auto yt = YouTubeService::searchPublic(q + " official audio");
                     for (const auto& r : yt)
                     {
-                        if (r.durationSeconds < 120 || r.durationSeconds > 420)
+                        if (r.durationSeconds < 120 || r.durationSeconds > 510)
                             continue;
                         if (isTrackInRecentHistory(r.title, r.artist, juce::File(), enriched.recentTracks))
                             continue;

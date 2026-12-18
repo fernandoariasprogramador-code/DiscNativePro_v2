@@ -9,6 +9,7 @@
 #include "LibraryComponent.h"
 #include <vector>
 #include <functional>
+#include <unordered_map>
 
 class UsbLibraryView : public juce::Component,
                        public juce::TableListBoxModel,
@@ -31,10 +32,13 @@ public:
     void paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool rowIsSelected) override;
     juce::Component* refreshComponentForCell(int rowNumber, int columnId, bool isRowSelected, juce::Component* existingComponentToUpdate) override;
     void cellDoubleClicked(int rowNumber, int columnId, const juce::MouseEvent&) override;
+    void cellClicked(int rowNumber, int columnId, const juce::MouseEvent& e) override;
     juce::var getDragSourceDescription(const juce::SparseSet<int>& currentlySelectedRows) override;
 
     // Callbacks
     std::function<void(int deckIndex, const juce::File& file)> onLoadTrack;
+    std::function<int()> resolveIdleDeck;
+    std::function<void(const TrackItem& track)> onAddToAutomix;
     std::function<void(const juce::String& folderPath)> onFolderFocusChanged;
 
     void refreshDrives();
@@ -131,6 +135,7 @@ private:
 
     std::vector<TrackItem> allUsbTracks;
     std::vector<TrackItem> filteredUsbTracks;
+    std::unordered_map<juce::String, juce::uint32> recentlyAddedUntilMs;
 
     bool isSyncing { false };
     bool fullDriveScanCompleted { false };

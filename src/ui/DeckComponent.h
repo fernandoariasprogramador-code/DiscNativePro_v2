@@ -255,7 +255,10 @@ private:
     void refreshStemButtons();
     // Tooltip compuesto: refreshTooltips() no lo re-traduce, hay que rebuildarlo.
     void updateStemButtonTooltips();
+    void refreshSaveYoutubeButton();
+    void saveLoadedYouTubeToDisk();
 
+    DjButton saveYoutubeBtn;
     juce::Image coverArtImage;
     DjLookAndFeel djLookAndFeel;
 

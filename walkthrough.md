@@ -1,3 +1,81 @@
+# Walkthrough — Buscador YouTube y Radio IA: Solo Lista + Ranking Extended/Vistas + Caché Bajo Demanda (2026-12-18)
+
+## Objetivo
+Desacoplar la búsqueda/listado de YouTube y Radio IA de las descargas automáticas, mejorar el ranking priorizando éxitos más escuchados (`viewCount`) y versiones **Extended** legítimas con afinidad de BPM/género, restringir la descarga a caché temporal (`cacheOnly = true`) exclusivamente al cargar en plato o enviar a Automix IA, y habilitar la acción explícita **`Guardar en disco`** / **`Save to disk`** con escritura atómica y registro en `LibraryCacheManager`.
+
+## Cambios Realizados
+
+### 1. Cero descargas automáticas al listar o navegar (`YouTubeLibraryView`, `LibraryComponent`, `MainComponent`)
+- [YouTubeLibraryView.h](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.h) y [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp):
+  - Eliminada `downloadRadioResultsToTempCache(...)` tras `performRadioAiSearch(...)`: Radio IA solo lista los resultados (`Título`, `Artista/Canal`, `Género`, `Duración`, `Fecha`).
+  - Eliminado `onPrefetchResult` al navegar con rueda/cursor en `navigateResults(...)`.
+- [LibraryComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.h) / [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) y [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp): eliminado el cableado de prefetch automático de YouTube.
+
+### 2. Ranking inteligente: Más escuchadas primero + Preferencia Extended + Afinidad BPM/Género
+- [AIService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/AIService.cpp):
+  - `buildRadioPlaylistPrompt(...)` instruye al modelo a devolver JSON estricto ordenado primero por hits más escuchados y segundo por afinidad de BPM cercano (`±8–10 %` respecto al plato activo), mismo género y preferencia por temas con versiones club/Extended (*Extended Mix*, *Intro/Outro*, *Club Edit*).
+- [YouTubeService.h](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.h) y [YouTubeService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeService.cpp):
+  - `YouTubeSearchResult::viewCount` ampliado a `int64_t` y parseo unificado de `viewCountText` / `shortViewCountText` (formatos compactos `K`/`M`/`B` y conteos completos con separadores de miles).
+  - `searchPublic()` filtra `#shorts`/ruido/sets largos (>12 min salvo pedido explícito) y ordena por `viewCount` + coincidencia de título/Extended.
+  - `searchRadioTrack()` busca también variante `"extended"` si no vino una versión Extended popular, filtra duración entre `120 s` y `510 s` (2:00–8:30 min), bonifica versiones Extended legítimas con buenas vistas y cae al *Official Audio* / *Official Video* más escuchado cuando no hay Extended popular.
+
+### 3. Caché temporal bajo demanda + Acción explícita `Guardar en disco`
+- [AiMixCellButton.h](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixCellButton.h): estado `Downloading` muestra `Bajando...` / `Downloading...` mientras descarga a caché temporal (`cacheOnly = true`) antes de agregar a `automixQueue`.
+- [YouTubeAudioDownloader.cpp](file:///d:/Nacho%20DEV/DJ/src/services/YouTubeAudioDownloader.cpp): `saveCachedToDownloads(...)` copia atómicamente vía `.part` → rename, registra `CachedTrackMetadata` + `youtubeVideoId` en `LibraryCacheManager` y notifica en Message Thread; [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) escucha también `onTrackSavedToGenreFolder`.
+- **`Guardar en disco` / `Save to disk`** habilitado cuando el tema ya está en caché temporal en:
+  1. [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp) (columna `DISCO`/`DISK` y menú contextual; estado previo `Solo lista` sin caché).
+  2. [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) (`AutomixQueueView::RowItem`: botón compacto de descarga junto a eliminar y menú contextual).
+  3. [DeckComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.h) / [DeckComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.cpp) (botón `Guardar en disco` en cabecera y menú contextual del deck, preservando `loadedVideoId` en modo Audio y al cargar desde caché de Automix).
+
+## Verificación
+- **Compilación Release:** `cmake --build build --config Release --target DiscNativePro autodj_test` → **0 errores y 0 warnings** en los archivos tocados.
+- **Tests (`autodj_test.exe`):** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+- **Relanzamiento Release:** ejecutable `build/DiscNativePro_artefacts/Release/DiscNativePro.exe` levantado en el escritorio y verificado activo.
+
+---
+
+# Walkthrough — Panel Automix en YouTube + Doble Clic Inteligente + Columna `AUTOMIX IA` (2026-12-18)
+
+## Objetivo
+Habilitar el panel lateral de Automix también en la vista de YouTube, enrutar el doble clic de las tres bibliotecas principales (Local, USB y YouTube) hacia el plato detenido respetando `Load Lock`, y reemplazar la columna `CARGAR` (`1`/`2`) por la columna `AUTOMIX IA` (`+ AI MIX`) sin romper `libraryColumnLayout` ni el reciclaje de celdas de `TableListBox`.
+
+## Cambios Realizados
+
+### 1. Panel Automix visible en YouTube
+- [LibraryComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.h) / [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp):
+  - `automixPanelVisible()` ampliado para devolver `true` en `LibraryMode::Local`, `LibraryMode::USB` y `LibraryMode::YouTube` (oculto únicamente en `AIMatch` y `SoundCloud`).
+  - `resized()` en rama `LibraryMode::YouTube` reserva `automixPanelHidden ? 0 : automixPanelWidth` a la derecha para `layoutAutomixPanel(...)` y posiciona el borde arrastrable y pestaña (`placeAutomixEdge(...)`) antes de asignar el ancho restante a `youtubeView`.
+  - `paint()` dibuja la divisoria vertical en `getWidth() - automixPanelWidth` siempre que `automixPanelVisible() && !automixPanelHidden`.
+  - `handleAutomixDropTracks(...)` soporta drops `yt:...` tanto ya cacheados (incluyendo fallback desde Descargas) como no cacheados (descarga asíncrona `cacheOnly = true` e inserción automática en `automixQueue` al completar).
+
+### 2. Doble clic inteligente hacia el plato parado (Local, USB y YouTube)
+- [MainComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.h) / [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp):
+  - Implementado `resolveIdleDeckIndex()` consultando `audioEngine.getDeck(0/1).isPlaying()`, `deck1/2.isPlaying()` (incluyendo reproducción de video YouTube) y estado `isLoaded()`:
+    - Deck 1 parado + Deck 2 sonando → Deck 1 (`0`).
+    - Deck 2 parado + Deck 1 sonando → Deck 2 (`1`).
+    - Ambos parados → plato vacío si solo uno está vacío; Deck 1 (`0`) si ambos están cargados o ambos vacíos.
+    - Ambos reproduciendo → apunta a Deck 1 (`0`) respetando `Load Lock`.
+- [DeckComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.cpp):
+  - `shouldBlockLoad(...)` evalúa `(deck.isPlaying() || isPlaying())` para que `Load Lock` proteja también bandejas reproduciendo video YouTube.
+- [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp), [UsbLibraryView.h](file:///d:/Nacho%20DEV/DJ/src/ui/UsbLibraryView.h) / [UsbLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/UsbLibraryView.cpp), [YouTubeLibraryView.h](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.h) / [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp):
+  - `cellDoubleClicked(...)` en las tres vistas usa el callback `resolveIdleDeck` conectado a `MainComponent::resolveIdleDeckIndex()`.
+  - Añadidas las opciones bilingües `Cargar en Bandeja 1` / `Cargar en Bandeja 2` (`Load on Deck 1` / `Load on Deck 2`) en el menú contextual de clic derecho en Local, USB y YouTube; la navegación/carga MIDI (`browser_load_d1` / `browser_load_d2`) permanece intacta.
+
+### 3. Columna `AUTOMIX IA` (`+ AI MIX`) y protección contra reciclaje
+- [AiMixCellButton.h](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixCellButton.h) y [CMakeLists.txt](file:///d:/Nacho%20DEV/DJ/CMakeLists.txt):
+  - Nuevo componente reutilizable `AiMixCellButton` con estilos `UiPalette::accent`, etiqueta `+ AI MIX`, estados `Idle`, `Downloading` (`...`) y `Added` (`✓` verde ~800 ms), y tooltips bilingües vía `LanguageManager::trUtf8()`.
+- [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) (col ID `10`), [UsbLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/UsbLibraryView.cpp) (col ID `7`), [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp) (col ID `6`):
+  - Eliminados los botones `1`/`2` de carga y renombrada la columna conservando su ID (`notSortable`, ancho por defecto `92` px; `restoreColumnLayout()` acepta `68..120` px para preservar layouts previos).
+  - En `refreshComponentForCell(...)`, `comp->configure(...)` reasigna siempre la clave de pista/video, el estado visual actual (mediante mapa por clave en la vista) y el callback con el `rowNumber` actual.
+  - En Local y USB agrega el `TrackItem` a `automixQueue` hidratando BPM, Key y duración desde caché (`hydrateTrackFromCache`). En YouTube, si está en caché temporal (o Descargas) lo envía al instante; si no, muestra `...`, descarga en segundo plano con `cacheOnly = true` y lo encola automáticamente al finalizar.
+
+## Verificación
+- **Compilación Release:** `cmake --build build --config Release --target DiscNativePro autodj_test` → **0 errores y 0 warnings** en los archivos modificados/nuevos.
+- **Tests (`autodj_test.exe`):** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+- **Relanzamiento Release:** ejecutable `build/DiscNativePro_artefacts/Release/DiscNativePro.exe` levantado y verificado activo.
+
+---
+
 # Walkthrough — Base Limpia `c4f2cc7` + Radio IA Contenida en `YouTubeLibraryView` + `PerfMonitor` (2026-12-18)
 
 ## Objetivo

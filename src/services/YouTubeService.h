@@ -2,6 +2,7 @@
 
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
+#include <cstdint>
 #include <vector>
 #include <functional>
 
@@ -18,8 +19,8 @@ struct YouTubeSearchResult
     // cual; queda vacío si no viene (directos, o la ruta de oembed).
     juce::String publishedText;
     // Reproducciones parseadas del texto relativo ("1,2 M de vistas"); 0 si
-    // el resultado no las expone. La usa la heurística de QRCodeDj.
-    int viewCount { 0 };
+    // el resultado no las expone. La usa la heurística de ranking y QRCodeDj.
+    int64_t viewCount { 0 };
 };
 
 class YouTubeService
@@ -61,8 +62,9 @@ public:
     static std::vector<YouTubeSearchResult> search(const juce::String& query);
     static std::vector<YouTubeSearchResult> searchPublic(const juce::String& query);
 
-    // Busca el mejor tema para Radio IA / Auto-DJ filtrando duración [120s, 420s]
-    // y descartando directos/sets largos/#shorts. Seguro para hilo de fondo.
+    // Busca el mejor tema para Radio IA / Auto-DJ filtrando duración [120s, 510s]
+    // (2:00 a 8:30 min), priorizando versiones Extended populares o Official Audio
+    // con mayor viewCount y descartando directos/sets largos/#shorts. Seguro para hilo de fondo.
     static YouTubeSearchResult searchRadioTrack(const juce::String& artist, const juce::String& title);
 
     // Asynchronous search (triggers onComplete on Message Thread)

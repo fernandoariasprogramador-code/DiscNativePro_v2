@@ -10,6 +10,7 @@
 #include <atomic>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <functional>
 
@@ -17,6 +18,7 @@ struct TrackItem;
 
 class YouTubeLibraryView : public juce::Component,
                            public juce::TableListBoxModel,
+                           public juce::Timer,
                            public LanguageManager::Listener
 {
 public:
@@ -25,6 +27,7 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void timerCallback() override;
     void languageChanged() override;
     void refreshLanguage();
 
@@ -34,6 +37,7 @@ public:
     void paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool rowIsSelected) override;
     juce::Component* refreshComponentForCell(int rowNumber, int columnId, bool isRowSelected, juce::Component* existingComponentToUpdate) override;
     void cellDoubleClicked(int rowNumber, int columnId, const juce::MouseEvent&) override;
+    void cellClicked(int rowNumber, int columnId, const juce::MouseEvent& e) override;
     juce::var getDragSourceDescription(const juce::SparseSet<int>& currentlySelectedRows) override;
 
     void performSearch(const juce::String& query);
@@ -50,14 +54,14 @@ public:
     void loadSelectedToDeck(int deckIndex); // carga el resaltado en el deck.
 
     std::function<void(int deckIndex, const YouTubeSearchResult& video)> onLoadTrack;
-    // P79: prefetch del audio al navegar resultados con la rueda (caché global por videoId).
-    std::function<void(const YouTubeSearchResult&)> onPrefetchResult;
+    std::function<int()> resolveIdleDeck;
     std::function<void()> onOpenSettings;
     std::function<void(const std::vector<TrackItem>&)> onAddTracksToAutomix;
 
 private:
-    void downloadRadioResultsToTempCache(const std::vector<YouTubeSearchResult>& items, uint64_t generation);
     void sendCachedResultsToAutomix();
+    bool saveVideoToDisk(const YouTubeSearchResult& item);
+    TrackItem buildTrackItemFromYouTube(const YouTubeSearchResult& yt, const juce::File& localFile) const;
     juce::String genreForVideo(const juce::String& videoId) const;
 
     juce::Label headerTitle;
@@ -79,6 +83,9 @@ private:
     juce::TableListBox table;
     std::vector<YouTubeSearchResult> searchResults;
     std::unordered_map<juce::String, juce::String> radioGenresByVideoId;
+    std::unordered_set<juce::String> pendingAutomixDownloads;
+    std::unordered_map<juce::String, juce::uint32> recentlyAddedUntilMs;
+    bool hadActiveDownloadsOnTick { false };
     CurrentTrackContext activeTrackCtx;
     int radioTrackCount { 5 };
     uint64_t radioGeneration { 0 };

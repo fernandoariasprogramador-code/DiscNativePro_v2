@@ -49,12 +49,19 @@ DeckComponent::DeckComponent(int deckNum, DeckPlayer& player, AudioEngine& audio
     titleLabel.setText(initialTitle, juce::dontSendNotification);
     titleLabel.setFont(juce::FontOptions(13.5f, juce::Font::bold));
     titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.addMouseListener(this, false);
     addAndMakeVisible(titleLabel);
 
     artistLabel.setText(initialArtist, juce::dontSendNotification);
     artistLabel.setFont(juce::FontOptions(11.0f));
     artistLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
+    artistLabel.addMouseListener(this, false);
     addAndMakeVisible(artistLabel);
+
+    saveYoutubeBtn.setFontSize(9.5f);
+    saveYoutubeBtn.setCornerRadius(3.0f);
+    saveYoutubeBtn.onClick = [this]() { saveLoadedYouTubeToDisk(); };
+    addChildComponent(saveYoutubeBtn);
 
     // Right Header Metadata: Time Remaining, Key Badge, BPM
     timeRemainingLabel.setText("00:00.0", juce::dontSendNotification);
@@ -594,17 +601,76 @@ void DeckComponent::languageChanged()
     // refreshTooltips() solo cambia tooltips de coincidencia exacta; los
     // compuestos hay que reconstruirlos.
     updateStemButtonTooltips();
+    refreshSaveYoutubeButton();
     refreshKeyBadge(true);
     repaint();
+}
+
+void DeckComponent::refreshSaveYoutubeButton()
+{
+    bool shouldShow = false;
+    bool isSaved = false;
+    if (loadedVideoId.isNotEmpty())
+    {
+        isSaved = YouTubeAudioDownloader::getSavedDownloadsFile(loadedVideoId).existsAsFile();
+        const bool isCached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(loadedVideoId).existsAsFile();
+        shouldShow = isSaved || isCached;
+    }
+
+    const bool visibilityChanged = (saveYoutubeBtn.isVisible() != shouldShow);
+    saveYoutubeBtn.setVisible(shouldShow);
+
+    if (shouldShow)
+    {
+        if (isSaved)
+        {
+            saveYoutubeBtn.setEnabled(false);
+            saveYoutubeBtn.setIcon(LucideIcons::IconType::Check, 10.5f);
+            saveYoutubeBtn.setText(LanguageManager::trUtf8("Guardado", "Saved"));
+            saveYoutubeBtn.setCustomColours(juce::Colour::fromRGB(16, 185, 129).withAlpha(0.20f),
+                                            juce::Colour::fromRGB(52, 211, 153),
+                                            juce::Colour::fromRGB(52, 211, 153),
+                                            juce::Colour::fromRGB(16, 185, 129).withAlpha(0.35f));
+            saveYoutubeBtn.setTooltip(LanguageManager::trUtf8("Guardado permanentemente en disco", "Permanently saved to disk"));
+        }
+        else
+        {
+            saveYoutubeBtn.setEnabled(true);
+            saveYoutubeBtn.setIcon(LucideIcons::IconType::Download, 10.5f);
+            saveYoutubeBtn.setText(LanguageManager::trUtf8("Guardar en disco", "Save to disk"));
+            saveYoutubeBtn.setCustomColours(UiPalette::accent.withAlpha(0.20f),
+                                            UiPalette::accentBright,
+                                            UiPalette::accentBright,
+                                            UiPalette::accent.withAlpha(0.45f));
+            saveYoutubeBtn.setTooltip(LanguageManager::trUtf8("Guardar esta pista de caché permanentemente en disco",
+                                                              "Save this cached track permanently to disk"));
+        }
+    }
+
+    if (visibilityChanged)
+        resized();
+}
+
+void DeckComponent::saveLoadedYouTubeToDisk()
+{
+    if (loadedVideoId.isEmpty())
+        return;
+
+    const auto saved = YouTubeAudioDownloader::saveCachedToDownloads(
+        loadedVideoId,
+        videoDisplayTitle.isNotEmpty() ? videoDisplayTitle : titleLabel.getText(),
+        videoDisplayArtist.isNotEmpty() ? videoDisplayArtist : artistLabel.getText());
+    if (saved.existsAsFile())
+        refreshSaveYoutubeButton();
 }
 
 bool DeckComponent::shouldBlockLoad(LoadOrigin origin) const
 {
     // AutoMix siempre carga en la bandeja libre: exento.
-    // Solo se bloquea si la bandeja de audio esta sonando ahora mismo (en pausa se carga).
+    // Solo se bloquea si la bandeja está reproduciendo ahora mismo (audio o video).
     return origin == LoadOrigin::User
         && engine.isLoadLockEnabled()
-        && deck.isPlaying();
+        && (deck.isPlaying() || isPlaying());
 }
 
 void DeckComponent::showLoadLockWarning(std::function<void(DeckComponent&)> forcedLoad)
@@ -660,7 +726,10 @@ bool DeckComponent::loadAudioFileNow(const juce::File& file, LoadOrigin origin)
         videoAudioThroughMixer = false;
         isExtractingAudio = false;
         extractionProgress = 0.0f;
-        loadedVideoId.clear();
+        if (file.getParentDirectory() == YouTubeAudioDownloader::getInstance().getCacheFolder())
+            loadedVideoId = file.getFileNameWithoutExtension();
+        else if (!hybridAudioSwapInProgress)
+            loadedVideoId.clear();
         videoPositionSeconds = 0.0;
         videoDurationSeconds = 0.0;
         videoResyncTick = 0;
@@ -735,6 +804,8 @@ bool DeckComponent::loadAudioFileNow(const juce::File& file, LoadOrigin origin)
         // AutoMix carga con LoadOrigin::Automix: su precarga se queda en pausa.
         if (origin == LoadOrigin::User && !hybridAudioSwapInProgress && engine.isAutoplayOnLoadEnabled())
             deck.play();
+        if (!hybridAudioSwapInProgress)
+            refreshSaveYoutubeButton();
         return true;
     }
 
@@ -1023,10 +1094,14 @@ void DeckComponent::loadYouTubeVideoNow(const YouTubeSearchResult& result, LoadO
         extractionProgress = 0.0f;
         loadAudioFileNow(cachedFile, origin);
 
-        // Keep clean YouTube title & artist
+        // Keep clean YouTube title & artist and preserve loadedVideoId for Save to disk
+        loadedVideoId = result.id;
+        videoDisplayTitle = displayTitle;
+        videoDisplayArtist = displayArtist;
         titleLabel.setText(displayTitle, juce::dontSendNotification);
         artistLabel.setText(displayArtist, juce::dontSendNotification);
         jogWheel.setTrackInfo(displayTitle, deck.getBpm(), accent);
+        refreshSaveYoutubeButton();
 
         // Asynchronously load thumbnail if not yet in memory
         auto thumb = ThumbnailCache::getInstance().getThumbnail(result.id, result.thumbnailUrl,
@@ -1104,9 +1179,13 @@ void DeckComponent::loadYouTubeVideoNow(const YouTubeSearchResult& result, LoadO
             if (success && file.existsAsFile())
             {
                 safe->loadAudioFileNow(file, origin);
+                safe->loadedVideoId = vid;
+                safe->videoDisplayTitle = displayTitle;
+                safe->videoDisplayArtist = displayArtist;
                 safe->titleLabel.setText(displayTitle, juce::dontSendNotification);
                 safe->artistLabel.setText(displayArtist, juce::dontSendNotification);
                 safe->jogWheel.setTrackInfo(displayTitle, safe->deck.getBpm(), safe->accent);
+                safe->refreshSaveYoutubeButton();
 
                 auto img = ThumbnailCache::getInstance().getThumbnail(vid, "");
                 if (img.isValid())
@@ -1176,6 +1255,7 @@ void DeckComponent::loadHybridAudio(const juce::File& file, LoadOrigin origin)
     const bool loaded = loadAudioFileNow(file, origin);
     hybridAudioSwapInProgress = false;
     restoreHybridVideoUi(videoId, videoDisplayTitle, videoDisplayArtist, videoDurationSeconds, videoDurationText);
+    refreshSaveYoutubeButton();
     videoPositionSeconds = resumeAt;
 
     deck.pause();
@@ -1930,6 +2010,28 @@ void DeckComponent::refreshKeyBadge(bool force)
 
 void DeckComponent::mouseDown(const juce::MouseEvent& e)
 {
+    if (e.mods.isPopupMenu()
+        && (e.eventComponent == this || e.eventComponent == &titleLabel || e.eventComponent == &artistLabel)
+        && loadedVideoId.isNotEmpty())
+    {
+        const bool isSaved = YouTubeAudioDownloader::getSavedDownloadsFile(loadedVideoId).existsAsFile();
+        const bool isCached = YouTubeAudioDownloader::getInstance().getCachedAudioFile(loadedVideoId).existsAsFile();
+        if (isSaved || isCached)
+        {
+            juce::PopupMenu menu;
+            menu.addItem(1,
+                         isSaved ? LanguageManager::trUtf8("Guardado en disco", "Saved to disk")
+                                 : LanguageManager::trUtf8("Guardar en disco", "Save to disk"),
+                         !isSaved, false);
+            menu.showMenuAsync(juce::PopupMenu::Options().withMousePosition(),
+                [safe = juce::Component::SafePointer<DeckComponent>(this)](int result) {
+                    if (safe != nullptr && result == 1)
+                        safe->saveLoadedYouTubeToDisk();
+                });
+            return;
+        }
+    }
+
     if (e.eventComponent == &keyShiftLabel)
     {
         deck.setKeyShiftSemitones(0);
@@ -2315,6 +2417,8 @@ void DeckComponent::resized()
     bpmLabel.setBounds(rightMeta.removeFromRight(46));
     keyBadge.setBounds(rightMeta.removeFromRight(68).reduced(2, 9));
     timeRemainingLabel.setBounds(rightMeta);
+    if (saveYoutubeBtn.isVisible())
+        saveYoutubeBtn.setBounds(headerArea.removeFromRight(112).reduced(2, 10));
     titleLabel.setBounds(headerArea.removeFromTop(22));
     artistLabel.setBounds(headerArea);
     area.removeFromTop(6);

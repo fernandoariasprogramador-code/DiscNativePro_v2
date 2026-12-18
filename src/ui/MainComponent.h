@@ -120,6 +120,7 @@ private:
     juce::StringArray getRecentSessionTrackLabels(const juce::String& excludeSignature = {}) const;
 
     void toggleSamplerPanel(); // P78: alterna el panel de samplers (top bar + MIDI)
+    int resolveIdleDeckIndex();
     void updateAudioOutputForController(); // P82: salida de audio según controladora MIDI conectada
     void startAutomix(const std::vector<TrackItem>& tracks,
                       const std::vector<AutomixTransitionRecipe>& recipes = {});

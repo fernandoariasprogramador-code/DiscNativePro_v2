@@ -407,6 +407,9 @@ MainComponent::MainComponent()
     };
 
     // Connect Library load to Decks
+    library.resolveIdleDeck = [this]() {
+        return resolveIdleDeckIndex();
+    };
     library.onLoadTrack = [this](int deckIndex, const juce::File& file) {
         if (deckIndex == 0)
             deck1.loadAudioFile(file);
@@ -478,11 +481,6 @@ MainComponent::MainComponent()
             deck2.loadYouTubeVideo(video);
         // P78: re-enfocar el buscador tras cada carga para la siguiente búsqueda.
         library.refocusYouTubeSearch();
-    };
-
-    // P79: el caché es global por videoId, así que prefetchear con un deck alcanza para ambos.
-    library.onPrefetchYouTubeTrack = [this](const YouTubeSearchResult& video) {
-        deck1.prefetchYouTubeAudio(video);
     };
 
     library.onStartAutomix = [this](const std::vector<TrackItem>& tracks) {
@@ -1286,6 +1284,30 @@ void MainComponent::stopAutomix()
     library.setAutomixRunning(false);
     library.setAutomixPlayingIndex(-1);
     library.clearAutomixQueue();
+}
+
+int MainComponent::resolveIdleDeckIndex()
+{
+    const bool d1Playing = audioEngine.getDeck(0).isPlaying() || deck1.isPlaying();
+    const bool d2Playing = audioEngine.getDeck(1).isPlaying() || deck2.isPlaying();
+
+    if (!d1Playing && d2Playing)
+        return 0;
+
+    if (d1Playing && !d2Playing)
+        return 1;
+
+    if (!d1Playing && !d2Playing)
+    {
+        const bool d1Loaded = audioEngine.getDeck(0).isLoaded() || deck1.isLoaded();
+        const bool d2Loaded = audioEngine.getDeck(1).isLoaded() || deck2.isLoaded();
+        if (d1Loaded && !d2Loaded)
+            return 1;
+        return 0;
+    }
+
+    // Ambos reproduciendo: apunta a Deck 1 para respetar Load Lock.
+    return 0;
 }
 
 juce::String MainComponent::buildSessionTrackSignature(const juce::String& title,

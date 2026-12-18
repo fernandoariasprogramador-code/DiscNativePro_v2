@@ -672,11 +672,37 @@ juce::File YouTubeAudioDownloader::saveCachedToDownloads(const juce::String& vid
     if (cached.copyFileTo(tmp) && tmp.getSize() == cached.getSize() && tmp.moveFileTo(persistent)
         && persistent.existsAsFile() && persistent.getSize() > 10000)
     {
-        // P95: sin este aviso la pista queda en disco pero invisible en la
-        // biblioteca hasta reiniciar. Se llama desde el hilo de mensajes.
-        auto& notify = getInstance().onTrackSavedToDownloads;
-        if (notify)
-            notify(persistent, videoId, title, artist);
+        CachedTrackMetadata meta;
+        LibraryCacheManager::getInstance().getTrack(cached, meta);
+        if (title.isNotEmpty())
+            meta.title = title;
+        else if (meta.title.isEmpty())
+            meta.title = safeTitle;
+        if (artist.isNotEmpty())
+            meta.artist = artist;
+        else if (meta.artist.isEmpty())
+            meta.artist = "YouTube";
+        meta.youtubeVideoId = videoId;
+        meta.lastModifiedTime = persistent.getLastModificationTime().toMilliseconds();
+        meta.fileSizeBytes = persistent.getSize();
+        LibraryCacheManager::getInstance().storeTrack(persistent, meta, true);
+
+        const auto savedTitle = meta.title;
+        const auto savedArtist = meta.artist;
+        auto dispatch = [persistent, videoId, savedTitle, savedArtist]() {
+            auto& notify = getInstance().onTrackSavedToDownloads;
+            if (notify)
+                notify(persistent, videoId, savedTitle, savedArtist);
+        };
+        if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
+            && juce::MessageManager::getInstanceWithoutCreating()->isThisTheMessageThread())
+        {
+            dispatch();
+        }
+        else
+        {
+            juce::MessageManager::callAsync(dispatch);
+        }
         return persistent;
     }
 
