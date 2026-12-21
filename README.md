@@ -1,277 +1,169 @@
+<div align="center">
+
+<img src="assets/icon-256.png" width="96" alt="DiscNativePro Logo" />
+
 # DiscNativePro
 
-**DiscNativePro** es una aplicación de DJ nativa de alto rendimiento para **macOS**, **Windows** y **Linux**, construida en **C++20** y **JUCE 8**. Diseñada con una arquitectura de audio de latencia ultrabaja, interfaz oscura profesional inspirada en el estándar de la industria (estilo Pioneer Rekordbox / djay Pro) e integración nativa de streaming y mezcla de video de YouTube.
+**Cabina DJ Nativa Multiplataforma en C++20 & JUCE 8**  
+*Audio de latencia ultrabaja · Ondas HD de 1 px (RGB Mezclado) · Stems con IA local (HIHAT / MELO / KICK + VOCALS) · Video DJ híbrido con YouTube*
+
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)
+![JUCE](https://img.shields.io/badge/JUCE-8.0.6-FF6B4A?style=for-the-badge)
+![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-Stems_IA-00A4EF?style=for-the-badge)
+![Platforms](https://img.shields.io/badge/macOS_%7C_Windows_%7C_Linux-x64_%2F_arm64-1F2937?style=for-the-badge)
+
+[**Descargar Windows (Actions)**](#-descargar-para-windows-x64) · [**Releases Oficiales**](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/releases/latest) · [**Novedades Recientes**](#-lo-nuevo-y-destacado) · [**Compilar desde Código**](#%EF%B8%8F-compilación-por-plataforma) · [**Manual de Usuario**](docs/manual_usuario.md)
+
+</div>
 
 ---
 
-## Descargar Última Compilación de Windows (x64)
-
-- **Compilación automática más reciente (GitHub Actions — `main`)**:
-  1. Abre **[Build Windows Release (x64)](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/actions/workflows/build-windows.yml)** y entra a la última ejecución exitosa (marca verde ✓).
-  2. En la parte inferior (**Artifacts**), descarga **`DiscNativePro-Windows-x64` (`DiscNativePro-Windows-x64.zip`)**.
-  3. Descomprime el `.zip` completo en una carpeta propia y ejecuta **`DiscNativePro.exe`**.
-- **Versiones empaquetadas (Releases / Instalador)**:
-  - Consulta **[Releases](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/releases/latest)** para descargar el instalador **`DiscNativePro-Windows-x64-Setup.exe`** o el paquete **`DiscNativePro-Windows-x64.msix`** (incluyen ambos modelos de Stems en `models/`).
-
-> **Importante en Windows (DLLs requeridas):** `DiscNativePro.exe` debe conservar en la misma carpeta **`WebView2Loader.dll`**, **`onnxruntime.dll`** y **`onnxruntime_providers_shared.dll`** (si mueves solo el `.exe`, Windows arrojará error `0xc0000135` / `0xc000007b`). En sistemas Windows 11 con *Smart App Control* estricto, los binarios compilados sin firma EV pueden requerir desbloquear el `.zip` antes de extraer (*Propiedades → Desbloquear*).
+**DiscNativePro** es una consola de DJ nativa construida desde cero en **C++20** y **JUCE 8** con arquitectura de audio libre de bloqueos y asignaciones en tiempo real. Combina una interfaz oscura optimizada para visibilidad en cabina (modos **2 Bandejas**, **Modo Ondas** y consola **DDJ-200**), separación de **Stems por IA local**, mezcla autónoma **AutoMix IA** y reproductor de **video DJ con YouTube**.
 
 ---
 
-## Características Principales
+## 📦 Descargar para Windows (x64)
 
-- **Arquitectura de Doble Bandeja (Dual Deck)**:
-  - Formas de onda duales optimizadas: visualización horizontal desplazable (*scrolling waveform*) por caché de *tiles* HiDPI con silueta continua en 3 capas (envolvente exterior, cuerpo RMS y **resalte de golpes graves `< 145 Hz`**), franja central de *beat ticks* opuestos para empatar *downbeats*, desplazamiento subpíxel, resolución de **24.000 picos** y vista general (*overview waveform*) con *max-pooling* por píxel y caché de pista completa.
-  - Jog wheels interactivos y consola **DDJ-200** con giro fluido a **60 FPS** (*phase-locked* al audio + caché HiDPI offscreen), display OLED central ampliado (título, artista y BPM), simulación de vinilo, scratch y pitch bend.
-  - Detección precisa de BPM y beat grid en tiempo real.
-  - Hot Cues, loops automáticos cuantizados y sincronización inteligente (Sync).
-  - Desde **v1.6.0**: **8 hot cues con color por pista**, **Magic Cues** (preset automático de cues desde la estructura de la pista), **Phrase Loop/Jump** («SEC» / «JMP») sobre **secciones estimadas** (intro, verso, drop, outro…), badge KEY con la tonalidad del tramo («Δ» cuando difiere de la clave dominante) y cola de **acciones programadas**: Cmd/Ctrl+clic en una sección para saltar, Shift+clic en un stem para cambiarlo en el borde de sección y Shift+clic en PLAY para el relevo entre decks.
-  - Región de loop marcada en la onda central y el overview; pitch bend momentáneo (+/−) mientras se mantiene apretado; rango de pitch por defecto ±10 %.
-  - **Modo Ondas** (waves de precisión): dos formas de onda panorámicas conmutables desde la barra superior, con beat grid real por pista y numeración `compás.beat`, zoom compartido con la rueda, arrastre relativo que no salta la aguja y medidor de fase entre bandejas. Desde **v1.6.0** la franja del deck es más alta para que la fila **KEY / BEAT GRID** quede siempre legible.
-  - **Sampler de 8 pads** con loop por pad **sincronizado al beat grid de su bandeja** (pads 1–4 → Deck 1, 5–8 → Deck 2) y repetición elegible cada 1/2, 1, 2 o 4 beats.
+| Canal | Qué incluye | Enlace |
+| :--- | :--- | :--- |
+| **Compilación automática (`main`)** | `DiscNativePro.exe` + DLLs + **`models/` (2-stem 33 MB y 4-stem 171 MB)** en un `.zip` portátil | [**Build Windows Release (x64)**](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/actions/workflows/build-windows.yml) |
+| **Instaladores oficiales (`v*`)** | `DiscNativePro-Windows-x64-Setup.exe` / `.msix` / macOS `.dmg` / Linux `.AppImage` | [**GitHub Releases**](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/releases/latest) |
 
-- **Motor de Audio de Grado Profesional**:
-  - Ecualizador de 3 bandas (High, Mid, Low) con respuesta suave y curvas Kill.
-  - Filtros dedicados bipolar (Low-Pass / High-Pass) por canal; desde **v1.6.0** el filtro puede enlazarse como **macro de efectos** en cada slot FX (botón «FILT» con profundidad).
-  - Faders de volumen de canal y crossfader central con curvas configurables (Smooth / Scratch) y selector dedicado **Curva Crossfader Automix** (**`Smooth`** / **`Club`** / **`Cut`**).
-  - **Panel `AI MIX` en vivo** (intercambiable en el centro del mezclador manteniendo visibles `MASTER`, `PHONES`, faders y crossfader): ventana de mezcla ajustable en caliente (`20 %–95 %`), loop de 4 tiempos sobre graves limpios (`BASE 4B`), *Smart Bass-Swap* sincronizado al *downbeat* central, *Phase Lock* continuo sobre el plato entrante y disparo inmediato (`MEZCLAR YA`).
-  - Monitoreo independiente de auriculares (*Cue/Phones*) con balance Master/Cue.
-  - Grabación en vivo sin pérdidas (*Lossless Audio Recorder*).
-  - Drivers de baja latencia nativos: **CoreAudio** en macOS y **WASAPI / ASIO** en Windows.
+### Pasos rápidos en Windows
+1. Entra al último workflow verde de **[Build Windows Release (x64)](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/actions/workflows/build-windows.yml)** y baja el artefacto **`DiscNativePro-Windows-x64`**.
+2. Extrae **todo el contenido del `.zip`** en una carpeta propia (no muevas el `.exe` suelto).
+3. Ejecuta **`DiscNativePro.exe`**.
 
-- **Stems (separación de pistas con IA local)**:
-  - **Modo Rápido (2 stems)**: voz e instrumental separados al vuelo **desde que pulsás STEMS** (no al cargar la pista), arrancando en la posición de la aguja, con caché por archivo.
-  - **Modo Completo (4 stems)**: VOC/DRM/BAS/OTH precalculados en background, con encolado de carpetas enteras y precálculo de biblioteca.
-  - Botón ON/OFF por stem y uno general; estado visible en la biblioteca y en Ajustes.
-  - Desde **v1.6.1**: apagar STEMS corta la separación y libera su memoria, y los dos motores de ONNX Runtime corren sin *spinning* de hilos — una pista cargada y en pausa deja de consumir medio núcleo y ~170 MB por bandeja. En Windows y Linux la caché de stems se reubicó a `%APPDATA%\DiscNativePro\` y `~/.config/DiscNativePro/`, con migración automática de lo ya separado.
-  - Desde **v1.5.0**, todos los instaladores y paquetes oficiales incluyen **ambos modelos**: 2-stem (33 MB) y 4-stem (171 MB). Los dos modos funcionan **sin internet**; el Completo requiere precalcular cada pista. Las descargas de **Ajustes → General → Stems** quedan como recuperación para instalaciones incompletas o builds propias.
-
-- **Integración de Video DJ con YouTube**:
-  - Buscador público de alta velocidad (0.2 ms) con miniaturas panorámicas 16:9 y soporte para YouTube API v3.
-  - Carga directa de canciones y sets a las bandejas mediante drag & drop o botones dedicados.
-  - Reproductores nativos embebidos acelerados por hardware (**WebKit** en macOS y **Microsoft Edge WebView2** en Windows) con sincronización de audio, fader de volumen y mezcla de video con el crossfader central.
-  - **Modo video híbrido**: la imagen del navegador va muda y el audio entra por la bandeja, así que CUE, preescucha, faders, hotcues y loops siguen funcionando sobre el video; la imagen se re-sincroniza sola si se desfasa. Desde **v1.5.1** el traspaso video→mixer es de **una sola fuente**: el video se silencia antes de que suene la bandeja, sin audio duplicado ni eco al terminar la descarga.
-  - Flujo **sin mouse**: al entrar a YouTube el buscador toma el foco y la perilla de la controladora busca, recorre los resultados y carga en la bandeja elegida.
-
-- **Pedidos del público (QRCodeDj)**:
-  - Desde **v1.6.0**, los invitados del evento piden canciones desde la web de QRCodeDj y la app las procesa sola: reclama el pedido, busca en YouTube, descarga el audio y lo deja en **Biblioteca → Descargas**, en la playlist **"Pedidos QRCodeDj"** y en la **cola de Automix**.
-  - Notificación flotante con **"Descargando N %"** y panel **"Últimos pedidos"** con historial de la sesión; cada estado se reporta de vuelta a la web. Se configura en **Ajustes → QRCodeDj** con el token del evento (guardado en el llavero del sistema).
-
-- **Biblioteca y Gestión de Archivos**:
-  - Árbol jerárquico de carpetas con navegación de subdirectorios del sistema de archivos.
-  - Soporte de metadatos, duración, BPM y tonalidad musical en notación Camelot.
-  - Desde **v1.5.2**, al terminar el análisis de una bandeja, el BPM base se actualiza también en la biblioteca y en la cola Automix, sin guardar los cambios de pitch como BPM original.
-  - Editor de BPM / beat grid por clic derecho, con audición por preview sin necesidad de cargar la pista a una bandeja.
-  - Ordenamiento por cualquier columna (texto natural, BPM/duración numéricos, KEY en Camelot) y **valoración por estrellas** (0–5) guardada por archivo. Desde **v1.6.0**, columna **ESTRUCTURA** (firma de secciones con icono de color, análisis en segundo plano) y selector **«COLUMNAS»** para mostrar u ocultar columnas.
-  - **Biblioteca USB**: árbol jerárquico de discos y carpetas, sidebar arrastrable y persistido, orden por columnas y navegación/carga completa desde la controladora.
-  - **Automix y AutoMix IA**: cola reordenable por arrastre o armada desde la carpeta activa (con confirmación de subcarpetas y gate de análisis DSP previo), priorización estricta por nivel de BPM real (`×1` antes que `×2`/`÷2`), mezcla por mitad del tema (~40 %) o completo desde Ajustes, marca **`AI MIX`** arrastrable y zoom `1x/2x/4x` en `OverviewWaveform`, y caché portable `.DiscNativePro/analysis_cache.json` para discos/USB.
-  - Menú contextual para **eliminar archivos del disco** y borrado de la caché temporal de YouTube (tope de 500 MB, se limpia al cerrar).
-  - **Descargas de YouTube**: el botón Descargar distingue **Listo** (caché temporal) de **Guardado** (en disco) y desde **v1.5.1** la pista entra al instante en **Biblioteca → Descargas**, sin reiniciar. La carpeta por defecto es `~/Music/DiscNativePro/Downloads` y se cambia en **Ajustes → General**.
-  - Generador procedural de carátulas para pistas sin arte de tapa.
-
-- **Soporte MIDI y Rendimiento**:
-  - Detección y mapeo MIDI plug-and-play con perfiles por controladora (Pioneer DDJ, Denon MC, genérica), autodetectados o manuales.
-  - Detección de conflictos de mapeo con contador ⚠ y diálogo Reemplazar / Cancelar al aprender.
-  - Importación de presets de la comunidad Mixxx y mappings de VirtualDJ.
-  - Acciones para el sampler (alternar panel y 8 pads), navegación de biblioteca (local, YouTube y USB) y categoría **Stems** con los 10 ON/OFF aprendibles.
-  - **Capa Shift genérica** (v1.6.0): cada acción vive en la capa normal o en la Shift (prefijo «⇧ »); los hot cues 5–8 vienen de fábrica en Shift y MIDI Learn distingue si SHIFT está apretado.
-  - **Pioneer DDJ-SB2**: crossfader de 14 bits (CC31+CC63) sin saltos en la UI, CUE post-fader y scrub con el jog sin que la pista arranque. Desde **v1.5.2**, HEADPHONES MIX se interpreta como un solo control de 14 bits (CC5+CC37) para mezclar CUE/MASTER, sin alterar PHONES; LEVEL es volumen de hardware. Corregido el mensaje de apagado de los LEDs CUE y la restauración de mappings personalizados.
-  - Medidor de uso de memoria RAM en tiempo real en la barra superior.
-  - Selector de dispositivos de audio y configuración de frecuencias de muestreo / tamaño de búfer.
-
-- **Interfaz y Usabilidad**:
-  - Tipografía unificada embebida (Sora + JetBrains Mono), idéntica en macOS, Windows y Linux.
-  - Tooltips bilingües (ES/EN) en los controles, con cambio de idioma en caliente sin reiniciar.
-  - Buscador de Ajustes con salto a la pestaña y resaltado de la opción.
-  - Marquesina para títulos y artistas largos en los decks.
-  - Opcional: la salida de audio **sigue a la controladora conectada** (toma su placa al enchufarla y vuelve al dispositivo anterior al desconectarla).
-
-- **Actualizaciones**:
-  - Desde **v1.5.2**, aviso no bloqueante en la esquina inferior derecha solo si existe una versión superior a la ejecutada, en lugar del botón ACTUALIZAR de la barra. Permite **Descargar**, **Recordar más tarde** o cerrar; incluye progreso y reintento, en español e inglés.
-  - La descarga rechaza operaciones simultáneas y comprueba HTTP, errores de transferencia/escritura y tamaño antes de usar el instalador; elimina archivos incompletos.
-  - Windows (Setup.exe) prepara el instalador para el reinicio; Linux portable mantiene el auto-reemplazo con backup. En macOS, el aviso descarga/abre el paquete y, desde **v1.5.3**, **Ajustes → Versión → Buscar actualizaciones** valida el feed firmado de Sparkle (EdDSA) e instala la actualización desde la app. Las versiones 1.5.2 y anteriores no incluyen la clave pública: deben actualizarse una vez a mano.
-  - Microsoft Store y .deb quedan fuera del aviso y del updater interno; se actualizan por su canal de distribución.
+> [!IMPORTANT]
+> **Archivos obligatorios junto al ejecutable:** `DiscNativePro.exe` enlaza `onnxruntime.lib` al iniciar y busca los modelos locales en `models/`. Conserva en la misma carpeta **`WebView2Loader.dll`**, **`onnxruntime.dll`**, **`onnxruntime_providers_shared.dll`** y **`models/`** (`uvr_mdxnet_voc_ft_fp16.onnx` + `htdemucs_fp32.onnx`), de lo contrario Windows arrojará `0xc0000135` / `0xc000007b` o deshabilitará Stems. En Windows 11 con *Smart App Control*, desbloquea el `.zip` (*Propiedades → Desbloquear*) antes de extraer.
 
 ---
 
-## Requisitos del Sistema
+## ✨ Lo Nuevo y Destacado
 
-### macOS
-- **Sistema Operativo**: macOS 13.3 (Ventura) o superior (optimizado nativamente para Apple Silicon M1/M2/M3/M4 e Intel x86_64). El motor de IA embebido (ONNX Runtime) exige 13.3 como mínimo.
-- **Compilador**: Clang con soporte C++20 (Xcode Command Line Tools).
-- **CMake**: Versión 3.22 o superior.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-### Windows
-- **Sistema Operativo**: Windows 10 u 11 (64-bit).
-- **Compilador**: Visual Studio 2022 (MSVC v143+ con carga de trabajo *"Desarrollo para el escritorio con C++"*).
-- **CMake**: Versión 3.22 o superior.
-- **WebView2**: Microsoft Edge WebView2 Runtime (incluido por defecto en Windows 10 y 11).
+### 🎛️ Perillas Stems EQ & VOCALS (estilo VirtualDJ)
+- Selectores **`▼`** independientes en cada canal de **CH 1 / CH 2** y **DDJ-200** (`settings.json`: `mixer.eqStemMode*`, `mixer.filterVocalMode*`).
+- **Bloque EQ ↔ Stems (`HIHAT / MELO / KICK`):** crossover Butterworth de 2.º orden complementario a **`220 Hz`** (`drumsLow + drumsHigh == drums`), auto-encolado 4-stem con badge `SEP...` y adjuntado al vuelo.
+- **Perilla FILTER/CFX ↔ `VOCALS`:** balance bipolar *Instrumental ↔ Normal ↔ A capella* funcionando en vivo tanto en **2-stem** como en **4-stem**.
+- **DSP sin clics:** rampas por muestra (`LinearSmoothedValue` 18 ms en ganancias `0.0..1.5` y crossfade 15 ms original ↔ stems).
 
-### Linux
-- **Sistema Operativo**: Ubuntu 22.04 / 24.04, Debian 12, Fedora o similar (x64).
-- **Compilador**: GCC 11+ o Clang 14+ con soporte C++20.
-- **CMake**: Versión 3.22 o superior.
-- **Librerías de Audio & Gráficos**: ALSA (`libasound2-dev`), X11, WebKitGTK (`libwebkit2gtk-4.1-dev`), OpenGL.
-- **Reproducción de vídeo de YouTube**: WebKitGTK **y** los plugins de GStreamer (`gstreamer1.0-gl`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`). Sin ellos el audio de YouTube puede sonar pero la imagen queda en blanco.
+</td>
+<td width="50%" valign="top">
+
+### 🌊 Ondas HD 1 px + RGB Mezclado (VirtualDJ)
+- Extracción en segunda etapa proporcional a la duración (**~150 pts/s**, `8.000` a `90.000` puntos) preservando picos reales por banda (`low`, `mid`, `high`).
+- Renderizado alineado a píxel de **`1 px`** con *max-pooling* en `ScrollingWaveform` y `VerticalWaveform` a 30/60 FPS configurables.
+- **Modo Color RGB Mezclado (VirtualDJ):** mezcla aditiva configurable por bandeja desde **Ajustes → Diseño** (graves en rojo/rosa, medios en verde/amarillo, agudos en azul/cian y golpes plenos hacia blanco).
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 🥁 Indicadores de Compás y Fraseo Concéntrico
+- **`BeatBarKeeper`:** 2 filas de 4 cápsulas (`Deck 1` azul acero / `Deck 2` terracota) sincronizadas al beatgrid real con *downbeat* destacado y repintado cero en reposo.
+- **`PhraseRingComponent`:** doble anillo concéntrico de fase `8 / 16 / 32` tiempos con detección **`AUTO`** según estructura/BPM del Deck Master y cambio en 1 clic (`AUTO → 8 → 16 → 32`, persistido en `ui.phraseRingMode`).
+
+</td>
+<td width="50%" valign="top">
+
+### 🤖 Motor Stems con IA Local y Blindaje
+- **Modo Rápido (`uvr_mdxnet_voc_ft_fp16.onnx`, 33 MB):** 2-stem en streaming adelantado al cursor con DirectML/CoreML.
+- **Modo Completo (`htdemucs_fp32.onnx`, 171 MB):** 4-stem (`VOC/DRM/BAS/OTH`) en background con DirectML (fallback automático a CPU en Windows si el grafo DML falla en `CreateSession`).
+- Descarga de modelos desde Ajustes con confirmación previa y porcentaje de progreso en vivo.
+
+</td>
+</tr>
+</table>
 
 ---
 
-## Compilación y Ejecución en macOS
+## 🧩 Características Principales
+
+### 🎧 Doble Bandeja, Vistas y Performance
+- **3 layouts de cabina:** vista clásica **2 Bandejas**, vista panorámica **Modo Ondas** (con fila `KEY / BEAT GRID` protegida hasta en `1280×720`) y consola integrada **Pioneer DDJ-200** con giro a 60 FPS (*phase-locked* + caché HiDPI offscreen) y OLED central.
+- **Estructura musical y cues (`v1.6.0+`):** análisis de secciones (`intro`, `verso`, `drop`, `outro`...), **8 hot cues con color**, **Magic Cues**, **Phrase Loop/Jump** (`SEC` / `JMP`), tonalidad por tramo (`Δ` respecto a la dominante) y cola de **acciones programadas** (`Ctrl/Cmd+clic` en sección, `Shift+clic` en stems o relevo en PLAY).
+- **Sampler de 8 pads:** disparo instantáneo o loop sincronizado al beatgrid del Deck 1 (pads 1–4) y Deck 2 (pads 5–8) en 1/2, 1, 2 o 4 beats.
+
+### 🔊 Motor de Audio Profesional y AI Mix
+- **Mixer en tiempo real RT-safe:** EQ 3 bandas IIR con curvas Kill, filtro bipolar Color LPF/HPF enlazable como macro por slot de FX (`FILT`), curvas de crossfader (`Smooth` / `Scratch` y `Smooth / Club / Cut` en Automix) y grabador lossless en vivo.
+- **Panel `AI MIX` en vivo:** ventana de mezcla ajustable (`20 %–95 %`), enganche automático de loop de graves (`BASE 4B`), *Smart Bass-Swap* en el *downbeat* central, *Phase Lock* continuo sobre el plato entrante y disparo inmediato (`MEZCLAR YA`).
+- **Drivers nativos de baja latencia:** **CoreAudio** (macOS), **WASAPI / ASIO** (Windows) y **ALSA / JACK** (Linux).
+
+### 📺 YouTube Video DJ Híbrido y QRCodeDj
+- **Buscador rápido sin mouse:** navega resultados, previsualiza o carga en bandeja desde la controladora; el video entra por **WebView2** (Windows), **WebKit** (macOS) o **WebKitGTK** (Linux).
+- **Modo video híbrido de fuente única:** la imagen corre en el navegador mientras el audio procesado pasa por la bandeja (EQ, filtro, hot cues, loops y preescucha CUE activos) con resincronización automática.
+- **Pedidos del público (`QRCodeDj`):** reclama pedidos de la web, descarga vía YouTube y los encola en **Biblioteca → Descargas**, playlist **"Pedidos QRCodeDj"** y cola **Automix** con progreso flotante.
+
+### 📚 Biblioteca Local, USB Portable, Automix y MIDI
+- **Caché portable multi-PC:** metadatos y análisis estructurales en `.DiscNativePro/analysis_cache.json` dentro de discos/USB externos; editor de BPM/beatgrid por clic derecho sobre `previewDeck` y generador procedural de carátulas.
+- **Automix IA:** cola reordenable, verificación DSP previa al disparo, priorización estricta de tempo natural (`×1` antes que `×2`/`÷2`) y caché de YouTube con limpieza al cierre (tope 500 MB) + acción explícita `Guardar en disco`.
+- **MIDI plug-and-play:** perfiles autodetectados (**Pioneer DDJ-SB2** con crossfader/headphones 14-bit, **DDJ-200**, **Denon MC**, genérico), capa **Shift** genérica, detección de conflictos e importación de presets de **Mixxx** y **VirtualDJ**.
+- **Interfaz unificada e intuitiva:** fuentes embebidas **Sora** + **JetBrains Mono**, idioma intercambiable **ES/EN** en caliente con tooltips completos, monitor `PERF` de CPU/RAM en vivo y auto-actualizador (Sparkle EdDSA en macOS / Setup en Windows / AppImage en Linux).
+
+---
+
+## 🛠️ Compilación por Plataforma
+
+<details>
+<summary><b>Windows (x64) — Visual Studio 2022+ & WebView2</b></summary>
+
+**Requisitos:** Windows 10/11 x64, MSVC v143+ (*Desarrollo para el escritorio con C++*), CMake ≥ 3.22 y NuGet CLI.
+
+```powershell
+# 1. Clonar el repositorio
+git clone https://github.com/fernandoariasprogramador-code/DiscNativePro_v2.git
+cd DiscNativePro_v2
+
+# 2. Instalar Microsoft WebView2 SDK
+nuget install Microsoft.Web.WebView2 -Version 1.0.2903.40 -OutputDirectory packages
+
+# 3. Configurar y compilar en Release
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DJUCE_WEBVIEW2_PACKAGE_LOCATION="$PWD/packages"
+cmake --build build --config Release --target DiscNativePro autodj_test --parallel
+
+# 4. Ejecutar aplicación o suite de pruebas headless
+.\build\DiscNativePro_artefacts\Release\DiscNativePro.exe
+.\build\autodj_test_artefacts\Release\autodj_test.exe
+```
+
+> CMake copia automáticamente `onnxruntime.dll` y `onnxruntime_providers_shared.dll` junto a `DiscNativePro.exe`. Para exigir modelos locales al configurar, añade `-DDISCNATIVEPRO_REQUIRE_STEM_MODELS=ON` con los `.onnx` en `assets/models/`.
+
+</details>
+
+<details>
+<summary><b>macOS (Apple Silicon & Intel) — macOS 13.3+</b></summary>
+
+**Requisitos:** macOS 13.3 (Ventura o superior, requerido por ONNX Runtime), Xcode Command Line Tools y CMake ≥ 3.22.
 
 ```bash
-# 1. Clonar el repositorio
-git clone https://github.com/axel-molina/DiscNativePro.git
-cd DiscNativePro
+git clone https://github.com/fernandoariasprogramador-code/DiscNativePro_v2.git
+cd DiscNativePro_v2
 
-# 2. Configurar con CMake en modo Release (optimizado para Apple Silicon)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-# 3. Compilar la aplicación
 cmake --build build --config Release -j
 
-# 4. Instalar en /Applications (opcional) o ejecutar directamente:
 open build/DiscNativePro_artefacts/Release/DiscNativePro.app
 ```
 
-> **Primer inicio en macOS (Binario descargado de la web o GitHub Releases)**:  
-> Al ser un proyecto de código abierto sin licencia corporativa anual de Apple, macOS Gatekeeper puede solicitar confirmación al abrir por primera vez:
-> 1. Haz clic derecho sobre `DiscNativePro.app` > **Abrir** > Confirmar **Abrir**.
-> 2. O en **Ajustes del Sistema** > **Privacidad y seguridad** > pulsa **"Abrir de todos modos"**.
-> 3. O desde Terminal: `xattr -cr /Applications/DiscNativePro.app`
+> **Primer arranque en binarios descargados sin firma corporativa:** clic derecho → **Abrir**, o desde Terminal: `xattr -cr /Applications/DiscNativePro.app`.
 
----
+</details>
 
-## Compilación y Generación del `.exe` en Windows
+<details>
+<summary><b>Linux (x64) — Ubuntu 22.04 / 24.04 / Debian / Fedora</b></summary>
 
-Tienes dos alternativas para obtener el binario de Windows:
-
-### Opción A: Descarga Automática desde GitHub Actions (Recomendada)
-No necesitas compilar manualmente:
-1. Dirígete a **[Build Windows Release (x64)](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/actions/workflows/build-windows.yml)** en este repositorio.
-2. Selecciona la ejecución más reciente con estado exitoso (o haz clic en *"Run workflow"* para disparar una compilación a demanda).
-3. En la sección inferior **Artifacts**, descarga el archivo comprimido **`DiscNativePro-Windows-x64.zip`**.
-4. Descomprímelo en cualquier PC con Windows y ejecuta directamente **`DiscNativePro.exe`**.
-
-También puedes descargar instaladores completos desde **[Releases](https://github.com/fernandoariasprogramador-code/DiscNativePro_v2/releases/latest)** (`DiscNativePro-Windows-x64-Setup.exe` / `DiscNativePro-Windows-x64.msix`).
-
-> **El `.exe` debe conservar estos 4 archivos juntos.** Los releases oficiales desde v1.5.0 incluyen además la carpeta `models/`; los artefactos de desarrollo pueden omitirla. La app carga
-> ONNX Runtime de forma estática al arrancar (`onnxruntime.lib`), así que el loader de
-> Windows necesita estas dos DLL **en la misma carpeta** que el ejecutable:
-> ```
-> DiscNativePro.exe
-> WebView2Loader.dll
-> onnxruntime.dll
-> onnxruntime_providers_shared.dll
-> ```
-> Si falta cualquiera de ellas, Windows muestra un error y la app no abre
-> (`0xc000007b` / `0xc0000135`). Si movés el `.exe` a otra carpeta, mové también las
-> dos DLL de ONNX Runtime y la carpeta `models/` completa (2-stem y 4-stem).
-
----
-
-### Opción B: Compilación Manual en una PC con Windows
-
-Si deseas compilar el código fuente directamente desde una máquina con Windows:
-
-#### 1. Preparar las herramientas
-Asegúrate de tener instalados:
-- **Visual Studio 2022** (con la herramienta *MSVC C++ x64/x86 build tools* y *C++ CMake tools for Windows*).
-- **NuGet CLI** (disponible instalándolo vía `winget install Microsoft.NuGet` o descargando `nuget.exe` al PATH).
-
-#### 2. Clonar el repositorio
-Abre una terminal de **PowerShell** o **Developer Command Prompt for VS 2022**:
-```powershell
-git clone https://github.com/axel-molina/DiscNativePro.git
-cd DiscNativePro
-```
-
-#### 3. Descargar el SDK de WebView2
-Instala el paquete oficial de Microsoft WebView2 para el reproductor de YouTube:
-```powershell
-nuget install Microsoft.Web.WebView2 -Version 1.0.2903.40 -OutputDirectory packages
-```
-
-#### 4. Configurar el proyecto con CMake
-Genera los archivos de solución en modo Release vinculando el SDK de WebView2:
-```powershell
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DJUCE_WEBVIEW2_PACKAGE_LOCATION="$PWD/packages"
-```
-
-#### 5. Compilar el ejecutable
-Compila con MSVC en modo Release utilizando todos los núcleos del procesador:
-```powershell
-cmake --build build --config Release --parallel
-```
-
-#### 6. Ejecutar
-El binario ejecutable optimizado estará disponible en:
-```powershell
-.\build\DiscNativePro_artefacts\Release\DiscNativePro.exe
-```
-En esa misma carpeta deben estar `onnxruntime.dll` y `onnxruntime_providers_shared.dll`
-(CMake las copia automáticamente al compilar): la app las carga al arrancar y no abre
-si faltan.
-
----
-
-## Compilación y Ejecución en Linux
-
-Tienes dos alternativas para obtener el binario ejecutable en Linux:
-
-### Opción A: Descarga Automática desde GitHub Actions (Recomendada)
-1. Dirígete a la pestaña **[Actions](https://github.com/axel-molina/DiscNativePro/actions)** de este repositorio.
-2. Selecciona la ejecución más reciente del flujo **Build Linux Release (x64)** (o ejecútalo bajo demanda).
-3. En la sección **Artifacts**, descarga el archivo comprimido **`DiscNativePro-Linux-x64.tar.gz`**.
-4. Descomprímelo y ejecuta:
-   ```bash
-   tar -xzvf DiscNativePro-Linux-x64.tar.gz
-   ./DiscNativePro
-   ```
-
-**Alternativa: AppImage** (`DiscNativePro-Linux-x86_64.AppImage`, también en el
-release). Un solo archivo ejecutable, sin descomprimir:
+**Requisitos de runtime para YouTube Video (GStreamer + WebKitGTK):**
 ```bash
-chmod +x DiscNativePro-Linux-x86_64.AppImage
-./DiscNativePro-Linux-x86_64.AppImage
+sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 \
+  gstreamer1.0-gl gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
 ```
-> Limitaciones del AppImage: los binarios precompilados exigen **glibc 2.43**
-> (Ubuntu 26.04) en v1.4.2 por un cambio de imagen del runner de CI; la
-> corrección salió en **1.4.3** con el build pineado a Ubuntu 24.04
-> (**glibc ≥ 2.39**: Ubuntu 24.04+, Debian 13+, Fedora 40+; no funciona en
-> Debian 11 ni Ubuntu 20.04). **No** incluye
-> WebKitGTK ni los plugins de GStreamer: para el vídeo de YouTube instalá los
-> paquetes de sistema listados abajo. El audio de YouTube se descarga en AAC
-> nativo con `yt-dlp` (descargado en tiempo de ejecución), sin necesitar `ffmpeg`.
-> `ffmpeg` se usa para transmitir por RTMP/RTMPS; la exportación MP3 usa LAME
-> incluido. **Ajustes → Transmitir → Instalar ffmpeg** incorpora en el código
-> fuente actual la instalación para Linux x86_64 (~54 MiB, verificación SHA-256),
-> todavía en QA nativa de Linux, sin confirmar su disponibilidad en paquetes
-> publicados. Reutiliza un `ffmpeg` del sistema que funcione; requiere `tar`, `xz`
-> y `sha256sum` (coreutils) para verificar y extraer la descarga. Consultá [instalación y alternativas](docs/manual_usuario.md#instalar-ffmpeg-para-transmitir).
-> Desde v1.5.0 incluye **ambos modelos de stems** (2-stem y
-> 4-stem, unos 205 MB sin comprimir) en `usr/share/DiscNativePro/models`; no requieren
-> descarga ni conexión a internet.
 
-> **Dependencias de runtime del binario ya compilado.** El `.tar.gz` no las incluye:
-> ```bash
-> sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 \
->   gstreamer1.0-gl gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
-> ```
-> `libwebkit2gtk-4.1-0` y `libgtk-3-0` son **obligatorias**: sin ellas la app arranca pero el reproductor de YouTube queda en blanco (y ahora muestra un aviso en su lugar). Los cuatro paquetes de GStreamer son los que decodifican y pintan el vídeo de YouTube; sin ellos suele pasar que **el audio suena y la imagen queda en blanco**.
->
-> **Si el vídeo sale en blanco pero el audio suena**, comprueba primero los plugins:
-> ```bash
-> gst-inspect-1.0 vp9dec avdec_h264 glimagesink
-> ```
-> La app ya lanza WebKit en modo software (`WEBKIT_DISABLE_DMABUF_RENDERER=1` y `WEBKIT_DISABLE_COMPOSITING_MODE=1`) para evitar el fallo de compositing en NVIDIA/XWayland. Si tu GPU funciona bien y quieres aceleración, expórtalos a `0` antes de abrir la app:
-> ```bash
-> WEBKIT_DISABLE_DMABUF_RENDERER=0 WEBKIT_DISABLE_COMPOSITING_MODE=0 ./DiscNativePro
-> ```
-
----
-
-### Opción B: Compilación Manual en Linux (Ubuntu / Debian / Pop!_OS)
-
-#### 1. Instalar dependencias del sistema
+**Dependencias de compilación y build:**
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
@@ -282,30 +174,20 @@ sudo apt-get install -y \
   libglu1-mesa-dev mesa-common-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev libcurl4-openssl-dev \
   gstreamer1.0-gl gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
-```
 
-#### 2. Clonar y configurar con CMake
-```bash
-git clone https://github.com/axel-molina/DiscNativePro.git
-cd DiscNativePro
+git clone https://github.com/fernandoariasprogramador-code/DiscNativePro_v2.git
+cd DiscNativePro_v2
 cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release
-```
-
-#### 3. Compilar y ejecutar
-```bash
 cmake --build build --config Release --parallel
 ./build/DiscNativePro_artefacts/Release/DiscNativePro
 ```
 
+</details>
+
 ---
 
-## Documentación de Uso
+## 📖 Documentación y Licencia
 
-- [Manual de Usuario](docs/manual_usuario.md) — guía completa de uso
-  (biblioteca local y USB, modo Ondas, decks, hotcues, sampler con loop
-  sincronizado, Automix, stems, FX, MIDI y presets de Mixxx, video híbrido,
-  transmitir).
-
-## Licencia
-
-Desarrollado para la suite **DiscPro**. Todos los derechos reservados.
+- **[Manual de Usuario completo](docs/manual_usuario.md):** guía detallada de biblioteca local y USB, Modo Ondas, Stems, AutoMix IA, Sampler, FX, MIDI, Video Híbrido, QRCodeDj y transmisión.
+- **[Registro técnico de cambios](walkthrough.md):** historial de arquitectura, fixes y benchmarks verificados.
+- **Licencia:** Desarrollado para la suite **DiscPro**. Todos los derechos reservados.
