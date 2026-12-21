@@ -89,5 +89,21 @@ private:
     double videoDur { 0.0 };
     bool videoModeActive { false };
 
+    // Caché HiDPI de la envolvente de picos (en 1x se renderiza 1 sola vez por pista/tamaño)
+    juce::Image waveCache;
+    int cachedW { 0 };
+    int cachedH { 0 };
+    float cachedScale { 0.0f };
+    bool cachedVertical { false };
+    double cachedDur { 0.0 };
+    double cachedVisStart { -1.0 };
+    double cachedVisEnd { -1.0 };
+    uint64_t cachedPeaksSig { 0 };
+    uint64_t cachedThemeSig { 0 };
+    juce::RectangleList<float> lowRects;
+    juce::RectangleList<float> midRects;
+    juce::RectangleList<float> coreRects;
+    juce::RectangleList<float> highRects;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OverviewWaveform)
 };

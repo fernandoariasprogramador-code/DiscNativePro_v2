@@ -110,6 +110,9 @@ private:
         std::array<std::unique_ptr<PadButton>, 8> pads;
         PadMode activePadMode { PadMode::HotCue };
         std::unique_ptr<OverviewWaveform> sideOverview;
+        int lastSideSectionIdx { -2 };
+        juce::uint32 lastSideSectionRev { 0 };
+        bool lastSideLoaded { false };
 
         // Geometría calculada para paint()
         juce::Rectangle<int> headerArea;

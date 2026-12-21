@@ -1,4 +1,5 @@
 #include "Ddj200ConsoleComponent.h"
+#include "PlatterRotationTracker.h"
 #include "UiPalette.h"
 #include "BpmFormat.h"
 #include "LucideIcons.h"
@@ -38,130 +39,397 @@ const char* transitionPresetName(int presetIdx)
 // Sub-widgets Hardware Pioneer DDJ-200
 // =============================================================================
 
-class Ddj200ConsoleComponent::JogWidget : public juce::Component
+class Ddj200ConsoleComponent::JogWidget : public juce::Component,
+                                         private juce::Timer
 {
 public:
     JogWidget(DeckPlayer& player, juce::Colour accentCol, std::function<bool()> shiftQuery)
         : deck(player), accent(accentCol), isShiftFn(std::move(shiftQuery))
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        startTimerHz(60);
+    }
+
+    ~JogWidget() override
+    {
+        stopTimer();
+    }
+
+    void visibilityChanged() override
+    {
+        if (isVisible())
+        {
+            rotationTracker.reset(angleRad);
+            startTimerHz(60);
+        }
+        else
+        {
+            stopTimer();
+        }
     }
 
     void updateFromDeck()
     {
-        if (deck.isLoaded())
+        if (scratching || bending || searching)
+            return;
+
+        if (isTimerRunning() && deck.isPlaying())
+            return;
+
+        const bool angleChanged = rotationTracker.step(deck);
+        const bool infoChanged = checkOledMetadataChanged();
+        if (angleChanged)
+            angleRad = rotationTracker.getAngleRadians();
+        if (angleChanged || infoChanged)
+            repaint();
+    }
+
+    void timerCallback() override
+    {
+        if (!isVisible() || scratching || bending || searching)
+            return;
+
+        const bool angleChanged = rotationTracker.step(deck);
+        const bool infoChanged = checkOledMetadataChanged();
+        if (angleChanged)
+            angleRad = rotationTracker.getAngleRadians();
+        if (angleChanged || infoChanged)
+            repaint();
+    }
+
+    static constexpr float kCenterPlatterFactor = 0.51f;
+
+    static void resolveOledTrackLabels(const DeckPlayer& srcDeck, juce::String& outTitle, juce::String& outArtist)
+    {
+        if (!srcDeck.isLoaded())
         {
-            const double revs = deck.getPosition() * (33.3333 / 60.0);
-            const float newAngle = static_cast<float>(std::fmod(revs * kTwoPi, kTwoPi));
-            if (std::abs(newAngle - angleRad) > 0.002f)
+            outTitle.clear();
+            outArtist.clear();
+            return;
+        }
+
+        outTitle = srcDeck.getTrackTitle().replaceCharacter('_', ' ').trim();
+        if (outTitle.isEmpty())
+            outTitle = srcDeck.getCurrentFile().getFileNameWithoutExtension().replaceCharacter('_', ' ').trim();
+
+        outArtist = srcDeck.getTrackArtist().trim();
+        const bool genericArtist = outArtist.isEmpty()
+                                || outArtist.equalsIgnoreCase("Artista Local")
+                                || outArtist.equalsIgnoreCase("Local Artist");
+        if (genericArtist)
+        {
+            outArtist.clear();
+            const int sep = outTitle.indexOf(" - ");
+            if (sep > 0)
             {
-                angleRad = newAngle;
-                repaint();
+                const auto parsedArtist = outTitle.substring(0, sep).trim();
+                const auto parsedTitle = outTitle.substring(sep + 3).trim();
+                if (parsedArtist.isNotEmpty() && parsedTitle.isNotEmpty()
+                    && !parsedArtist.equalsIgnoreCase("Artista Local")
+                    && !parsedArtist.equalsIgnoreCase("Local Artist"))
+                {
+                    outArtist = parsedArtist;
+                    outTitle = parsedTitle;
+                }
             }
         }
-        else if (std::abs(angleRad) > 0.001f)
+    }
+
+    bool checkOledMetadataChanged() const
+    {
+        const bool loaded = deck.isLoaded();
+        if (loaded != cachedOledLoaded)
+            return true;
+        if (!loaded)
+            return false;
+
+        juce::String curTitle, curArtist;
+        resolveOledTrackLabels(deck, curTitle, curArtist);
+        const double curBpm = deck.getBpm();
+        const juce::String curBpmTxt = (curBpm > 0.0) ? formatBpm(curBpm) : juce::String("--");
+        return curTitle != cachedOledTitle || curArtist != cachedOledArtist || curBpmTxt != cachedOledBpm;
+    }
+
+    void ensureCaches(int width, int height, float scale, bool activeGlow)
+    {
+        const bool sizeChanged = (width != cachedW || height != cachedH || std::abs(scale - cachedScale) > 0.01f);
+        const bool glowChanged = (cachedGlow != activeGlow);
+        const bool accentChanged = (cachedAccent != accent);
+        const bool baseDirty = sizeChanged || glowChanged || accentChanged || !backdropCache.isValid() || !rotorCache.isValid();
+
+        const float w = static_cast<float>(width);
+        const float h = static_cast<float>(height);
+        const float size = juce::jmin(w, h);
+        if (size < 20.0f)
+            return;
+
+        const int imgW = std::max(1, juce::roundToInt(w * scale));
+        const int imgH = std::max(1, juce::roundToInt(h * scale));
+        const float cx = w * 0.5f;
+        const float cy = h * 0.5f;
+        const float outerR = size * 0.485f;
+        const float platterR = outerR * 0.80f;
+        const float centerR = platterR * kCenterPlatterFactor;
+
+        if (baseDirty && (sizeChanged || glowChanged || accentChanged || !backdropCache.isValid()))
         {
-            angleRad = 0.0f;
-            repaint();
+            backdropCache = juce::Image(juce::Image::ARGB, imgW, imgH, true);
+            juce::Graphics bg(backdropCache);
+            bg.addTransform(juce::AffineTransform::scale(scale));
+
+            const auto circle = juce::Rectangle<float>(cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
+
+            // Sombra profunda del plato
+            bg.setColour(juce::Colours::black.withAlpha(0.65f));
+            bg.fillEllipse(circle.translated(0.0f, 3.0f).expanded(2.5f));
+
+            // Borde exterior metálico dentado (zona Pitch Bend - / +)
+            juce::ColourGradient outerBezel(juce::Colour::fromRGB(40, 44, 54), cx, cy - outerR,
+                                            juce::Colour::fromRGB(20, 22, 28), cx, cy + outerR, false);
+            bg.setGradientFill(outerBezel);
+            bg.fillEllipse(circle);
+
+            // Muescas del aro exterior
+            bg.setColour(juce::Colour::fromRGB(76, 84, 102).withAlpha(0.75f));
+            for (int i = 0; i < 48; ++i)
+            {
+                const float a = static_cast<float>(i) * (kTwoPi / 48.0f);
+                const float r0 = outerR * 0.93f;
+                const float r1 = outerR * 0.99f;
+                bg.drawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
+                            cx + std::cos(a) * r1, cy + std::sin(a) * r1, 1.2f);
+            }
+
+            // Aro blanco luminoso Pioneer DDJ-200 + halo sutil de deck al reproducir
+            const float whiteRingR = outerR * 0.86f;
+            if (activeGlow)
+            {
+                bg.setColour(accent.withAlpha(0.26f));
+                bg.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
+                               juce::jmax(5.0f, outerR * 0.075f));
+            }
+            bg.setColour(juce::Colours::white.withAlpha(activeGlow ? 0.30f : 0.12f));
+            bg.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
+                           juce::jmax(3.5f, outerR * 0.055f));
+            bg.setColour(juce::Colour::fromRGB(244, 248, 255).withAlpha(activeGlow ? 0.98f : 0.88f));
+            bg.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
+                           juce::jmax(1.8f, outerR * 0.028f));
+
+            // Plato capacitivo interno oscuro
+            juce::ColourGradient platterGrad(juce::Colour::fromRGB(36, 40, 50), cx, cy - platterR * 0.5f,
+                                             juce::Colour::fromRGB(13, 15, 20), cx, cy + platterR, true);
+            bg.setGradientFill(platterGrad);
+            bg.fillEllipse(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f);
+
+            // Surcos concéntricos estilo aluminio cepillado (alrededor del nuevo OLED)
+            bg.setColour(juce::Colours::white.withAlpha(0.055f));
+            for (float frac : { 0.72f, 0.64f, 0.56f })
+            {
+                const float r = platterR * frac;
+                bg.drawEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f, 0.85f);
+            }
+
+            // Círculo base OLED central
+            const auto oledCircle = juce::Rectangle<float>(cx - centerR, cy - centerR, centerR * 2.0f, centerR * 2.0f);
+            bg.setColour(juce::Colour::fromRGB(8, 10, 14));
+            bg.fillEllipse(oledCircle);
+            bg.setColour(juce::Colour::fromRGB(58, 66, 82));
+            bg.drawEllipse(oledCircle, 1.2f);
         }
+
+        if (baseDirty && (sizeChanged || accentChanged || !rotorCache.isValid()))
+        {
+            rotorCache = juce::Image(juce::Image::ARGB, imgW, imgH, true);
+            juce::Graphics rg(rotorCache);
+            rg.addTransform(juce::AffineTransform::scale(scale));
+
+            // Cuñas especulares rotatorias estilo vinilo/CDJ (en ángulo base 0)
+            for (int s = 0; s < 2; ++s)
+            {
+                const float baseA = static_cast<float>(s) * kPi;
+                juce::Path sheen;
+                sheen.addPieSegment(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f,
+                                    baseA - 0.28f, baseA + 0.28f, kCenterPlatterFactor);
+                rg.setColour(juce::Colours::white.withAlpha(0.035f));
+                rg.fillPath(sheen);
+            }
+
+            // Corona estroboscópica rotatoria (36 marcas en ángulo base 0)
+            for (int i = 0; i < 36; ++i)
+            {
+                const float a = static_cast<float>(i) * (kTwoPi / 36.0f);
+                const bool major = (i % 9 == 0);
+                const float r0 = platterR * (major ? 0.75f : 0.85f);
+                const float r1 = platterR * 0.95f;
+                rg.setColour((major ? accent : juce::Colours::white).withAlpha(major ? 0.80f : 0.20f));
+                rg.drawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
+                            cx + std::cos(a) * r1, cy + std::sin(a) * r1, major ? 1.8f : 1.0f);
+            }
+
+            // Aguja blanca giratoria desde el aro OLED hacia el plato (arriba a las 12 en ángulo 0)
+            const float markerAngle = -kPi * 0.5f;
+            rg.setColour(accent.withAlpha(0.55f));
+            rg.drawLine(cx + std::cos(markerAngle) * (centerR * 0.96f),
+                        cy + std::sin(markerAngle) * (centerR * 0.96f),
+                        cx + std::cos(markerAngle) * (platterR * 0.92f),
+                        cy + std::sin(markerAngle) * (platterR * 0.92f), 4.0f);
+            rg.setColour(juce::Colours::white);
+            rg.drawLine(cx + std::cos(markerAngle) * (centerR * 0.96f),
+                        cy + std::sin(markerAngle) * (centerR * 0.96f),
+                        cx + std::cos(markerAngle) * (platterR * 0.92f),
+                        cy + std::sin(markerAngle) * (platterR * 0.92f), 2.0f);
+        }
+
+        // Caché del contenido OLED (título + artista opcional + BPM)
+        const bool loaded = deck.isLoaded();
+        juce::String curTitle, curArtist, curBpmTxt;
+        if (loaded)
+        {
+            resolveOledTrackLabels(deck, curTitle, curArtist);
+            const double bpm = deck.getBpm();
+            curBpmTxt = (bpm > 0.0) ? formatBpm(bpm) : juce::String("--");
+        }
+
+        const bool oledDirty = sizeChanged || accentChanged || !oledTextCache.isValid()
+                            || loaded != cachedOledLoaded
+                            || curTitle != cachedOledTitle
+                            || curArtist != cachedOledArtist
+                            || curBpmTxt != cachedOledBpm;
+
+        if (oledDirty)
+        {
+            oledTextCache = juce::Image(juce::Image::ARGB, imgW, imgH, true);
+            juce::Graphics tg(oledTextCache);
+            tg.addTransform(juce::AffineTransform::scale(scale));
+
+            const float innerR = centerR - 5.5f;
+            if (centerR >= 16.0f && innerR > 6.0f)
+            {
+                juce::Path clipOled;
+                clipOled.addEllipse(cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f);
+                juce::Graphics::ScopedSaveState clipState(tg);
+                tg.reduceClipRegion(clipOled);
+
+                if (!loaded)
+                {
+                    tg.setFont(juce::FontOptions("Menlo", juce::jlimit(8.0f, 12.0f, centerR * 0.34f), juce::Font::bold));
+                    tg.setColour(juce::Colour::fromRGB(110, 120, 138));
+                    tg.drawText("--",
+                                juce::Rectangle<float>(cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f),
+                                juce::Justification::centred, false);
+                }
+                else
+                {
+                    const bool hasArtist = curArtist.isNotEmpty();
+                    const float titleSize = juce::jlimit(7.5f, 12.0f, innerR * 0.265f);
+                    const float artistSize = juce::jlimit(6.8f, 9.5f, innerR * 0.21f);
+                    const float bpmSize = juce::jlimit(7.0f, 10.0f, innerR * 0.225f);
+
+                    if (hasArtist)
+                    {
+                        tg.setFont(juce::FontOptions(artistSize, juce::Font::plain));
+                        tg.setColour(accent.interpolatedWith(juce::Colours::white, 0.40f).withAlpha(0.95f));
+                        tg.drawFittedText(
+                            curArtist,
+                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.72f),
+                                                 juce::roundToInt(cy - innerR * 0.74f),
+                                                 juce::roundToInt(innerR * 1.44f),
+                                                 juce::roundToInt(innerR * 0.34f)),
+                            juce::Justification::centred, 1, 0.85f);
+
+                        tg.setFont(juce::FontOptions(titleSize, juce::Font::bold));
+                        tg.setColour(juce::Colour::fromRGB(244, 247, 255));
+                        tg.drawFittedText(
+                            curTitle,
+                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.90f),
+                                                 juce::roundToInt(cy - innerR * 0.36f),
+                                                 juce::roundToInt(innerR * 1.80f),
+                                                 juce::roundToInt(innerR * 0.74f)),
+                            juce::Justification::centred, 2, 0.80f);
+
+                        tg.setFont(juce::FontOptions("Menlo", bpmSize, juce::Font::bold));
+                        tg.setColour(juce::Colour::fromRGB(178, 188, 206));
+                        const juce::String bpmFull = (curBpmTxt != "--" && innerR >= 30.0f) ? (curBpmTxt + " BPM") : curBpmTxt;
+                        tg.drawText(bpmFull,
+                                    juce::Rectangle<float>(cx - innerR * 0.68f, cy + innerR * 0.42f,
+                                                           innerR * 1.36f, innerR * 0.34f),
+                                    juce::Justification::centred, false);
+                    }
+                    else
+                    {
+                        tg.setFont(juce::FontOptions(titleSize, juce::Font::bold));
+                        tg.setColour(juce::Colour::fromRGB(244, 247, 255));
+                        tg.drawFittedText(
+                            curTitle,
+                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.88f),
+                                                 juce::roundToInt(cy - innerR * 0.60f),
+                                                 juce::roundToInt(innerR * 1.76f),
+                                                 juce::roundToInt(innerR * 0.92f)),
+                            juce::Justification::centred, 2, 0.80f);
+
+                        tg.setFont(juce::FontOptions("Menlo", bpmSize, juce::Font::bold));
+                        tg.setColour(juce::Colour::fromRGB(178, 188, 206));
+                        const juce::String bpmFull = (curBpmTxt != "--" && innerR >= 30.0f) ? (curBpmTxt + " BPM") : curBpmTxt;
+                        tg.drawText(bpmFull,
+                                    juce::Rectangle<float>(cx - innerR * 0.70f, cy + innerR * 0.38f,
+                                                           innerR * 1.40f, innerR * 0.34f),
+                                    juce::Justification::centred, false);
+                    }
+                }
+            }
+
+            cachedOledLoaded = loaded;
+            cachedOledTitle = std::move(curTitle);
+            cachedOledArtist = std::move(curArtist);
+            cachedOledBpm = std::move(curBpmTxt);
+        }
+
+        cachedW = width;
+        cachedH = height;
+        cachedScale = scale;
+        cachedGlow = activeGlow;
+        cachedAccent = accent;
     }
 
     void paint(juce::Graphics& g) override
     {
+        const int width = getWidth();
+        const int height = getHeight();
         const auto bounds = getLocalBounds().toFloat();
         const float size = juce::jmin(bounds.getWidth(), bounds.getHeight());
         if (size < 20.0f)
             return;
 
-        const auto cx = bounds.getCentreX();
-        const auto cy = bounds.getCentreY();
+        const float cx = bounds.getCentreX();
+        const float cy = bounds.getCentreY();
         const float outerR = size * 0.485f;
-        const auto circle = juce::Rectangle<float>(cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
-
-        // Sombra profunda del plato
-        g.setColour(juce::Colours::black.withAlpha(0.65f));
-        g.fillEllipse(circle.translated(0.0f, 3.0f).expanded(2.5f));
-
-        // Borde exterior metálico dentado (zona Pitch Bend - / +)
-        juce::ColourGradient outerBezel(juce::Colour::fromRGB(40, 44, 54), cx, cy - outerR,
-                                        juce::Colour::fromRGB(20, 22, 28), cx, cy + outerR, false);
-        g.setGradientFill(outerBezel);
-        g.fillEllipse(circle);
-
-        // Muescas del aro exterior
-        g.setColour(juce::Colour::fromRGB(76, 84, 102).withAlpha(0.75f));
-        for (int i = 0; i < 48; ++i)
-        {
-            const float a = static_cast<float>(i) * (kTwoPi / 48.0f);
-            const float r0 = outerR * 0.93f;
-            const float r1 = outerR * 0.99f;
-            g.drawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
-                       cx + std::cos(a) * r1, cy + std::sin(a) * r1, 1.2f);
-        }
-
-        // Aro blanco luminoso Pioneer DDJ-200 + halo sutil de deck al reproducir
-        const float whiteRingR = outerR * 0.86f;
-        const bool activeGlow = deck.isPlaying() || scratching || bending;
-        if (activeGlow)
-        {
-            g.setColour(accent.withAlpha(0.26f));
-            g.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
-                          juce::jmax(5.0f, outerR * 0.075f));
-        }
-        g.setColour(juce::Colours::white.withAlpha(activeGlow ? 0.30f : 0.12f));
-        g.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
-                      juce::jmax(3.5f, outerR * 0.055f));
-        g.setColour(juce::Colour::fromRGB(244, 248, 255).withAlpha(activeGlow ? 0.98f : 0.88f));
-        g.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
-                      juce::jmax(1.8f, outerR * 0.028f));
-
-        // Plato capacitivo interno oscuro con reflejos de vinilo rotatorios
         const float platterR = outerR * 0.80f;
-        juce::ColourGradient platterGrad(juce::Colour::fromRGB(36, 40, 50), cx, cy - platterR * 0.5f,
-                                         juce::Colour::fromRGB(13, 15, 20), cx, cy + platterR, true);
-        g.setGradientFill(platterGrad);
-        g.fillEllipse(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f);
-
-        // Cuñas especulares rotatorias estilo vinilo/CDJ
-        for (int s = 0; s < 2; ++s)
-        {
-            const float baseA = angleRad + static_cast<float>(s) * kPi;
-            juce::Path sheen;
-            sheen.addPieSegment(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f,
-                                baseA - 0.28f, baseA + 0.28f, 0.36f);
-            g.setColour(juce::Colours::white.withAlpha(0.035f));
-            g.fillPath(sheen);
-        }
-
-        // Surcos concéntricos estilo aluminio cepillado
-        g.setColour(juce::Colours::white.withAlpha(0.055f));
-        for (float frac : { 0.72f, 0.62f, 0.52f, 0.42f })
-        {
-            const float r = platterR * frac;
-            g.drawEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f, 0.85f);
-        }
-
-        // Corona estroboscópica rotatoria (36 marcas)
-        for (int i = 0; i < 36; ++i)
-        {
-            const float a = angleRad + static_cast<float>(i) * (kTwoPi / 36.0f);
-            const bool major = (i % 9 == 0);
-            const float r0 = platterR * (major ? 0.74f : 0.85f);
-            const float r1 = platterR * 0.95f;
-            g.setColour((major ? accent : juce::Colours::white).withAlpha(major ? 0.80f : 0.20f));
-            g.drawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
-                       cx + std::cos(a) * r1, cy + std::sin(a) * r1, major ? 1.8f : 1.0f);
-        }
-
-        // Pantalla OLED circular central (progreso de pista + BPM + aguja)
-        const float centerR = platterR * 0.36f;
+        const float centerR = platterR * kCenterPlatterFactor;
         const auto oledCircle = juce::Rectangle<float>(cx - centerR, cy - centerR, centerR * 2.0f, centerR * 2.0f);
-        g.setColour(juce::Colour::fromRGB(8, 10, 14));
-        g.fillEllipse(oledCircle);
-        g.setColour(juce::Colour::fromRGB(58, 66, 82));
-        g.drawEllipse(oledCircle, 1.2f);
 
-        // Anillo de progreso del tema en el borde OLED
+        const float scale = juce::jlimit(1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+        const bool activeGlow = deck.isPlaying() || scratching || bending;
+        ensureCaches(width, height, scale, activeGlow);
+
+        if (backdropCache.isValid())
+        {
+            g.drawImage(backdropCache,
+                        0, 0, width, height,
+                        0, 0, backdropCache.getWidth(), backdropCache.getHeight());
+        }
+
+        if (rotorCache.isValid())
+        {
+            g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
+            g.drawImageTransformed(rotorCache,
+                                   juce::AffineTransform::scale(1.0f / scale)
+                                       .rotated(angleRad, cx, cy));
+        }
+
+        // Redibujar aro interior OLED limpio sobre la base del marcador rotatorio y progreso de pista
+        g.setColour(juce::Colour::fromRGB(8, 10, 14));
+        g.fillEllipse(oledCircle.reduced(1.0f));
+
         const double dur = deck.getLengthInSeconds();
         if (deck.isLoaded() && dur > 0.0)
         {
@@ -173,42 +441,33 @@ public:
             g.strokePath(progArc, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
 
-        // Aguja blanca giratoria desde el aro OLED hacia el plato
-        const float markerAngle = angleRad - kPi * 0.5f;
-        g.setColour(accent.withAlpha(0.55f));
-        g.drawLine(cx + std::cos(markerAngle) * (centerR * 0.95f),
-                   cy + std::sin(markerAngle) * (centerR * 0.95f),
-                   cx + std::cos(markerAngle) * (platterR * 0.92f),
-                   cy + std::sin(markerAngle) * (platterR * 0.92f), 4.0f);
-        g.setColour(juce::Colours::white);
-        g.drawLine(cx + std::cos(markerAngle) * (centerR * 0.95f),
-                   cy + std::sin(markerAngle) * (centerR * 0.95f),
-                   cx + std::cos(markerAngle) * (platterR * 0.92f),
-                   cy + std::sin(markerAngle) * (platterR * 0.92f), 2.0f);
-
-        // Lectura de BPM en el centro OLED cuando hay espacio suficiente
-        if (centerR >= 16.0f)
+        if (oledTextCache.isValid())
         {
-            const double bpm = deck.getBpm();
-            const juce::String centerTxt = (deck.isLoaded() && bpm > 0.0) ? formatBpm(bpm) : "--";
-            g.setFont(juce::FontOptions("Menlo", juce::jlimit(8.0f, 12.0f, centerR * 0.42f), juce::Font::bold));
-            g.setColour(deck.isLoaded() ? juce::Colours::white : juce::Colour::fromRGB(110, 120, 138));
-            g.drawText(centerTxt, oledCircle.reduced(3.0f), juce::Justification::centred);
+            g.drawImage(oledTextCache,
+                        0, 0, width, height,
+                        0, 0, oledTextCache.getWidth(), oledTextCache.getHeight());
         }
 
-        // Serigrafías superiores e inferiores: "- SEARCH +" arriba y "-   +" abajo
-        const float fontSize = juce::jlimit(7.5f, 10.5f, outerR * 0.12f);
-        g.setFont(juce::FontOptions(fontSize, juce::Font::bold));
-        g.setColour(juce::Colour::fromRGB(215, 222, 234).withAlpha(0.82f));
-        g.drawText("- SEARCH +",
-                   juce::Rectangle<float>(cx - outerR * 0.6f, cy - platterR * 0.68f, outerR * 1.2f, fontSize + 3.0f),
-                   juce::Justification::centred);
+        // Serigrafías superiores e inferiores fijas (centradas en la franja entre OLED y marcas mayores)
+        if (outerR >= 44.0f)
+        {
+            const float fontSize = juce::jlimit(7.0f, 9.5f, outerR * 0.105f);
+            const float labelH = fontSize + 2.0f;
+            const float bandYOffset = platterR * 0.63f;
+            g.setFont(juce::FontOptions(fontSize, juce::Font::bold));
+            g.setColour(juce::Colour::fromRGB(215, 222, 234).withAlpha(0.82f));
+            g.drawText("- SEARCH +",
+                       juce::Rectangle<float>(cx - outerR * 0.55f, cy - bandYOffset - labelH * 0.5f,
+                                              outerR * 1.10f, labelH),
+                       juce::Justification::centred);
 
-        g.setFont(juce::FontOptions(fontSize * 1.05f, juce::Font::bold));
-        g.setColour(juce::Colour::fromRGB(185, 194, 210).withAlpha(0.75f));
-        g.drawText("-        +",
-                   juce::Rectangle<float>(cx - outerR * 0.6f, cy + platterR * 0.46f, outerR * 1.2f, fontSize + 3.0f),
-                   juce::Justification::centred);
+            g.setFont(juce::FontOptions(fontSize * 1.05f, juce::Font::bold));
+            g.setColour(juce::Colour::fromRGB(185, 194, 210).withAlpha(0.75f));
+            g.drawText("-        +",
+                       juce::Rectangle<float>(cx - outerR * 0.55f, cy + bandYOffset - labelH * 0.5f,
+                                              outerR * 1.10f, labelH),
+                       juce::Justification::centred);
+        }
     }
 
     void mouseDown(const juce::MouseEvent& e) override
@@ -254,7 +513,8 @@ public:
         {
             if (deck.isLoaded())
                 deck.seekRelative(static_cast<double>(delta) * 4.5);
-            angleRad += delta;
+            angleRad = PlatterRotationTracker::wrapTwoPi(angleRad + delta);
+            rotationTracker.setManualAngle(angleRad);
             repaint();
             return;
         }
@@ -267,7 +527,8 @@ public:
                 smoothRevPerSec += (inst - smoothRevPerSec) * 0.35f;
                 deck.setScratchVelocity(juce::jlimit(-10.0f, 10.0f, smoothRevPerSec));
             }
-            angleRad += delta;
+            angleRad = PlatterRotationTracker::wrapTwoPi(angleRad + delta);
+            rotationTracker.setManualAngle(angleRad);
             repaint();
         }
         else if (bending)
@@ -276,7 +537,8 @@ public:
                 deck.setPitchBend(juce::jlimit(-0.08f, 0.08f, delta * 0.55f));
             else if (deck.isLoaded())
                 deck.seekRelative(static_cast<double>(delta) * 0.8);
-            angleRad += delta;
+            angleRad = PlatterRotationTracker::wrapTwoPi(angleRad + delta);
+            rotationTracker.setManualAngle(angleRad);
             repaint();
         }
     }
@@ -321,6 +583,7 @@ private:
     DeckPlayer& deck;
     juce::Colour accent;
     std::function<bool()> isShiftFn;
+    PlatterRotationTracker rotationTracker;
     float angleRad { 0.0f };
     float lastMouseAngle { 0.0f };
     float smoothRevPerSec { 0.0f };
@@ -329,6 +592,19 @@ private:
     bool bending { false };
     bool auditioning { false };
     bool searching { false };
+
+    juce::Image backdropCache;
+    juce::Image rotorCache;
+    juce::Image oledTextCache;
+    int cachedW { 0 };
+    int cachedH { 0 };
+    float cachedScale { 0.0f };
+    bool cachedGlow { false };
+    juce::Colour cachedAccent;
+    bool cachedOledLoaded { false };
+    juce::String cachedOledTitle;
+    juce::String cachedOledArtist;
+    juce::String cachedOledBpm;
 };
 
 class Ddj200ConsoleComponent::KnobWidget : public juce::Component
@@ -533,6 +809,8 @@ public:
 
     void setRange(float newMin, float newMax)
     {
+        if (std::abs(minValue - newMin) < 1e-4f && std::abs(maxValue - newMax) < 1e-4f)
+            return;
         minValue = newMin;
         maxValue = newMax;
         value = juce::jlimit(minValue, maxValue, value);
@@ -1816,10 +2094,23 @@ void Ddj200ConsoleComponent::timerCallback()
     repaint(midiLedBounds.expanded(4));
     for (int d = 0; d < 2; ++d)
     {
-        if (decks[static_cast<size_t>(d)].sideOverview != nullptr)
-            decks[static_cast<size_t>(d)].sideOverview->updateWaveform();
-        if (!decks[static_cast<size_t>(d)].sideOverviewArea.isEmpty())
-            repaint(decks[static_cast<size_t>(d)].sideOverviewArea);
+        auto& ui = decks[static_cast<size_t>(d)];
+        if (ui.sideOverview != nullptr)
+            ui.sideOverview->updateWaveform();
+        if (!ui.sideOverviewArea.isEmpty())
+        {
+            const auto& deck = audioEngine.getDeck(d);
+            const bool loaded = deck.isLoaded();
+            const juce::uint32 secRev = deck.getSectionRevision();
+            const int secIdx = loaded ? deck.sectionIndexAt(deck.getPosition()) : -1;
+            if (loaded != ui.lastSideLoaded || secRev != ui.lastSideSectionRev || secIdx != ui.lastSideSectionIdx)
+            {
+                ui.lastSideLoaded = loaded;
+                ui.lastSideSectionRev = secRev;
+                ui.lastSideSectionIdx = secIdx;
+                repaint(ui.sideOverviewArea);
+            }
+        }
     }
 }
 

@@ -518,10 +518,10 @@ void DeckPlayer::startAnalysis(std::shared_ptr<juce::AudioFormatReader> analysis
             });
         }
 
-        // 2) Overview completo (8000 puntos, una pasada secuencial).
+        // 2) Overview completo de alta resolución (24000 puntos, una pasada secuencial).
         {
             std::vector<float> low, mid, high;
-            computeFullOverview(reader.get(), 8000, low, mid, high);
+            computeFullOverview(reader.get(), 24000, low, mid, high);
             if (!isCurrent())
                 return;
             publishIfCurrent(shared, generation, [this, low, mid, high]() mutable
@@ -2947,8 +2947,8 @@ void DeckPlayer::computeFullOverview(juce::AudioFormatReader* reader, size_t num
                                      std::vector<float>& low, std::vector<float>& mid,
                                      std::vector<float>& high)
 {
-    // Alta resolución para el vertical con zoom (8000 pts ≈ 100 KB).
-    // Una sola pasada secuencial: sin seeks dispersos, óptimo en MP3.
+    // Alta resolución para ondas con zoom y overview detallado (24000 pts ≈ 288 KB).
+    // Una sola pasada secuencial: sin seeks dispersos, óptimo en MP3/M4A.
     low.assign(numPoints, 0.0f);
     mid.assign(numPoints, 0.0f);
     high.assign(numPoints, 0.0f);

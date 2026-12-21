@@ -2,7 +2,10 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../audio/DeckPlayer.h"
+#include "WaveformPositionSmoother.h"
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 // P48 (Precision Waves): ondas horizontales full-width estilo VDJ/rekordbox
 // para beatmatch manual. Deck 1 arriba, Deck 2 abajo, aguja fija al centro.
@@ -16,7 +19,13 @@ public:
     ~ScrollingWaveform() override;
 
     // Dibuja cada carril con onda simétrica espejada centrada (estilo Serato/rekordbox)
-    void setCenteredMirrorMode(bool enabled) { centeredMirrorMode = enabled; repaint(); }
+    void setCenteredMirrorMode(bool enabled)
+    {
+        if (centeredMirrorMode == enabled)
+            return;
+        centeredMirrorMode = enabled;
+        repaint();
+    }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -35,14 +44,54 @@ public:
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
 
 private:
+    static constexpr int kTileWidthPx = 512;
+    static constexpr size_t kMaxCachedTilesPerDeck = 12;
+
+    struct WaveTile
+    {
+        int tileIndex { 0 };
+        juce::uint64 lastUsedTick { 0 };
+        juce::Image image;
+    };
+
+    struct DeckTileCache
+    {
+        double duration { 0.0 };
+        size_t numPeaks { 0 };
+        uint64_t dataSig { 0 };
+        uint64_t themeSig { 0 };
+        int laneHeight { 0 };
+        float scale { 0.0f };
+        float pixelsPerSecond { 0.0f };
+        bool mirrorMode { false };
+        bool invert { false };
+        juce::uint64 useCounter { 0 };
+        std::vector<WaveTile> tiles;
+
+        void invalidateIfChanged(double dur, size_t peaksCount, uint64_t sig, uint64_t thSig,
+                                 int h, float sc, float pps, bool mirror, bool inv);
+        const WaveTile* getOrRenderTile(int tileIdx,
+                                        const DeckPlayer& player,
+                                        int deckIndex,
+                                        juce::RectangleList<float>& lowRects,
+                                        juce::RectangleList<float>& midRects,
+                                        juce::RectangleList<float>& midCoreRects,
+                                        juce::RectangleList<float>& highRects);
+    };
+
     void drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
-                          juce::Rectangle<float> area, int deckIndex, bool invert);
+                          juce::Rectangle<float> area, int deckIndex, bool invert,
+                          double renderPos);
     void drawPhaseIndicator(juce::Graphics& g, juce::Rectangle<float> bounds);
     DeckPlayer& deckForY(float y) const;
     void applyDragPosition(const juce::MouseEvent& e);
 
     DeckPlayer& deck1;
     DeckPlayer& deck2;
+
+    WaveformPositionSmoother smoother1;
+    WaveformPositionSmoother smoother2;
+    DeckTileCache tileCaches[2];
 
     int dragDeck { -1 };            // -1 = sin arrastre, 0 = Deck 1, 1 = Deck 2
     double dragAnchorPos { 0.0 };
@@ -88,9 +137,10 @@ private:
     std::vector<PendingBadge> pendingBadges;
     void prunePendingBadges();
 
-    // Buffers preasignados para render por lotes con fillRectList (0 allocs en paint)
+    // Buffers preasignados para render por lotes con fillRectList (0 allocs en render de tile)
     juce::RectangleList<float> lowRects;
     juce::RectangleList<float> midRects;
+    juce::RectangleList<float> midCoreRects;
     juce::RectangleList<float> highRects;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ScrollingWaveform)

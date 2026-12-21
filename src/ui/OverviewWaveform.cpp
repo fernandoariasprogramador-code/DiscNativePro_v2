@@ -391,50 +391,157 @@ void OverviewWaveform::paint(juce::Graphics& g)
         }
     }
 
-    // Picos de audio en RAM (mismo array de 8000 picos para 1x/2x/4x)
+    // Picos de audio en RAM pre-renderizados en caché HiDPI con max-pooling y fillRectList
     const auto& low = deck.getPeaksLow();
     const auto& mid = deck.getPeaksMid();
     const auto& high = deck.getPeaksHigh();
-    if (!low.empty())
+    if (!low.empty() && spanPx >= 1.0f)
     {
+        const float scale = juce::jlimit(1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+        const int wInt = getWidth();
+        const int hInt = getHeight();
         const size_t numPeaks = low.size();
-        const int pxCount = static_cast<int>(spanPx);
-        for (int px = 0; px < pxCount; ++px)
+
+        uint64_t pSig = static_cast<uint64_t>(numPeaks);
+        pSig = (pSig * 1315423911ULL) ^ reinterpret_cast<uintptr_t>(low.data());
+        pSig ^= static_cast<uint64_t>(deck.getCurrentFile().getFullPathName().hashCode64());
+
+        uint64_t thSig = WaveformTheme::low(deckIdx).getARGB();
+        thSig = (thSig * 16777619ULL) ^ WaveformTheme::mid(deckIdx).getARGB();
+        thSig = (thSig * 16777619ULL) ^ WaveformTheme::high(deckIdx).getARGB();
+
+        const double secPerPx = visSpan / static_cast<double>(spanPx);
+        const bool visMoved = (std::abs(visStart - cachedVisStart) > secPerPx * 0.35)
+                           || (std::abs(visEnd - cachedVisEnd) > secPerPx * 0.35);
+
+        const bool cacheDirty = !waveCache.isValid()
+                             || wInt != cachedW
+                             || hInt != cachedH
+                             || std::abs(scale - cachedScale) > 0.01f
+                             || verticalMode != cachedVertical
+                             || std::abs(dur - cachedDur) > 1e-6
+                             || pSig != cachedPeaksSig
+                             || thSig != cachedThemeSig
+                             || visMoved;
+
+        if (cacheDirty && wInt > 0 && hInt > 0)
         {
-            const double tSec = visStart + (static_cast<double>(px) / std::max(1.0f, spanPx)) * visSpan;
-            const double normTrack = juce::jlimit(0.0, 0.999999, tSec / dur);
-            const size_t idx = std::min(numPeaks - 1, static_cast<size_t>(normTrack * static_cast<double>(numPeaks)));
+            const int imgW = std::max(1, juce::roundToInt(static_cast<float>(wInt) * scale));
+            const int imgH = std::max(1, juce::roundToInt(static_cast<float>(hInt) * scale));
+            waveCache = juce::Image(juce::Image::ARGB, imgW, imgH, true);
+            juce::Graphics wg(waveCache);
+            wg.addTransform(juce::AffineTransform::scale(scale));
 
-            if (verticalMode)
+            const int pxCount = static_cast<int>(spanPx);
+            lowRects.clear();
+            midRects.clear();
+            coreRects.clear();
+            highRects.clear();
+            lowRects.ensureStorageAllocated(pxCount + 2);
+            midRects.ensureStorageAllocated(pxCount + 2);
+            coreRects.ensureStorageAllocated(pxCount + 2);
+            highRects.ensureStorageAllocated(pxCount + 2);
+
+            constexpr float kSilenceThreshold = 0.008f;
+            const double invDurPeaks = static_cast<double>(numPeaks) / dur;
+
+            for (int px = 0; px < pxCount; ++px)
             {
-                const float lAmp = low[idx] * halfWidth;
-                const float mAmp = mid[idx] * halfWidth;
-                const float hAmp = high[idx] * halfWidth;
+                const double t0 = visStart + static_cast<double>(px) * secPerPx;
+                const double t1 = t0 + secPerPx;
+                const size_t idx0 = std::min(numPeaks - 1, static_cast<size_t>(std::max(0.0, t0 * invDurPeaks)));
+                const size_t idx1 = std::min(numPeaks - 1, static_cast<size_t>(std::max(0.0, t1 * invDurPeaks)));
 
-                g.setColour(WaveformTheme::low(deckIdx));
-                g.fillRect(halfWidth - lAmp * 0.8f, static_cast<float>(px), lAmp * 1.6f, 1.0f);
+                float lVal = low[idx0];
+                float mVal = (idx0 < mid.size()) ? mid[idx0] : 0.0f;
+                float hVal = (idx0 < high.size()) ? high[idx0] : 0.0f;
+                for (size_t k = idx0 + 1; k <= idx1; ++k)
+                {
+                    if (low[k] > lVal) lVal = low[k];
+                    if (k < mid.size() && mid[k] > mVal) mVal = mid[k];
+                    if (k < high.size() && high[k] > hVal) hVal = high[k];
+                }
 
-                g.setColour(WaveformTheme::mid(deckIdx));
-                g.fillRect(halfWidth - mAmp * 0.9f, static_cast<float>(px), mAmp * 1.8f, 1.0f);
-
-                g.setColour(WaveformTheme::high(deckIdx));
-                g.fillRect(halfWidth - hAmp, static_cast<float>(px), hAmp * 2.0f, 1.0f);
+                const float fpx = static_cast<float>(px);
+                if (verticalMode)
+                {
+                    if (lVal >= kSilenceThreshold)
+                    {
+                        const float lAmp = lVal * halfWidth * 0.84f;
+                        lowRects.addWithoutMerging({ halfWidth - lAmp, fpx, lAmp * 2.0f, 1.0f });
+                    }
+                    if (mVal >= kSilenceThreshold)
+                    {
+                        const float mAmp = mVal * halfWidth * 0.88f;
+                        midRects.addWithoutMerging({ halfWidth - mAmp, fpx, mAmp * 2.0f, 1.0f });
+                        const float cAmp = mAmp * 0.45f;
+                        coreRects.addWithoutMerging({ halfWidth - cAmp, fpx, cAmp * 2.0f, 1.0f });
+                    }
+                    if (hVal >= kSilenceThreshold)
+                    {
+                        const float hAmp = hVal * halfWidth * 0.94f;
+                        highRects.addWithoutMerging({ halfWidth - hAmp, fpx, hAmp * 2.0f, 1.0f });
+                    }
+                }
+                else
+                {
+                    if (lVal >= kSilenceThreshold)
+                    {
+                        const float lAmp = lVal * halfHeight * 0.84f;
+                        lowRects.addWithoutMerging({ fpx, halfHeight - lAmp, 1.0f, lAmp * 2.0f });
+                    }
+                    if (mVal >= kSilenceThreshold)
+                    {
+                        const float mAmp = mVal * halfHeight * 0.88f;
+                        midRects.addWithoutMerging({ fpx, halfHeight - mAmp, 1.0f, mAmp * 2.0f });
+                        const float cAmp = mAmp * 0.45f;
+                        coreRects.addWithoutMerging({ fpx, halfHeight - cAmp, 1.0f, cAmp * 2.0f });
+                    }
+                    if (hVal >= kSilenceThreshold)
+                    {
+                        const float hAmp = hVal * halfHeight * 0.94f;
+                        highRects.addWithoutMerging({ fpx, halfHeight - hAmp, 1.0f, hAmp * 2.0f });
+                    }
+                }
             }
-            else
+
+            if (!lowRects.isEmpty())
             {
-                const float lAmp = low[idx] * halfHeight;
-                const float mAmp = mid[idx] * halfHeight;
-                const float hAmp = high[idx] * halfHeight;
-
-                g.setColour(WaveformTheme::low(deckIdx));
-                g.fillRect(static_cast<float>(px), halfHeight - lAmp * 0.8f, 1.0f, lAmp * 1.6f);
-
-                g.setColour(WaveformTheme::mid(deckIdx));
-                g.fillRect(static_cast<float>(px), halfHeight - mAmp * 0.9f, 1.0f, mAmp * 1.8f);
-
-                g.setColour(WaveformTheme::high(deckIdx));
-                g.fillRect(static_cast<float>(px), halfHeight - hAmp, 1.0f, hAmp * 2.0f);
+                wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.90f));
+                wg.fillRectList(lowRects);
             }
+            if (!midRects.isEmpty())
+            {
+                wg.setColour(WaveformTheme::mid(deckIdx).withAlpha(0.84f));
+                wg.fillRectList(midRects);
+            }
+            if (!coreRects.isEmpty())
+            {
+                wg.setColour(WaveformTheme::mid(deckIdx).brighter(0.45f).withAlpha(0.68f));
+                wg.fillRectList(coreRects);
+            }
+            if (!highRects.isEmpty())
+            {
+                wg.setColour(WaveformTheme::high(deckIdx).withAlpha(0.94f));
+                wg.fillRectList(highRects);
+            }
+
+            cachedW = wInt;
+            cachedH = hInt;
+            cachedScale = scale;
+            cachedVertical = verticalMode;
+            cachedDur = dur;
+            cachedVisStart = visStart;
+            cachedVisEnd = visEnd;
+            cachedPeaksSig = pSig;
+            cachedThemeSig = thSig;
+        }
+
+        if (waveCache.isValid() && wInt > 0 && hInt > 0)
+        {
+            g.drawImage(waveCache,
+                        0, 0, wInt, hInt,
+                        0, 0, waveCache.getWidth(), waveCache.getHeight());
         }
     }
 

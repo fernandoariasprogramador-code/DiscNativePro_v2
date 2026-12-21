@@ -20,8 +20,8 @@
 ## Características Principales
 
 - **Arquitectura de Doble Bandeja (Dual Deck)**:
-  - Formas de onda duales de alto refresco: visualización en tiempo real desplazable (*scrolling waveform*) y vista general de pista (*overview waveform*).
-  - Jog wheels interactivos con simulación de vinilo, scratch y pitch bend.
+  - Formas de onda duales optimizadas: visualización horizontal desplazable (*scrolling waveform*) por caché de *tiles* HiDPI con desplazamiento subpíxel, interpolación temporal suave, resolución de **24.000 picos** en 3 bandas y vista general (*overview waveform*) con *max-pooling* por píxel y caché de pista completa.
+  - Jog wheels interactivos y consola **DDJ-200** con giro fluido a **60 FPS** (*phase-locked* al audio + caché HiDPI offscreen), display OLED central ampliado (título, artista y BPM), simulación de vinilo, scratch y pitch bend.
   - Detección precisa de BPM y beat grid en tiempo real.
   - Hot Cues, loops automáticos cuantizados y sincronización inteligente (Sync).
   - Desde **v1.6.0**: **8 hot cues con color por pista**, **Magic Cues** (preset automático de cues desde la estructura de la pista), **Phrase Loop/Jump** («SEC» / «JMP») sobre **secciones estimadas** (intro, verso, drop, outro…), badge KEY con la tonalidad del tramo («Δ» cuando difiere de la clave dominante) y cola de **acciones programadas**: Cmd/Ctrl+clic en una sección para saltar, Shift+clic en un stem para cambiarlo en el borde de sección y Shift+clic en PLAY para el relevo entre decks.

@@ -14,6 +14,8 @@ public:
 
     void setIcon(LucideIcons::IconType type, float size = 15.0f)
     {
+        if (icon.has_value() && *icon == type && std::abs(iconSize - size) < 0.01f)
+            return;
         icon = type;
         iconSize = size;
         repaint();
@@ -21,12 +23,16 @@ public:
 
     void clearIcon()
     {
+        if (!icon.has_value())
+            return;
         icon.reset();
         repaint();
     }
 
     void setText(const juce::String& newText)
     {
+        if (buttonText == newText)
+            return;
         buttonText = newText;
         repaint();
     }
@@ -38,6 +44,8 @@ public:
                           juce::Colour iconCol,
                           juce::Colour border = juce::Colours::transparentBlack)
     {
+        if (bgColour == bg && textColour == textCol && iconColour == iconCol && borderColour == border)
+            return;
         bgColour = bg;
         textColour = textCol;
         iconColour = iconCol;
@@ -45,8 +53,21 @@ public:
         repaint();
     }
 
-    void setCornerRadius(float r) { cornerRadius = r; repaint(); }
-    void setFontSize(float fs) { fontSize = fs; repaint(); }
+    void setCornerRadius(float r)
+    {
+        if (std::abs(cornerRadius - r) < 0.01f)
+            return;
+        cornerRadius = r;
+        repaint();
+    }
+
+    void setFontSize(float fs)
+    {
+        if (std::abs(fontSize - fs) < 0.01f)
+            return;
+        fontSize = fs;
+        repaint();
+    }
 
     // Layout apilado (menus verticales tipo sidebar): icono centrado arriba,
     // etiqueta centrada debajo. Default: icono + texto en linea.

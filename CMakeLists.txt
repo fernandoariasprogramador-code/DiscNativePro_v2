@@ -206,6 +206,8 @@ target_sources(DiscNativePro
         src/ui/BpmFormat.h
         src/ui/DjKnob.h
         src/ui/VuMeter.h
+        src/ui/PlatterRotationTracker.h
+        src/ui/WaveformPositionSmoother.h
         src/ui/JogWheel.h
         src/ui/JogWheel.cpp
         src/ui/OverviewWaveform.h
