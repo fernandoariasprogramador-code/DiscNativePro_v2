@@ -413,6 +413,7 @@ public:
 
         if (backdropCache.isValid())
         {
+            g.setOpacity(1.0f);
             g.drawImage(backdropCache,
                         0, 0, width, height,
                         0, 0, backdropCache.getWidth(), backdropCache.getHeight());
@@ -420,6 +421,7 @@ public:
 
         if (rotorCache.isValid())
         {
+            g.setOpacity(1.0f);
             g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
             g.drawImageTransformed(rotorCache,
                                    juce::AffineTransform::scale(1.0f / scale)
@@ -443,6 +445,7 @@ public:
 
         if (oledTextCache.isValid())
         {
+            g.setOpacity(1.0f);
             g.drawImage(oledTextCache,
                         0, 0, width, height,
                         0, 0, oledTextCache.getWidth(), oledTextCache.getHeight());

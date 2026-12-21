@@ -367,6 +367,7 @@ void JogWheel::paint(juce::Graphics& g)
 
     if (chassisCache.isValid())
     {
+        g.setOpacity(1.0f);
         g.drawImage(chassisCache,
                     0, 0, width, height,
                     0, 0, chassisCache.getWidth(), chassisCache.getHeight());
@@ -375,6 +376,7 @@ void JogWheel::paint(juce::Graphics& g)
     if (vinylRotorCache.isValid())
     {
         const auto center = getLocalBounds().toFloat().getCentre();
+        g.setOpacity(1.0f);
         g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
         g.drawImageTransformed(vinylRotorCache,
                                juce::AffineTransform::scale(1.0f / scale)

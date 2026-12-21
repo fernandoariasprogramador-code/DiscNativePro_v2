@@ -58,6 +58,41 @@ uint64_t computeThemeSignature(int deckIndex)
     return h;
 }
 
+void resolveMirrorWaveColours(int deckIndex, bool mirrorMode,
+                              juce::Colour& outOuter, juce::Colour& outBody, juce::Colour& outKick)
+{
+    const auto themeLow = WaveformTheme::low(deckIndex);
+    const auto themeMid = WaveformTheme::mid(deckIndex);
+    const auto themeHigh = WaveformTheme::high(deckIndex);
+
+    // Si el usuario eligió monocromo gris (SilverMono), respetar su escala de grises
+    const bool isMono = themeLow.getSaturation() < 0.08f
+                     && themeMid.getSaturation() < 0.08f
+                     && themeHigh.getSaturation() < 0.08f;
+    if (!mirrorMode || isMono)
+    {
+        outOuter = themeLow;
+        outBody  = themeMid;
+        outKick  = themeHigh.brighter(0.25f);
+        return;
+    }
+
+    // Paleta de 3 capas tonales del mismo matiz por deck (azul/cian Deck 1, rojo Deck 2)
+    // para alto contraste sobre fondo oscuro #101115 y lectura clara de golpes graves.
+    if (deckIndex == 0)
+    {
+        outOuter = juce::Colour::fromRGB(11, 70, 96);
+        outBody  = juce::Colour::fromRGB(16, 151, 206);
+        outKick  = juce::Colour::fromRGB(140, 228, 255);
+    }
+    else
+    {
+        outOuter = juce::Colour::fromRGB(93, 16, 24);
+        outBody  = juce::Colour::fromRGB(214, 40, 57);
+        outKick  = juce::Colour::fromRGB(255, 154, 164);
+    }
+}
+
 void samplePeaksForPixel(const std::vector<float>& low,
                          const std::vector<float>& mid,
                          const std::vector<float>& high,
@@ -69,15 +104,17 @@ void samplePeaksForPixel(const std::vector<float>& low,
                          float& outHigh) noexcept
 {
     const size_t numPeaks = low.size();
-    if (numPeaks == 0 || totalDur <= 0.0)
+    if (numPeaks == 0 || totalDur <= 0.0 || tEnd <= 0.0 || tStart >= totalDur)
     {
         outLow = outMid = outHigh = 0.0f;
         return;
     }
 
+    const double cStart = std::max(0.0, tStart);
+    const double cEnd = std::min(totalDur, tEnd);
     const double scale = static_cast<double>(numPeaks) / totalDur;
-    const double f0 = juce::jlimit(0.0, static_cast<double>(numPeaks - 1), tStart * scale);
-    const double f1 = juce::jlimit(0.0, static_cast<double>(numPeaks - 1), tEnd * scale);
+    const double f0 = juce::jlimit(0.0, static_cast<double>(numPeaks - 1), cStart * scale);
+    const double f1 = juce::jlimit(0.0, static_cast<double>(numPeaks - 1), cEnd * scale);
 
     const size_t i0 = static_cast<size_t>(std::floor(f0));
     const size_t i1 = static_cast<size_t>(std::floor(f1));
@@ -112,6 +149,84 @@ void samplePeaksForPixel(const std::vector<float>& low,
                       : 0.0f;
     }
 }
+
+void buildSymmetricSilhouette(juce::Path& path,
+                              const std::vector<float>& heightsPx,
+                              int pad,
+                              int visibleWidth,
+                              float centerY,
+                              float minHeightPx)
+{
+    path.clear();
+    const int total = static_cast<int>(heightsPx.size());
+    int i = 0;
+    while (i < total)
+    {
+        while (i < total && heightsPx[static_cast<size_t>(i)] < minHeightPx)
+            ++i;
+        if (i >= total)
+            break;
+
+        const int segStart = i;
+        while (i < total && heightsPx[static_cast<size_t>(i)] >= minHeightPx)
+            ++i;
+        const int segEnd = i - 1;
+
+        const int drawStart = std::max(0, segStart - 1);
+        const int drawEnd = std::min(total - 1, segEnd + 1);
+        const float x0 = static_cast<float>(drawStart - pad);
+        const float xLast = static_cast<float>(drawEnd - pad);
+        if (xLast < -2.0f || x0 > static_cast<float>(visibleWidth + 2))
+            continue;
+
+        path.startNewSubPath(x0, centerY - heightsPx[static_cast<size_t>(drawStart)]);
+        for (int k = drawStart + 1; k <= drawEnd; ++k)
+            path.lineTo(static_cast<float>(k - pad), centerY - heightsPx[static_cast<size_t>(k)]);
+
+        for (int k = drawEnd; k >= drawStart; --k)
+            path.lineTo(static_cast<float>(k - pad), centerY + heightsPx[static_cast<size_t>(k)]);
+
+        path.closeSubPath();
+    }
+}
+
+void buildDirectionalSilhouette(juce::Path& path,
+                                const std::vector<float>& heightsPx,
+                                int pad,
+                                int visibleWidth,
+                                float baselineY,
+                                float dir,
+                                float minHeightPx)
+{
+    path.clear();
+    const int total = static_cast<int>(heightsPx.size());
+    int i = 0;
+    while (i < total)
+    {
+        while (i < total && heightsPx[static_cast<size_t>(i)] < minHeightPx)
+            ++i;
+        if (i >= total)
+            break;
+
+        const int segStart = i;
+        while (i < total && heightsPx[static_cast<size_t>(i)] >= minHeightPx)
+            ++i;
+        const int segEnd = i - 1;
+
+        const int drawStart = std::max(0, segStart - 1);
+        const int drawEnd = std::min(total - 1, segEnd + 1);
+        const float x0 = static_cast<float>(drawStart - pad);
+        const float xLast = static_cast<float>(drawEnd - pad);
+        if (xLast < -2.0f || x0 > static_cast<float>(visibleWidth + 2))
+            continue;
+
+        path.startNewSubPath(x0, baselineY);
+        for (int k = drawStart; k <= drawEnd; ++k)
+            path.lineTo(static_cast<float>(k - pad), baselineY + dir * heightsPx[static_cast<size_t>(k)]);
+        path.lineTo(xLast, baselineY);
+        path.closeSubPath();
+    }
+}
 } // namespace
 
 void ScrollingWaveform::DeckTileCache::invalidateIfChanged(double dur, size_t peaksCount, uint64_t sig, uint64_t thSig,
@@ -143,11 +258,7 @@ void ScrollingWaveform::DeckTileCache::invalidateIfChanged(double dur, size_t pe
 const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRenderTile(
     int tileIdx,
     const DeckPlayer& player,
-    int deckIndex,
-    juce::RectangleList<float>& lowRects,
-    juce::RectangleList<float>& midRects,
-    juce::RectangleList<float>& midCoreRects,
-    juce::RectangleList<float>& highRects)
+    int deckIndex)
 {
     if (tileIdx < 0 || laneHeight <= 0 || pixelsPerSecond <= 0.0f || duration <= 0.0)
         return nullptr;
@@ -184,94 +295,91 @@ const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRender
             const float baselineY = invert ? 0.0f : height;
             const double invPps = 1.0 / static_cast<double>(pixelsPerSecond);
             const double tileStartSec = static_cast<double>(tileIdx * kTileWidthPx) * invPps;
-            constexpr float kStepPx = 1.0f;
-            constexpr float kSilenceThreshold = 0.008f;
+            const float maxExtent = mirrorMode ? (height * 0.45f) : (height * 0.86f);
 
-            lowRects.clear();
-            midRects.clear();
-            midCoreRects.clear();
-            highRects.clear();
-            lowRects.ensureStorageAllocated(kTileWidthPx + 2);
-            midRects.ensureStorageAllocated(kTileWidthPx + 2);
-            midCoreRects.ensureStorageAllocated(kTileWidthPx + 2);
-            highRects.ensureStorageAllocated(kTileWidthPx + 2);
+            constexpr int kPad = 2;
+            const int sampleLen = kTileWidthPx + kPad * 2 + 1;
+            std::vector<float> rawOuter(static_cast<size_t>(sampleLen), 0.0f);
+            std::vector<float> rawBody(static_cast<size_t>(sampleLen), 0.0f);
+            std::vector<float> kickPx(static_cast<size_t>(sampleLen), 0.0f);
 
-            for (int px = 0; px < kTileWidthPx; ++px)
+            for (int idx = 0; idx < sampleLen; ++idx)
             {
+                const int px = idx - kPad;
                 const double t0 = tileStartSec + static_cast<double>(px) * invPps;
                 const double t1 = t0 + invPps;
-                if (t1 < 0.0 || t0 > duration)
-                    continue;
 
                 float lowV = 0.0f, midV = 0.0f, highV = 0.0f;
-                samplePeaksForPixel(low, mid, high, duration,
-                                    std::max(0.0, t0), std::min(duration, t1),
-                                    lowV, midV, highV);
+                samplePeaksForPixel(low, mid, high, duration, t0, t1, lowV, midV, highV);
 
-                const float fx = static_cast<float>(px);
+                if (lowV >= 0.008f)
+                    rawOuter[static_cast<size_t>(idx)] = lowV * maxExtent * 0.96f;
 
-                if (mirrorMode)
+                if (midV >= 0.008f)
+                    rawBody[static_cast<size_t>(idx)] = std::min(rawOuter[static_cast<size_t>(idx)], midV * maxExtent * 0.72f);
+
+                // Resalte afilado solo en ataques reales de golpes graves / kicks
+                if (highV >= 0.28f)
                 {
-                    const float maxHalf = height * 0.44f;
-                    if (lowV >= kSilenceThreshold)
-                    {
-                        const float hLow = juce::jmax(0.8f, lowV * maxHalf * 0.96f);
-                        lowRects.addWithoutMerging({ fx, centerY - hLow, kStepPx, hLow * 2.0f });
-                    }
-                    if (midV >= kSilenceThreshold)
-                    {
-                        const float hMid = juce::jmax(0.6f, midV * maxHalf * 0.78f);
-                        midRects.addWithoutMerging({ fx, centerY - hMid, kStepPx, hMid * 2.0f });
-                        const float hCore = juce::jmax(0.5f, hMid * 0.46f);
-                        midCoreRects.addWithoutMerging({ fx, centerY - hCore, kStepPx, hCore * 2.0f });
-                    }
-                    if (highV >= kSilenceThreshold)
-                    {
-                        const float hHigh = juce::jmax(0.5f, highV * maxHalf * 0.56f);
-                        highRects.addWithoutMerging({ fx, centerY - hHigh, kStepPx, hHigh * 2.0f });
-                    }
-                }
-                else
-                {
-                    const float dir = invert ? 1.0f : -1.0f;
-                    auto addNormRect = [fx, baselineY, dir, kStepPx](juce::RectangleList<float>& list, float ampPx) {
-                        const float delta = dir * ampPx;
-                        list.addWithoutMerging((delta >= 0.0f)
-                                                   ? juce::Rectangle<float>(fx, baselineY, kStepPx, delta)
-                                                   : juce::Rectangle<float>(fx, baselineY + delta, kStepPx, -delta));
-                    };
-                    if (lowV >= kSilenceThreshold)
-                        addNormRect(lowRects, lowV * height * 0.80f);
-                    if (midV >= kSilenceThreshold)
-                    {
-                        const float mPx = midV * height * 0.68f;
-                        addNormRect(midRects, mPx);
-                        addNormRect(midCoreRects, mPx * 0.46f);
-                    }
-                    if (highV >= kSilenceThreshold)
-                        addNormRect(highRects, highV * height * 0.56f);
+                    const float normK = (highV - 0.28f) / 0.72f;
+                    const float peakCap = std::max(rawOuter[static_cast<size_t>(idx)],
+                                                   rawBody[static_cast<size_t>(idx)] * 1.10f);
+                    kickPx[static_cast<size_t>(idx)] = std::min(maxExtent,
+                                                                peakCap * (0.45f + 0.55f * normK));
                 }
             }
 
-            if (!lowRects.isEmpty())
+            // Suavizado ligero de 5 puntos en silueta exterior y cuerpo para curvas orgánicas continuas
+            std::vector<float> outerPx(static_cast<size_t>(sampleLen), 0.0f);
+            std::vector<float> bodyPx(static_cast<size_t>(sampleLen), 0.0f);
+            for (int idx = 0; idx < sampleLen; ++idx)
             {
-                tg.setColour(WaveformTheme::low(deckIndex).withAlpha(0.90f));
-                tg.fillRectList(lowRects);
+                const size_t iM2 = static_cast<size_t>(std::max(0, idx - 2));
+                const size_t iM1 = static_cast<size_t>(std::max(0, idx - 1));
+                const size_t i0  = static_cast<size_t>(idx);
+                const size_t iP1 = static_cast<size_t>(std::min(sampleLen - 1, idx + 1));
+                const size_t iP2 = static_cast<size_t>(std::min(sampleLen - 1, idx + 2));
+                outerPx[i0] = 0.12f * rawOuter[iM2] + 0.22f * rawOuter[iM1] + 0.32f * rawOuter[i0]
+                            + 0.22f * rawOuter[iP1] + 0.12f * rawOuter[iP2];
+                bodyPx[i0]  = 0.12f * rawBody[iM2]  + 0.22f * rawBody[iM1]  + 0.32f * rawBody[i0]
+                            + 0.22f * rawBody[iP1]  + 0.12f * rawBody[iP2];
             }
-            if (!midRects.isEmpty())
+
+            juce::Path outerPath, bodyPath, kickPath;
+            if (mirrorMode)
             {
-                tg.setColour(WaveformTheme::mid(deckIndex).withAlpha(0.84f));
-                tg.fillRectList(midRects);
+                buildSymmetricSilhouette(outerPath, outerPx, kPad, kTileWidthPx, centerY, 0.4f);
+                buildSymmetricSilhouette(bodyPath, bodyPx, kPad, kTileWidthPx, centerY, 0.4f);
+                buildSymmetricSilhouette(kickPath, kickPx, kPad, kTileWidthPx, centerY, 0.6f);
             }
-            if (!midCoreRects.isEmpty())
+            else
             {
-                tg.setColour(WaveformTheme::mid(deckIndex).brighter(0.45f).withAlpha(0.68f));
-                tg.fillRectList(midCoreRects);
+                const float dir = invert ? 1.0f : -1.0f;
+                buildDirectionalSilhouette(outerPath, outerPx, kPad, kTileWidthPx, baselineY, dir, 0.4f);
+                buildDirectionalSilhouette(bodyPath, bodyPx, kPad, kTileWidthPx, baselineY, dir, 0.4f);
+                buildDirectionalSilhouette(kickPath, kickPx, kPad, kTileWidthPx, baselineY, dir, 0.6f);
             }
-            if (!highRects.isEmpty())
+
+            juce::Colour outerCol, bodyCol, kickCol;
+            resolveMirrorWaveColours(deckIndex, mirrorMode, outerCol, bodyCol, kickCol);
+
+            // 1) Silueta exterior oscura
+            if (!outerPath.isEmpty())
             {
-                tg.setColour(WaveformTheme::high(deckIndex).withAlpha(0.94f));
-                tg.fillRectList(highRects);
+                tg.setColour(outerCol.withAlpha(0.95f));
+                tg.fillPath(outerPath);
+            }
+            // 2) Cuerpo energético medio
+            if (!bodyPath.isEmpty())
+            {
+                tg.setColour(bodyCol.withAlpha(0.96f));
+                tg.fillPath(bodyPath);
+            }
+            // 3) Resalte brillante de golpes graves / kicks
+            if (!kickPath.isEmpty())
+            {
+                tg.setColour(kickCol.withAlpha(0.98f));
+                tg.fillPath(kickPath);
             }
         }
     }
@@ -510,7 +618,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
                                          juce::Rectangle<float> area, int deckIndex, bool invert,
                                          double currentPos)
 {
-    g.setColour(juce::Colour::fromRGB(14, 15, 19));
+    g.setColour(juce::Colour::fromRGB(16, 17, 21));
     g.fillRect(area);
 
     const double totalDur = player.getLengthInSeconds();
@@ -526,9 +634,6 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     const float centerX = std::floor(area.getCentreX());
     const float centerY = area.getCentreY();
 
-    // Grid REAL del archivo: la posicion y los picos estan en tiempo-archivo,
-    // asi que el intervalo usa originalBpm (sin pitch), igual que
-    // getBeatPhase(). getBpm() solo entra como fallback.
     double bpm = player.getOriginalBpm();
     if (bpm <= 20.0) bpm = player.getBpm();
     if (bpm <= 20.0) bpm = 124.0;
@@ -547,13 +652,24 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         if (right <= left) continue;
         const bool active = currentPos >= section.startSec && currentPos < section.endSec;
         const auto colour = sectionColour(section.type);
-        g.setColour(colour.withAlpha(active ? 0.14f : 0.08f));
-        g.fillRect(left, area.getY(), right - left, height);
-        g.setColour(colour.withAlpha(active ? 0.72f : 0.30f));
-        g.drawRect(left, area.getY(), right - left, height, 1.0f);
+        if (!centeredMirrorMode)
+        {
+            g.setColour(colour.withAlpha(active ? 0.11f : 0.05f));
+            g.fillRect(left, area.getY(), right - left, height);
+        }
+        else
+        {
+            const float stripY = (deckIndex == 0) ? area.getY() : (area.getBottom() - 2.0f);
+            g.setColour(colour.withAlpha(active ? 0.70f : 0.30f));
+            g.fillRect(left, stripY, right - left, 2.0f);
+        }
+        g.setColour(colour.withAlpha(active ? 0.50f : 0.20f));
+        g.fillRect(left, area.getY(), 1.0f, height);
     }
 
-    // 1. Beatgrid subpíxel detrás de las ondas (downbeat brillante, beats secundarios tenues)
+    // Beatgrid detrás de la onda: más sutil en modo espejo (donde la regla central lleva el peso de los beats)
+    const float barAlpha = centeredMirrorMode ? 0.14f : 0.36f;
+    const float beatAlpha = centeredMirrorMode ? 0.04f : 0.09f;
     for (int b = firstBeat; b <= lastBeat; ++b)
     {
         const double beatTime = firstBeatOffset + (double)b * beatInterval;
@@ -562,17 +678,17 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
             continue;
 
         const bool isBar = (((b % 4) + 4) % 4) == 0;
-        g.setColour(juce::Colours::white.withAlpha(isBar ? 0.42f : 0.11f));
-        g.fillRect(x - 0.5f, area.getY(), isBar ? 1.25f : 0.85f, height);
+        g.setColour(juce::Colours::white.withAlpha(isBar ? barAlpha : beatAlpha));
+        g.fillRect(x - 0.5f, area.getY(), isBar ? 1.15f : 0.8f, height);
     }
 
     if (centeredMirrorMode)
     {
-        g.setColour(juce::Colours::white.withAlpha(0.08f));
+        g.setColour(juce::Colours::white.withAlpha(0.06f));
         g.fillRect(area.getX(), centerY - 0.5f, width, 1.0f);
     }
 
-    // 2. Onda pre-renderizada por tiles HiDPI con desplazamiento subpíxel continuo
+    // 2. Onda continua pre-renderizada por tiles HiDPI (silueta + cuerpo + golpes graves)
     const float scale = juce::jlimit(1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
     const int laneH = juce::jmax(1, juce::roundToInt(height));
     const uint64_t dataSig = computePeaksSignature(player);
@@ -592,12 +708,14 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         juce::Graphics::ScopedSaveState clipScope(g);
         g.reduceClipRegion(area.toNearestInt());
         g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
+        // JUCE multiplica drawImageTransformed por el alpha actual de Graphics;
+        // restaurar 1.0 para que el tile no herede el 0.06 del eje central ni del beatgrid.
+        g.setOpacity(1.0f);
 
         const double scrollPx = currentPos * static_cast<double>(pixelsPerSecond);
         for (int tIdx = firstTile; tIdx <= lastTile; ++tIdx)
         {
-            const auto* tile = cache.getOrRenderTile(tIdx, player, deckIndex,
-                                                     lowRects, midRects, midCoreRects, highRects);
+            const auto* tile = cache.getOrRenderTile(tIdx, player, deckIndex);
             if (tile == nullptr || !tile->image.isValid())
                 continue;
 
@@ -608,8 +726,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         }
     }
 
-    // 3. Region de loop (P40): activo = relleno + bordes claros; definido
-    // pero inactivo = solo bordes tenues. Mismo criterio que el overview.
+    // 3. Region de loop (P40)
     const double loopLength = player.getLoopLength();
     if (loopLength > 0.0)
     {
@@ -623,7 +740,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         if (right > left)
         {
             const bool active = player.isLooping();
-            g.setColour(juce::Colour::fromRGB(37, 99, 235).withAlpha(active ? 0.35f : 0.10f));
+            g.setColour(juce::Colour::fromRGB(37, 99, 235).withAlpha(active ? 0.32f : 0.10f));
             g.fillRect(left, area.getY(), right - left, height);
             g.setColour(UiPalette::accent.withAlpha(active ? 1.0f : 0.40f));
             g.fillRect(left - 0.5f,  area.getY(), 1.2f, height);
@@ -631,13 +748,11 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         }
     }
 
-    // 4. Region ya reproducida (izquierda de la aguja): sombreado como el
-    // overview para leer la direccion de un vistazo.
-    g.setColour(juce::Colours::black.withAlpha(0.25f));
+    // 4. Region ya reproducida (oscurecida muy sutilmente para mantener vivos los golpes)
+    g.setColour(juce::Colours::black.withAlpha(centeredMirrorMode ? 0.12f : 0.24f));
     g.fillRect(area.getX(), area.getY(), centerX - area.getX(), height);
 
-    // 5. F3: actividad vocal. Linea fina en la banda interior de la lane (zona
-    // casi vacia de barras), solo donde hay voz. Se agrupa en tramos contiguos.
+    // 5. F3: actividad vocal
     const auto& vocal = player.getVocalActivity();
     if (vocal.size() >= 2)
     {
@@ -674,7 +789,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
             g.fillRect(runStart, lineY, area.getRight() - runStart, 2.0f);
     }
 
-    // Regla sutil de sección y compás sin superponerse con badges ni medidor FASE
+    // Regla de sección y compás sin superposiciones
     const float minTextX = area.getX() + 26.0f;
     const bool avoidPhaseHeader = (deckIndex == 0 && deck1.isLoaded() && deck2.isLoaded());
     const float phaseLeft = centerX - 118.0f;
@@ -687,17 +802,16 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * pixelsPerSecond));
         if (right - left < 78.0f) continue;
         g.setColour(sectionColour(section.type));
-        const float y = centeredMirrorMode ? (area.getBottom() - 13.0f)
+        const float y = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 2.0f) : (area.getBottom() - 13.0f))
                                            : (invert ? area.getBottom() - 14.0f : area.getY() + 2.0f);
         g.drawText(sectionName(section.type, LanguageManager::getInstance().isSpanish()),
                    static_cast<int>(left) + 4, static_cast<int>(y), static_cast<int>(right - left) - 8, 12,
                    juce::Justification::centredLeft, true);
     }
 
-    // 6. Numeros de compas sobre los downbeats (compas.beat, ej. 17.1)
     g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
-    g.setColour(juce::Colours::white.withAlpha(0.85f));
-    const float textY = centeredMirrorMode ? (area.getY() + 2.0f)
+    g.setColour(juce::Colours::white.withAlpha(0.78f));
+    const float textY = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 14.0f) : (area.getBottom() - 25.0f))
                                            : (invert ? area.getY() + 2.0f : area.getBottom() - 13.0f);
     for (int b = firstBeat; b <= lastBeat; ++b)
     {
@@ -708,7 +822,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         const float x = centerX + (float)((beatTime - currentPos) * (double)pixelsPerSecond);
         if (x < minTextX || x > area.getRight() - 4.0f)
             continue;
-        if (avoidPhaseHeader && x >= phaseLeft - 36.0f && x <= phaseRight)
+        if (avoidPhaseHeader && deckIndex == 0 && x >= phaseLeft - 36.0f && x <= phaseRight)
             continue;
 
         const int measureNum = (b >= 0 ? b : b - 3) / 4 + 1;
@@ -733,6 +847,63 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         g.drawText(juce::String(badge.order), (int)(x - 8.0f), (int)badgeY, 16, 16,
                    juce::Justification::centred, false);
     }
+}
+
+void ScrollingWaveform::drawCenterBeatStrip(juce::Graphics& g, juce::Rectangle<float> stripArea,
+                                            double renderPos1, double renderPos2)
+{
+    g.setColour(juce::Colour::fromRGB(16, 17, 21));
+    g.fillRect(stripArea);
+
+    const float midY = stripArea.getCentreY();
+    const float centerX = std::floor(stripArea.getCentreX());
+
+    auto drawDeckTicks = [&](const DeckPlayer& player, int deckIndex, double currentPos, float yTop, float rowH)
+    {
+        const double totalDur = player.getLengthInSeconds();
+        if (!player.isLoaded() || totalDur <= 0.0)
+            return;
+
+        double bpm = player.getOriginalBpm();
+        if (bpm <= 20.0) bpm = player.getBpm();
+        if (bpm <= 20.0) bpm = 124.0;
+        const double beatInterval = 60.0 / bpm;
+        const double firstBeatOffset = player.getFirstBeatOffset();
+
+        const double minVisibleTime = currentPos - (double)(centerX - stripArea.getX()) / (double)pixelsPerSecond;
+        const double maxVisibleTime = currentPos + (double)(stripArea.getRight() - centerX) / (double)pixelsPerSecond;
+        const int firstBeat = static_cast<int>(std::floor((minVisibleTime - firstBeatOffset) / beatInterval));
+        const int lastBeat = static_cast<int>(std::ceil((maxVisibleTime - firstBeatOffset) / beatInterval));
+
+        juce::Colour outerCol, bodyCol, kickCol;
+        resolveMirrorWaveColours(deckIndex, centeredMirrorMode, outerCol, bodyCol, kickCol);
+        const juce::Colour downbeatCol = bodyCol;
+        const juce::Colour tickCol = juce::Colour::fromRGB(145, 154, 172).withAlpha(0.75f);
+
+        for (int b = firstBeat; b <= lastBeat; ++b)
+        {
+            const double beatTime = firstBeatOffset + (double)b * beatInterval;
+            const float x = centerX + static_cast<float>((beatTime - currentPos) * static_cast<double>(pixelsPerSecond));
+            if (x < stripArea.getX() || x > stripArea.getRight())
+                continue;
+
+            const bool isBar = (((b % 4) + 4) % 4) == 0;
+            if (isBar)
+            {
+                g.setColour(downbeatCol);
+                g.fillRect(x - 1.5f, yTop + 0.5f, 3.2f, rowH - 1.0f);
+            }
+            else
+            {
+                g.setColour(tickCol);
+                g.fillRect(x - 0.5f, yTop + 1.0f, 1.0f, rowH - 2.0f);
+            }
+        }
+    };
+
+    const float halfStripH = stripArea.getHeight() * 0.5f;
+    drawDeckTicks(deck1, 0, renderPos1, stripArea.getY(), halfStripH);
+    drawDeckTicks(deck2, 1, renderPos2, midY, halfStripH);
 }
 
 void ScrollingWaveform::drawPhaseIndicator(juce::Graphics& g, juce::Rectangle<float> bounds)
@@ -776,36 +947,52 @@ void ScrollingWaveform::paint(juce::Graphics& g)
 {
     PERF_SCOPE(PerfMetricId::ScrollingWaveformPaint);
     auto bounds = getLocalBounds().toFloat();
-    const float halfH = std::floor(bounds.getHeight() * 0.5f);
 
     const double renderPos1 = (dragDeck == 0) ? deck1.getPosition() : smoother1.step(deck1);
     const double renderPos2 = (dragDeck == 1) ? deck2.getPosition() : smoother2.step(deck2);
 
-    // Deck 1 (mitad superior)
-    drawDeckWaveform(g, deck1, bounds.removeFromTop(halfH), 0, true, renderPos1);
+    float dividerY = std::floor(bounds.getHeight() * 0.5f);
+    if (centeredMirrorMode && bounds.getHeight() >= 48.0f)
+    {
+        constexpr float kBeatStripH = 12.0f;
+        const float laneH = std::floor((bounds.getHeight() - kBeatStripH) * 0.5f);
+        auto topLane = bounds.removeFromTop(laneH);
+        auto stripArea = bounds.removeFromTop(kBeatStripH);
+        auto botLane = bounds;
 
-    // Deck 2 (mitad inferior)
-    drawDeckWaveform(g, deck2, bounds, 1, false, renderPos2);
+        drawDeckWaveform(g, deck1, topLane, 0, true, renderPos1);
+        drawCenterBeatStrip(g, stripArea, renderPos1, renderPos2);
+        drawDeckWaveform(g, deck2, botLane, 1, false, renderPos2);
+        dividerY = topLane.getBottom();
+    }
+    else
+    {
+        const float halfH = std::floor(bounds.getHeight() * 0.5f);
+        drawDeckWaveform(g, deck1, bounds.removeFromTop(halfH), 0, true, renderPos1);
+        drawDeckWaveform(g, deck2, bounds, 1, false, renderPos2);
+        dividerY = halfH;
 
-    // Divisor central
-    g.setColour(juce::Colour::fromRGB(36, 40, 52));
-    g.drawHorizontalLine((int)halfH, 0.0f, (float)getWidth());
+        g.setColour(juce::Colour::fromRGB(36, 40, 52));
+        g.drawHorizontalLine(static_cast<int>(dividerY), 0.0f, static_cast<float>(getWidth()));
+    }
 
-    // Aguja fija al centro (roja, con glow)
-    const float centerX = std::floor(bounds.getCentreX());
-    const float totalH = (float)getHeight();
-    g.setColour(juce::Colour::fromRGB(255, 51, 75).withAlpha(0.35f));
-    g.drawLine(centerX, 0.0f, centerX, totalH, 5.0f);
-    g.setColour(juce::Colour::fromRGB(255, 51, 75));
-    g.drawLine(centerX, 0.0f, centerX, totalH, 2.0f);
+    // Aguja fija al centro (fina y nítida sobre la onda y los ticks de beat)
+    const float centerX = std::floor(static_cast<float>(getWidth()) * 0.5f);
+    const float totalH = static_cast<float>(getHeight());
+    g.setColour(juce::Colours::white.withAlpha(0.18f));
+    g.drawLine(centerX, 0.0f, centerX, totalH, 3.5f);
+    g.setColour(juce::Colours::white.withAlpha(0.92f));
+    g.drawLine(centerX, 0.0f, centerX, totalH, 1.3f);
 
-    // Badges de deck en el borde izquierdo de cada lane (mismos acentos que
-    // las bandejas en MainComponent).
+    // Badges de deck en el borde izquierdo de cada lane
+    juce::Colour o1, b1, k1, o2, b2, k2;
+    resolveMirrorWaveColours(0, centeredMirrorMode, o1, b1, k1);
+    resolveMirrorWaveColours(1, centeredMirrorMode, o2, b2, k2);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-    g.setColour(UiPalette::accentBright);
+    g.setColour(b1.brighter(0.20f));
     g.drawText("1", 6, 4, 20, 14, juce::Justification::centredLeft, false);
-    g.setColour(juce::Colour::fromRGB(148, 163, 184));
-    g.drawText("2", 6, (int)halfH + 4, 20, 14, juce::Justification::centredLeft, false);
+    g.setColour(b2.brighter(0.20f));
+    g.drawText("2", 6, static_cast<int>(dividerY) + (centeredMirrorMode ? 14 : 4), 20, 14, juce::Justification::centredLeft, false);
 
     drawPhaseIndicator(g, getLocalBounds().toFloat());
 }

@@ -20,7 +20,7 @@
 ## Características Principales
 
 - **Arquitectura de Doble Bandeja (Dual Deck)**:
-  - Formas de onda duales optimizadas: visualización horizontal desplazable (*scrolling waveform*) por caché de *tiles* HiDPI con desplazamiento subpíxel, interpolación temporal suave, resolución de **24.000 picos** en 3 bandas y vista general (*overview waveform*) con *max-pooling* por píxel y caché de pista completa.
+  - Formas de onda duales optimizadas: visualización horizontal desplazable (*scrolling waveform*) por caché de *tiles* HiDPI con silueta continua en 3 capas (envolvente exterior, cuerpo RMS y **resalte de golpes graves `< 145 Hz`**), franja central de *beat ticks* opuestos para empatar *downbeats*, desplazamiento subpíxel, resolución de **24.000 picos** y vista general (*overview waveform*) con *max-pooling* por píxel y caché de pista completa.
   - Jog wheels interactivos y consola **DDJ-200** con giro fluido a **60 FPS** (*phase-locked* al audio + caché HiDPI offscreen), display OLED central ampliado (título, artista y BPM), simulación de vinilo, scratch y pitch bend.
   - Detección precisa de BPM y beat grid en tiempo real.
   - Hot Cues, loops automáticos cuantizados y sincronización inteligente (Sync).

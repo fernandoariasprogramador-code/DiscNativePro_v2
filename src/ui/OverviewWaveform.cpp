@@ -435,11 +435,9 @@ void OverviewWaveform::paint(juce::Graphics& g)
             const int pxCount = static_cast<int>(spanPx);
             lowRects.clear();
             midRects.clear();
-            coreRects.clear();
             highRects.clear();
             lowRects.ensureStorageAllocated(pxCount + 2);
             midRects.ensureStorageAllocated(pxCount + 2);
-            coreRects.ensureStorageAllocated(pxCount + 2);
             highRects.ensureStorageAllocated(pxCount + 2);
 
             constexpr float kSilenceThreshold = 0.008f;
@@ -467,19 +465,20 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 {
                     if (lVal >= kSilenceThreshold)
                     {
-                        const float lAmp = lVal * halfWidth * 0.84f;
+                        const float lAmp = lVal * halfWidth * 0.94f;
                         lowRects.addWithoutMerging({ halfWidth - lAmp, fpx, lAmp * 2.0f, 1.0f });
                     }
                     if (mVal >= kSilenceThreshold)
                     {
-                        const float mAmp = mVal * halfWidth * 0.88f;
+                        const float mAmp = mVal * halfWidth * 0.72f;
                         midRects.addWithoutMerging({ halfWidth - mAmp, fpx, mAmp * 2.0f, 1.0f });
-                        const float cAmp = mAmp * 0.45f;
-                        coreRects.addWithoutMerging({ halfWidth - cAmp, fpx, cAmp * 2.0f, 1.0f });
                     }
-                    if (hVal >= kSilenceThreshold)
+                    if (hVal >= 0.28f)
                     {
-                        const float hAmp = hVal * halfWidth * 0.94f;
+                        const float normK = (hVal - 0.28f) / 0.72f;
+                        const float hAmp = std::min(halfWidth,
+                                                    std::max(lVal * halfWidth * 0.94f, mVal * halfWidth * 0.76f)
+                                                        * (0.45f + 0.55f * normK));
                         highRects.addWithoutMerging({ halfWidth - hAmp, fpx, hAmp * 2.0f, 1.0f });
                     }
                 }
@@ -487,19 +486,20 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 {
                     if (lVal >= kSilenceThreshold)
                     {
-                        const float lAmp = lVal * halfHeight * 0.84f;
+                        const float lAmp = lVal * halfHeight * 0.94f;
                         lowRects.addWithoutMerging({ fpx, halfHeight - lAmp, 1.0f, lAmp * 2.0f });
                     }
                     if (mVal >= kSilenceThreshold)
                     {
-                        const float mAmp = mVal * halfHeight * 0.88f;
+                        const float mAmp = mVal * halfHeight * 0.72f;
                         midRects.addWithoutMerging({ fpx, halfHeight - mAmp, 1.0f, mAmp * 2.0f });
-                        const float cAmp = mAmp * 0.45f;
-                        coreRects.addWithoutMerging({ fpx, halfHeight - cAmp, 1.0f, cAmp * 2.0f });
                     }
-                    if (hVal >= kSilenceThreshold)
+                    if (hVal >= 0.28f)
                     {
-                        const float hAmp = hVal * halfHeight * 0.94f;
+                        const float normK = (hVal - 0.28f) / 0.72f;
+                        const float hAmp = std::min(halfHeight,
+                                                    std::max(lVal * halfHeight * 0.92f, mVal * halfHeight * 0.76f)
+                                                        * (0.45f + 0.55f * normK));
                         highRects.addWithoutMerging({ fpx, halfHeight - hAmp, 1.0f, hAmp * 2.0f });
                     }
                 }
@@ -507,22 +507,17 @@ void OverviewWaveform::paint(juce::Graphics& g)
 
             if (!lowRects.isEmpty())
             {
-                wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.90f));
+                wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.92f));
                 wg.fillRectList(lowRects);
             }
             if (!midRects.isEmpty())
             {
-                wg.setColour(WaveformTheme::mid(deckIdx).withAlpha(0.84f));
+                wg.setColour(WaveformTheme::mid(deckIdx).withAlpha(0.94f));
                 wg.fillRectList(midRects);
-            }
-            if (!coreRects.isEmpty())
-            {
-                wg.setColour(WaveformTheme::mid(deckIdx).brighter(0.45f).withAlpha(0.68f));
-                wg.fillRectList(coreRects);
             }
             if (!highRects.isEmpty())
             {
-                wg.setColour(WaveformTheme::high(deckIdx).withAlpha(0.94f));
+                wg.setColour(WaveformTheme::high(deckIdx).brighter(0.22f).withAlpha(0.95f));
                 wg.fillRectList(highRects);
             }
 
@@ -539,6 +534,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
 
         if (waveCache.isValid() && wInt > 0 && hInt > 0)
         {
+            g.setOpacity(1.0f);
             g.drawImage(waveCache,
                         0, 0, wInt, hInt,
                         0, 0, waveCache.getWidth(), waveCache.getHeight());

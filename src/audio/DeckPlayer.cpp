@@ -2948,7 +2948,8 @@ void DeckPlayer::computeFullOverview(juce::AudioFormatReader* reader, size_t num
                                      std::vector<float>& high)
 {
     // Alta resolución para ondas con zoom y overview detallado (24000 pts ≈ 288 KB).
-    // Una sola pasada secuencial: sin seeks dispersos, óptimo en MP3/M4A.
+    // Una sola pasada secuencial: silueta exterior (peak), cuerpo RMS (mid) y
+    // resalte estricto de ataques percusivos graves < 110 Hz (high).
     low.assign(numPoints, 0.0f);
     mid.assign(numPoints, 0.0f);
     high.assign(numPoints, 0.0f);
@@ -2956,21 +2957,36 @@ void DeckPlayer::computeFullOverview(juce::AudioFormatReader* reader, size_t num
     if (reader == nullptr || reader->lengthInSamples <= 0 || numPoints == 0)
         return;
 
-    int64_t totalSamples = reader->lengthInSamples;
+    const int64_t totalSamples = reader->lengthInSamples;
     const int numCh = juce::jmax(1, (int)reader->numChannels);
+    const double sr = (reader->sampleRate > 100.0) ? reader->sampleRate : 44100.0;
+    const double durSec = static_cast<double>(totalSamples) / sr;
+
+    // Biquad LPF Butterworth 2do orden a 110 Hz para aislar kicks/sub-graves sin voces
+    const double w0 = juce::MathConstants<double>::twoPi * 110.0 / sr;
+    const double cosW0 = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * 0.70710678);
+    const double a0 = 1.0 + alpha;
+    const double b0 = ((1.0 - cosW0) * 0.5) / a0;
+    const double b1 = (1.0 - cosW0) / a0;
+    const double b2 = b0;
+    const double a1 = (-2.0 * cosW0) / a0;
+    const double a2 = (1.0 - alpha) / a0;
+    double z1 = 0.0, z2 = 0.0;
 
     std::vector<double> ptPeak(numPoints, 0.0);
-    std::vector<double> ptSum(numPoints, 0.0);
+    std::vector<double> ptSumSq(numPoints, 0.0);
+    std::vector<double> ptBassSumSq(numPoints, 0.0);
     std::vector<int64_t> ptCount(numPoints, 0);
 
-    const int chunkSize = 65536;
+    constexpr int chunkSize = 65536;
     juce::AudioBuffer<float> chunkBuf(numCh, chunkSize);
     int64_t pos = 0;
     const double invTotalSamples = (totalSamples > 0) ? ((double)numPoints / (double)totalSamples) : 0.0;
 
     while (pos < totalSamples)
     {
-        int n = (int)juce::jmin<int64_t>((int64_t)chunkSize, totalSamples - pos);
+        const int n = (int)juce::jmin<int64_t>((int64_t)chunkSize, totalSamples - pos);
         if (!reader->read(&chunkBuf, 0, n, pos, true, true))
             break;
 
@@ -2979,32 +2995,153 @@ void DeckPlayer::computeFullOverview(juce::AudioFormatReader* reader, size_t num
 
         for (int i = 0; i < n; ++i)
         {
-            float v = std::abs(left[i]);
-            if (right != nullptr)
-                v = (v + std::abs(right[i])) * 0.5f;
+            const double mono = (right != nullptr)
+                                    ? 0.5 * (static_cast<double>(left[i]) + static_cast<double>(right[i]))
+                                    : static_cast<double>(left[i]);
+            const double absMono = std::abs(mono);
+
+            const double bass = b0 * mono + z1;
+            z1 = b1 * mono - a1 * bass + z2;
+            z2 = b2 * mono - a2 * bass;
 
             size_t p = static_cast<size_t>(static_cast<double>(pos + i) * invTotalSamples);
             if (p >= numPoints) p = numPoints - 1;
 
-            if ((double)v > ptPeak[p]) ptPeak[p] = (double)v;
-            ptSum[p] += (double)v;
+            if (absMono > ptPeak[p]) ptPeak[p] = absMono;
+            ptSumSq[p] += mono * mono;
+            ptBassSumSq[p] += bass * bass;
             ptCount[p]++;
         }
         pos += n;
     }
 
+    std::vector<double> fullRms(numPoints, 0.0);
+    std::vector<double> bassRms(numPoints, 0.0);
+    double maxFullPeak = 0.0;
     for (size_t p = 0; p < numPoints; ++p)
     {
-        float peak = (float)ptPeak[p];
-        float avg = ptCount[p] > 0 ? (float)(ptSum[p] / (double)ptCount[p]) : 0.0f;
-        low[p]  = juce::jlimit(0.0f, 1.0f, peak * 0.95f);
-        mid[p]  = juce::jlimit(0.0f, 1.0f, avg * 1.5f);
-        high[p] = juce::jlimit(0.0f, 1.0f, (peak - avg) * 1.25f);
+        if (ptPeak[p] > maxFullPeak)
+            maxFullPeak = ptPeak[p];
+        if (ptCount[p] > 0)
+        {
+            const double invCount = 1.0 / static_cast<double>(ptCount[p]);
+            fullRms[p] = std::sqrt(ptSumSq[p] * invCount);
+            bassRms[p] = std::sqrt(ptBassSumSq[p] * invCount);
+        }
+        low[p] = static_cast<float>(juce::jlimit(0.0, 1.0, ptPeak[p]));
+        mid[p] = static_cast<float>(juce::jlimit(0.0, 1.0, fullRms[p] * 1.45));
     }
 
-    normaliseBand(low);
-    normaliseBand(mid);
-    normaliseBand(high);
+    // Suavizado ligero (3 puntos) sobre bassRms para evitar vibrato de ciclo único
+    std::vector<double> bassSmooth(numPoints, 0.0);
+    std::vector<double> bassPrefix(numPoints + 1, 0.0);
+    double maxBassRms = 0.0;
+    for (size_t p = 0; p < numPoints; ++p)
+    {
+        const double bPrev = (p > 0) ? bassRms[p - 1] : bassRms[p];
+        const double bNext = (p + 1 < numPoints) ? bassRms[p + 1] : bassRms[p];
+        bassSmooth[p] = 0.25 * bPrev + 0.50 * bassRms[p] + 0.25 * bNext;
+        bassPrefix[p + 1] = bassPrefix[p] + bassSmooth[p];
+        if (bassSmooth[p] > maxBassRms)
+            maxBassRms = bassSmooth[p];
+    }
+
+    // Ventanas causales previas al ataque (~240 ms y ~55 ms con salto de 20 ms)
+    const size_t pastPts = (durSec > 0.5)
+        ? static_cast<size_t>(juce::jlimit(8, 60, static_cast<int>(std::round(0.24 * static_cast<double>(numPoints) / durSec))))
+        : 20u;
+    const size_t shortPts = (durSec > 0.5)
+        ? static_cast<size_t>(juce::jlimit(2, 16, static_cast<int>(std::round(0.055 * static_cast<double>(numPoints) / durSec))))
+        : 5u;
+    const size_t gapPts = (durSec > 0.5)
+        ? static_cast<size_t>(juce::jlimit(1, 8, static_cast<int>(std::round(0.020 * static_cast<double>(numPoints) / durSec))))
+        : 2u;
+
+    const bool hasSubBass = (maxBassRms > 0.020);
+    for (size_t p = 0; p < numPoints; ++p)
+    {
+        double punch = 0.0;
+        if (hasSubBass)
+        {
+            if (bassSmooth[p] >= std::max(0.020, maxBassRms * 0.20))
+            {
+                const size_t pastEnd = (p > gapPts) ? (p - gapPts) : 0u;
+                const size_t pastStart = (pastEnd > pastPts) ? (pastEnd - pastPts) : 0u;
+                const double pastAvg = (pastEnd > pastStart)
+                    ? (bassPrefix[pastEnd] - bassPrefix[pastStart]) / static_cast<double>(pastEnd - pastStart)
+                    : 0.0;
+
+                const size_t shortStart = (pastEnd > shortPts) ? (pastEnd - shortPts) : 0u;
+                const double preShortAvg = (pastEnd > shortStart)
+                    ? (bassPrefix[pastEnd] - bassPrefix[shortStart]) / static_cast<double>(pastEnd - shortStart)
+                    : pastAvg;
+
+                const double onsetExcess = std::max(0.0, bassSmooth[p] - (pastAvg * 1.52 + maxBassRms * 0.04));
+                const double sharpRatio = bassSmooth[p] / std::max(1e-5, preShortAvg);
+                const double slopeGate = juce::jlimit(0.0, 1.0, (sharpRatio - 1.12) / 0.20);
+                const double bassShare = juce::jlimit(0.0, 1.0, (bassSmooth[p] / std::max(1e-4, fullRms[p])) * 1.85);
+                punch = onsetExcess * slopeGate * bassShare;
+            }
+        }
+        else if (fullRms[p] > 0.02 && ptPeak[p] > fullRms[p] * 2.15 && ptPeak[p] > maxFullPeak * 0.25)
+        {
+            // Respaldo para pistas sin sub-graves: solo impactos agudos bien definidos
+            punch = ptPeak[p] - fullRms[p] * 2.15;
+        }
+        high[p] = static_cast<float>(juce::jlimit(0.0, 1.0, punch));
+    }
+
+    auto normalisePercentile = [](std::vector<float>& band, double pct, float minFloorRef) {
+        if (band.empty())
+            return;
+        std::vector<float> sorted = band;
+        const size_t idx = std::min(sorted.size() - 1,
+                                    static_cast<size_t>(std::floor(pct * static_cast<double>(sorted.size() - 1))));
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(idx), sorted.end());
+        const float ref = juce::jmax(minFloorRef, sorted[idx]);
+        for (float& v : band)
+            v = juce::jlimit(0.0f, 1.0f, v / ref);
+    };
+
+    normalisePercentile(low, 0.985, 1e-4f);
+    normalisePercentile(mid, 0.985, 1e-4f);
+
+    // Piso protector en high: si el tema es balada/sostenido sin kicks reales,
+    // no inflar pequeñas variaciones hasta 1.0.
+    float rms95 = 0.0f;
+    if (!fullRms.empty())
+    {
+        std::vector<double> sortedRms = fullRms;
+        const size_t rIdx = std::min(sortedRms.size() - 1,
+                                     static_cast<size_t>(std::floor(0.95 * static_cast<double>(sortedRms.size() - 1))));
+        std::nth_element(sortedRms.begin(), sortedRms.begin() + static_cast<ptrdiff_t>(rIdx), sortedRms.end());
+        rms95 = static_cast<float>(sortedRms[rIdx]);
+    }
+    const float highFloor = juce::jmax(static_cast<float>(maxBassRms) * 0.14f, rms95 * 0.10f);
+    normalisePercentile(high, 0.992, juce::jmax(1e-4f, highFloor));
+
+    // Acentuar contraste del ataque antes de aplicar cola corta (~22 ms) de espiga
+    for (float& v : high)
+        v = std::pow(juce::jlimit(0.0f, 1.0f, v), 1.30f);
+
+    const int decayPts = (durSec > 0.5)
+        ? juce::jlimit(1, 5, static_cast<int>(std::round(0.022 * static_cast<double>(numPoints) / durSec)))
+        : 2;
+    const float decayFactor = std::exp(-1.9f / static_cast<float>(decayPts));
+    float envKick = 0.0f;
+    for (size_t p = 0; p < numPoints; ++p)
+    {
+        envKick = std::max(high[p], envKick * decayFactor);
+        high[p] = envKick;
+    }
+
+    for (size_t p = 0; p < numPoints; ++p)
+    {
+        if (mid[p] > low[p])
+            mid[p] = low[p];
+        if (high[p] > low[p])
+            high[p] = low[p];
+    }
 }
 
 

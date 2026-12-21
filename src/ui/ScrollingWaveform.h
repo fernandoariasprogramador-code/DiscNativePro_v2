@@ -72,16 +72,14 @@ private:
                                  int h, float sc, float pps, bool mirror, bool inv);
         const WaveTile* getOrRenderTile(int tileIdx,
                                         const DeckPlayer& player,
-                                        int deckIndex,
-                                        juce::RectangleList<float>& lowRects,
-                                        juce::RectangleList<float>& midRects,
-                                        juce::RectangleList<float>& midCoreRects,
-                                        juce::RectangleList<float>& highRects);
+                                        int deckIndex);
     };
 
     void drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
                           juce::Rectangle<float> area, int deckIndex, bool invert,
                           double renderPos);
+    void drawCenterBeatStrip(juce::Graphics& g, juce::Rectangle<float> stripArea,
+                             double renderPos1, double renderPos2);
     void drawPhaseIndicator(juce::Graphics& g, juce::Rectangle<float> bounds);
     DeckPlayer& deckForY(float y) const;
     void applyDragPosition(const juce::MouseEvent& e);
@@ -136,12 +134,6 @@ private:
     };
     std::vector<PendingBadge> pendingBadges;
     void prunePendingBadges();
-
-    // Buffers preasignados para render por lotes con fillRectList (0 allocs en render de tile)
-    juce::RectangleList<float> lowRects;
-    juce::RectangleList<float> midRects;
-    juce::RectangleList<float> midCoreRects;
-    juce::RectangleList<float> highRects;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ScrollingWaveform)
 };

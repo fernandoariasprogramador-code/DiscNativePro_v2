@@ -102,7 +102,6 @@ private:
     uint64_t cachedThemeSig { 0 };
     juce::RectangleList<float> lowRects;
     juce::RectangleList<float> midRects;
-    juce::RectangleList<float> coreRects;
     juce::RectangleList<float> highRects;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OverviewWaveform)
