@@ -96,6 +96,13 @@ namespace
     constexpr const char* automixTransBeatsProperty = "automix.transitionBeats";
     constexpr const char* automixCrossfaderCurveProperty = "automix.crossfaderCurve";
     constexpr const char* waveformFpsProperty = "ui.waveformFps";
+    constexpr const char* automixVocalStemsProperty = "automix.useVocalStems";
+    constexpr const char* mixerEqStemModeProperty = "mixer.eqStemMode";
+    constexpr const char* mixerEqStemMode1Property = "mixer.eqStemMode1";
+    constexpr const char* mixerEqStemMode2Property = "mixer.eqStemMode2";
+    constexpr const char* mixerFilterVocalModeProperty = "mixer.filterVocalMode";
+    constexpr const char* mixerFilterVocalMode1Property = "mixer.filterVocalMode1";
+    constexpr const char* mixerFilterVocalMode2Property = "mixer.filterVocalMode2";
 
     // Merge sobre el settings.json existente: se respetan las demas claves
     // (p. ej. recordingDirectory) y solo se toca la propiedad propia.
@@ -1082,6 +1089,64 @@ int AudioEngine::getWaveformFpsSetting()
 void AudioEngine::setWaveformFpsSetting(int fps)
 {
     writeIntSetting(waveformFpsProperty, fps >= 45 ? 60 : 30);
+}
+
+bool AudioEngine::getAutomixVocalStemsSetting()
+{
+    return readBoolSetting(automixVocalStemsProperty, false);
+}
+
+void AudioEngine::setAutomixVocalStemsSetting(bool enabled)
+{
+    writeBoolSetting(automixVocalStemsProperty, enabled);
+}
+
+bool AudioEngine::getMixerEqStemModeSetting(int channelIdx)
+{
+    const char* key = (channelIdx == 1) ? mixerEqStemMode2Property : mixerEqStemMode1Property;
+    auto file = getSettingsFile();
+    if (file.existsAsFile())
+    {
+        auto json = juce::JSON::parse(file);
+        if (json.isObject())
+        {
+            if (json.hasProperty(key))
+                return static_cast<bool>(json.getProperty(key, false));
+            if (json.hasProperty(mixerEqStemModeProperty))
+                return static_cast<bool>(json.getProperty(mixerEqStemModeProperty, false));
+        }
+    }
+    return false;
+}
+
+void AudioEngine::setMixerEqStemModeSetting(int channelIdx, bool enabled)
+{
+    const char* key = (channelIdx == 1) ? mixerEqStemMode2Property : mixerEqStemMode1Property;
+    writeBoolSetting(key, enabled);
+}
+
+bool AudioEngine::getMixerFilterVocalModeSetting(int channelIdx)
+{
+    const char* key = (channelIdx == 1) ? mixerFilterVocalMode2Property : mixerFilterVocalMode1Property;
+    auto file = getSettingsFile();
+    if (file.existsAsFile())
+    {
+        auto json = juce::JSON::parse(file);
+        if (json.isObject())
+        {
+            if (json.hasProperty(key))
+                return static_cast<bool>(json.getProperty(key, false));
+            if (json.hasProperty(mixerFilterVocalModeProperty))
+                return static_cast<bool>(json.getProperty(mixerFilterVocalModeProperty, false));
+        }
+    }
+    return false;
+}
+
+void AudioEngine::setMixerFilterVocalModeSetting(int channelIdx, bool enabled)
+{
+    const char* key = (channelIdx == 1) ? mixerFilterVocalMode2Property : mixerFilterVocalMode1Property;
+    writeBoolSetting(key, enabled);
 }
 
 void AudioEngine::setCrossfader(float val, bool fromAutomix)

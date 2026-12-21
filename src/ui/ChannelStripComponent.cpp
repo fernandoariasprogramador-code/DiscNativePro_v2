@@ -1,7 +1,20 @@
 #include "ChannelStripComponent.h"
+#include "../audio/AudioEngine.h"
+#include "../audio/StemDspMath.h"
+#include "../services/StemSeparationService.h"
+#include "../services/LanguageManager.h"
 
-ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStrip, juce::Colour accent)
-    : index(channelIdx), strip(chStrip), deckColor(accent)
+namespace
+{
+inline float stemEqGainToKnob(float gain) noexcept
+{
+    const float g = juce::jlimit(0.0f, 1.5f, gain);
+    return (g <= 1.0f) ? (g * 0.5f) : (0.5f + (g - 1.0f));
+}
+}
+
+ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStrip, DeckPlayer& deckPlayer, juce::Colour accent)
+    : index(channelIdx), strip(chStrip), deck(deckPlayer), deckColor(accent)
 {
     // 1. Header Badge: "CH 1" or "CH 2"
     headerBadge.setText(index == 0 ? "CH 1" : "CH 2", juce::dontSendNotification);
@@ -12,26 +25,108 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
     headerBadge.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(headerBadge);
 
-    // 2. EQ Knobs & Filter
+    // 2. EQ Knobs & Filter (modos intercambiables EQ Clásico <-> Stems y FILTER <-> VOCALS)
     highKnob.setRange(0.0, 1.0, 0.01);
+    highKnob.setDoubleClickReturnValue(true, 0.5);
     highKnob.setValue(0.5);
-    highKnob.onValueChange = [this]() { strip.eqHigh.store((float)highKnob.getValue()); };
+    highKnob.onValueChange = [this]() {
+        const float val = (float)highKnob.getValue();
+        if (eqStemMode)
+        {
+            strip.eqHigh.store(0.5f);
+            deck.setStemEqGain(0, disc::stems::stemEqKnobToGain(val));
+        }
+        else
+        {
+            strip.eqHigh.store(val);
+        }
+    };
     addAndMakeVisible(highKnob);
 
     midKnob.setRange(0.0, 1.0, 0.01);
+    midKnob.setDoubleClickReturnValue(true, 0.5);
     midKnob.setValue(0.5);
-    midKnob.onValueChange = [this]() { strip.eqMid.store((float)midKnob.getValue()); };
+    midKnob.onValueChange = [this]() {
+        const float val = (float)midKnob.getValue();
+        if (eqStemMode)
+        {
+            strip.eqMid.store(0.5f);
+            deck.setStemEqGain(1, disc::stems::stemEqKnobToGain(val));
+        }
+        else
+        {
+            strip.eqMid.store(val);
+        }
+    };
     addAndMakeVisible(midKnob);
 
     lowKnob.setRange(0.0, 1.0, 0.01);
+    lowKnob.setDoubleClickReturnValue(true, 0.5);
     lowKnob.setValue(0.5);
-    lowKnob.onValueChange = [this]() { strip.eqLow.store((float)lowKnob.getValue()); };
+    lowKnob.onValueChange = [this]() {
+        const float val = (float)lowKnob.getValue();
+        if (eqStemMode)
+        {
+            strip.eqLow.store(0.5f);
+            deck.setStemEqGain(2, disc::stems::stemEqKnobToGain(val));
+        }
+        else
+        {
+            strip.eqLow.store(val);
+        }
+    };
     addAndMakeVisible(lowKnob);
 
     filterKnob.setRange(-1.0, 1.0, 0.01);
+    filterKnob.setDoubleClickReturnValue(true, 0.0);
     filterKnob.setValue(0.0);
-    filterKnob.onValueChange = [this]() { strip.filterKnob.store((float)filterKnob.getValue()); };
+    filterKnob.onValueChange = [this]() {
+        const float val = (float)filterKnob.getValue();
+        if (filterVocalMode)
+        {
+            strip.filterKnob.store(0.0f);
+            deck.setVocalStemBalance(val);
+            if (std::abs(val) > 0.01f && deck.isLoaded())
+            {
+                if (deck.isStemsReady())
+                    deck.setStemsActive(true);
+                else if (deck.isStems2Mode() && !deck.isStems2Active())
+                    deck.setStems2Active(true, true);
+            }
+        }
+        else
+        {
+            strip.filterKnob.store(val);
+        }
+    };
     addAndMakeVisible(filterKnob);
+
+    eqModeBtn.setIcon(LucideIcons::IconType::ChevronDown, 10.0f);
+    eqModeBtn.setCornerRadius(3.0f);
+    eqModeBtn.setTooltip(LanguageManager::trUtf8(
+        "Cambiar bloque EQ entre Clásico (HIGH/MID/LOW) y Stems (HIHAT/MELO/KICK)",
+        "Switch EQ block between Classic (HIGH/MID/LOW) and Stems (HIHAT/MELO/KICK)"));
+    eqModeBtn.onClick = [this]() { showEqModeMenu(); };
+    addAndMakeVisible(eqModeBtn);
+
+    filterModeBtn.setIcon(LucideIcons::IconType::ChevronDown, 10.0f);
+    filterModeBtn.setCornerRadius(3.0f);
+    filterModeBtn.setTooltip(LanguageManager::trUtf8(
+        "Cambiar perilla entre FILTER (LPF/HPF) y VOCALS (Instrumental ↔ A capella)",
+        "Switch knob between FILTER (LPF/HPF) and VOCALS (Instrumental ↔ Acapella)"));
+    filterModeBtn.onClick = [this]() { showFilterModeMenu(); };
+    addAndMakeVisible(filterModeBtn);
+
+    stemStatusBadge.setText("SEP...", juce::dontSendNotification);
+    stemStatusBadge.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+    stemStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(251, 191, 36));
+    stemStatusBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(40, 28, 12));
+    stemStatusBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(180, 110, 18));
+    stemStatusBadge.setJustificationType(juce::Justification::centred);
+    addChildComponent(stemStatusBadge);
+
+    applyEqStemMode(AudioEngine::getMixerEqStemModeSetting(index), false);
+    applyFilterVocalMode(AudioEngine::getMixerFilterVocalModeSetting(index), false);
 
     // 3. Channel Fader & Meter
     volumeFader.setLookAndFeel(&djLookAndFeel);
@@ -90,7 +185,144 @@ void ChannelStripComponent::setAiMixMode(bool active)
     midKnob.setVisible(showEq);
     lowKnob.setVisible(showEq);
     filterKnob.setVisible(showEq);
+    eqModeBtn.setVisible(showEq);
+    filterModeBtn.setVisible(showEq);
+    if (!showEq)
+        stemStatusBadge.setVisible(false);
     resized();
+}
+
+void ChannelStripComponent::applyEqStemMode(bool stemMode, bool userAction)
+{
+    eqStemMode = stemMode;
+    const juce::Colour neutralKnob(156, 163, 175);
+    const juce::Colour stemCol = UiPalette::accentBright;
+
+    if (stemMode)
+    {
+        highKnob.setLabelText("HIHAT");
+        midKnob.setLabelText("MELO");
+        lowKnob.setLabelText("KICK");
+        highKnob.setAccentColour(stemCol);
+        midKnob.setAccentColour(stemCol);
+        lowKnob.setAccentColour(stemCol);
+        eqModeBtn.setCustomColours(juce::Colour::fromRGB(22, 34, 52),
+                                   stemCol,
+                                   stemCol,
+                                   stemCol.withAlpha(0.75f));
+        strip.eqHigh.store(0.5f);
+        strip.eqMid.store(0.5f);
+        strip.eqLow.store(0.5f);
+        if (userAction)
+        {
+            deck.resetStemEqControls();
+            highKnob.setValue(0.5, juce::dontSendNotification);
+            midKnob.setValue(0.5, juce::dontSendNotification);
+            lowKnob.setValue(0.5, juce::dontSendNotification);
+        }
+        if (deck.isLoaded())
+            deck.requestFourStemSeparationAndActivate();
+    }
+    else
+    {
+        highKnob.setLabelText("HIGH");
+        midKnob.setLabelText("MID");
+        lowKnob.setLabelText("LOW");
+        highKnob.setAccentColour(neutralKnob);
+        midKnob.setAccentColour(neutralKnob);
+        lowKnob.setAccentColour(neutralKnob);
+        eqModeBtn.setCustomColours(juce::Colour::fromRGB(28, 33, 45),
+                                   juce::Colour::fromRGB(203, 213, 225),
+                                   juce::Colour::fromRGB(203, 213, 225),
+                                   juce::Colour::fromRGB(62, 72, 92));
+        stemStatusBadge.setVisible(false);
+        if (userAction)
+        {
+            deck.resetStemEqControls();
+            strip.eqHigh.store(0.5f);
+            strip.eqMid.store(0.5f);
+            strip.eqLow.store(0.5f);
+            highKnob.setValue(0.5, juce::dontSendNotification);
+            midKnob.setValue(0.5, juce::dontSendNotification);
+            lowKnob.setValue(0.5, juce::dontSendNotification);
+        }
+    }
+}
+
+void ChannelStripComponent::applyFilterVocalMode(bool vocalMode, bool userAction)
+{
+    filterVocalMode = vocalMode;
+    const juce::Colour neutralKnob(156, 163, 175);
+    const juce::Colour stemCol = UiPalette::accentBright;
+
+    if (vocalMode)
+    {
+        filterKnob.setLabelText("VOCALS");
+        filterKnob.setAccentColour(stemCol);
+        filterModeBtn.setCustomColours(juce::Colour::fromRGB(22, 34, 52),
+                                       stemCol,
+                                       stemCol,
+                                       stemCol.withAlpha(0.75f));
+        strip.filterKnob.store(0.0f);
+        if (userAction)
+        {
+            deck.setVocalStemBalance(0.0f);
+            filterKnob.setValue(0.0, juce::dontSendNotification);
+        }
+    }
+    else
+    {
+        filterKnob.setLabelText("FILTER");
+        filterKnob.setAccentColour(neutralKnob);
+        filterModeBtn.setCustomColours(juce::Colour::fromRGB(28, 33, 45),
+                                       juce::Colour::fromRGB(203, 213, 225),
+                                       juce::Colour::fromRGB(203, 213, 225),
+                                       juce::Colour::fromRGB(62, 72, 92));
+        if (userAction)
+        {
+            deck.setVocalStemBalance(0.0f);
+            strip.filterKnob.store(0.0f);
+            filterKnob.setValue(0.0, juce::dontSendNotification);
+        }
+    }
+}
+
+void ChannelStripComponent::showEqModeMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, LanguageManager::trUtf8("EQ Clásico (HIGH / MID / LOW)", "Classic EQ (HIGH / MID / LOW)"),
+                 true, !eqStemMode);
+    menu.addItem(2, LanguageManager::trUtf8("Stems (HIHAT / MELO / KICK)", "Stems (HIHAT / MELO / KICK)"),
+                 true, eqStemMode);
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(eqModeBtn),
+                       [safe = juce::Component::SafePointer<ChannelStripComponent>(this)](int res)
+                       {
+                           if (safe == nullptr || res == 0)
+                               return;
+                           const bool wantStem = (res == 2);
+                           AudioEngine::setMixerEqStemModeSetting(safe->index, wantStem);
+                           safe->applyEqStemMode(wantStem, true);
+                       });
+}
+
+void ChannelStripComponent::showFilterModeMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, LanguageManager::trUtf8("FILTER (LPF / HPF)", "FILTER (LPF / HPF)"),
+                 true, !filterVocalMode);
+    menu.addItem(2, LanguageManager::trUtf8("VOCALS (Inst ↔ Acapella)", "VOCALS (Inst ↔ Acapella)"),
+                 true, filterVocalMode);
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(filterModeBtn),
+                       [safe = juce::Component::SafePointer<ChannelStripComponent>(this)](int res)
+                       {
+                           if (safe == nullptr || res == 0)
+                               return;
+                           const bool wantVocal = (res == 2);
+                           AudioEngine::setMixerFilterVocalModeSetting(safe->index, wantVocal);
+                           safe->applyFilterVocalMode(wantVocal, true);
+                       });
 }
 
 void ChannelStripComponent::timerCallback()
@@ -118,11 +350,79 @@ void ChannelStripComponent::timerCallback()
     if (!midKnob.isMouseButtonDown())
         midKnob.setValue(strip.eqMid.load(), juce::dontSendNotification);
 
-    if (!lowKnob.isMouseButtonDown())
-        lowKnob.setValue(strip.eqLow.load(), juce::dontSendNotification);
+    const bool persistedEq = AudioEngine::getMixerEqStemModeSetting(index);
+    if (persistedEq != eqStemMode)
+        applyEqStemMode(persistedEq, false);
+    const bool persistedFilter = AudioEngine::getMixerFilterVocalModeSetting(index);
+    if (persistedFilter != filterVocalMode)
+        applyFilterVocalMode(persistedFilter, false);
+
+    const auto curFile = deck.isLoaded() ? deck.getCurrentFile() : juce::File();
+    if (curFile != lastTrackFile)
+    {
+        lastTrackFile = curFile;
+        if (eqStemMode && deck.isLoaded())
+        {
+            deck.setStemEqGain(0, disc::stems::stemEqKnobToGain((float)highKnob.getValue()));
+            deck.setStemEqGain(1, disc::stems::stemEqKnobToGain((float)midKnob.getValue()));
+            deck.setStemEqGain(2, disc::stems::stemEqKnobToGain((float)lowKnob.getValue()));
+            deck.requestFourStemSeparationAndActivate();
+        }
+        if (filterVocalMode && deck.isLoaded())
+            deck.setVocalStemBalance((float)filterKnob.getValue());
+    }
+
+    if (eqStemMode && deck.isLoaded() && !deck.isStemsReady())
+    {
+        if (++eqStemsPollTick >= 30)
+        {
+            eqStemsPollTick = 0;
+            if (deck.tryAttachStemsIfReady())
+                deck.setStemsActive(true);
+        }
+    }
+    else
+    {
+        eqStemsPollTick = 0;
+    }
+
+    const bool showSepBadge = !aiMixMode && eqStemMode && deck.isLoaded() && !deck.isStemsReady();
+    if (showSepBadge)
+    {
+        const float prog = StemSeparationService::getInstance().getProgressForPath(curFile.getFullPathName());
+        const auto txt = (prog > 0.01f)
+            ? ("SEP " + juce::String((int)std::round(prog * 100.0f)) + "%")
+            : juce::String("SEP...");
+        if (stemStatusBadge.getText() != txt)
+            stemStatusBadge.setText(txt, juce::dontSendNotification);
+    }
+    if (stemStatusBadge.isVisible() != showSepBadge)
+        stemStatusBadge.setVisible(showSepBadge);
+
+    if (eqStemMode)
+    {
+        if (!highKnob.isMouseButtonDown())
+            highKnob.setValue(stemEqGainToKnob(deck.getStemEqGain(0)), juce::dontSendNotification);
+        if (!midKnob.isMouseButtonDown())
+            midKnob.setValue(stemEqGainToKnob(deck.getStemEqGain(1)), juce::dontSendNotification);
+        if (!lowKnob.isMouseButtonDown())
+            lowKnob.setValue(stemEqGainToKnob(deck.getStemEqGain(2)), juce::dontSendNotification);
+    }
+    else
+    {
+        if (!highKnob.isMouseButtonDown())
+            highKnob.setValue(strip.eqHigh.load(), juce::dontSendNotification);
+
+        if (!midKnob.isMouseButtonDown())
+            midKnob.setValue(strip.eqMid.load(), juce::dontSendNotification);
+
+        if (!lowKnob.isMouseButtonDown())
+            lowKnob.setValue(strip.eqLow.load(), juce::dontSendNotification);
+    }
 
     if (!filterKnob.isMouseButtonDown())
-        filterKnob.setValue(strip.filterKnob.load(), juce::dontSendNotification);
+        filterKnob.setValue(filterVocalMode ? deck.getVocalStemBalance() : strip.filterKnob.load(),
+                            juce::dontSendNotification);
 }
 
 void ChannelStripComponent::paint(juce::Graphics& g)
@@ -195,6 +495,15 @@ void ChannelStripComponent::resized()
     lowKnob.setBounds(totalArea.removeFromTop(knobH).reduced(2, 1));
     totalArea.removeFromTop(knobSpacing);
     filterKnob.setBounds(totalArea.removeFromTop(knobH).reduced(2, 1));
+
+    const auto eqTopBounds = highKnob.getBounds();
+    eqModeBtn.setBounds(eqTopBounds.getRight() - 16, eqTopBounds.getY(), 16, 16);
+    stemStatusBadge.setBounds(eqTopBounds.getX(), eqTopBounds.getY(), 38, 12);
+    const auto fltBounds = filterKnob.getBounds();
+    filterModeBtn.setBounds(fltBounds.getRight() - 16, fltBounds.getY(), 16, 16);
+    eqModeBtn.toFront(false);
+    filterModeBtn.toFront(false);
+    stemStatusBadge.toFront(false);
 
     // 5. Volumen y VU: solo en modo clásico (en ONDA viven en el centro).
     if (!ondaMode)

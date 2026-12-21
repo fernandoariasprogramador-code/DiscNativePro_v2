@@ -334,7 +334,8 @@ void StemSeparationService::downloadModelIfMissingAsync(
     const juce::String& url,
     const juce::String& name,
     juce::int64 expectedBytes,
-    std::function<void(bool, const juce::String&)> onComplete)
+    std::function<void(bool, const juce::String&)> onComplete,
+    std::function<void(float)> onProgress)
 {
     if (url.isEmpty())
     {
@@ -343,7 +344,7 @@ void StemSeparationService::downloadModelIfMissingAsync(
         return;
     }
 
-    juce::Thread::launch([url, name, expectedBytes, onComplete]()
+    juce::Thread::launch([url, name, expectedBytes, onComplete, onProgress]()
     {
         const auto destDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
 #if JUCE_MAC
@@ -357,6 +358,8 @@ void StemSeparationService::downloadModelIfMissingAsync(
         if (target.existsAsFile() && target.getSize() == expectedBytes)
         {
             resetModelAvailabilityCache();
+            if (onProgress)
+                juce::MessageManager::callAsync([onProgress]() { onProgress(1.0f); });
             if (onComplete)
                 juce::MessageManager::callAsync([onComplete]() { onComplete(true, {}); });
             return;
@@ -390,6 +393,8 @@ void StemSeparationService::downloadModelIfMissingAsync(
         constexpr juce::int64 bufferSize = 64 * 1024;
         juce::HeapBlock<char> buffer((size_t)bufferSize);
         juce::int64 bytesWritten = 0;
+        const juce::int64 totalBytes = expectedBytes > 0 ? expectedBytes : stream->getTotalLength();
+        int lastPct = -1;
         while (!stream->isExhausted())
         {
             int read = stream->read(buffer.get(), (int)bufferSize);
@@ -398,6 +403,16 @@ void StemSeparationService::downloadModelIfMissingAsync(
             if (!out->write(buffer.get(), (size_t)read))
                 break;
             bytesWritten += read;
+            if (onProgress && totalBytes > 0)
+            {
+                const float frac = juce::jlimit(0.0f, 1.0f, (float)((double)bytesWritten / (double)totalBytes));
+                const int pct = (int)(frac * 100.0f);
+                if (pct != lastPct)
+                {
+                    lastPct = pct;
+                    juce::MessageManager::callAsync([onProgress, frac]() { onProgress(frac); });
+                }
+            }
         }
         out->flush();
         const bool written = out->getStatus().wasOk() && bytesWritten == expectedBytes;

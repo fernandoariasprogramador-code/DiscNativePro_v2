@@ -106,6 +106,12 @@ public:
     static void setAutomixCrossfaderCurveSetting(AutomixCrossfaderCurve curve);
     static int getWaveformFpsSetting();            // 30 (default) o 60
     static void setWaveformFpsSetting(int fps);
+    static bool getAutomixVocalStemsSetting();     // default false (solo caché existente)
+    static void setAutomixVocalStemsSetting(bool enabled);
+    static bool getMixerEqStemModeSetting(int channelIdx);     // 0=Deck1, 1=Deck2
+    static void setMixerEqStemModeSetting(int channelIdx, bool enabled);
+    static bool getMixerFilterVocalModeSetting(int channelIdx); // 0=Deck1, 1=Deck2
+    static void setMixerFilterVocalModeSetting(int channelIdx, bool enabled);
 
     void setCrossfader(float val, bool fromAutomix = false);
     void setAutomixTransitionActive(bool active) { automixTransitionActive.store(active, std::memory_order_release); }

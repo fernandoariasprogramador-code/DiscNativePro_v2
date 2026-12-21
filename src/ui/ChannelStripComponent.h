@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../audio/DjMixer.h"
+#include "../audio/DeckPlayer.h"
 #include "DjKnob.h"
 #include "VuMeter.h"
 #include "DjLookAndFeel.h"
@@ -11,7 +12,7 @@ class ChannelStripComponent : public juce::Component,
                              public juce::Timer
 {
 public:
-    ChannelStripComponent(int channelIdx, ChannelStrip& chStrip, juce::Colour accent);
+    ChannelStripComponent(int channelIdx, ChannelStrip& chStrip, DeckPlayer& deckPlayer, juce::Colour accent);
     ~ChannelStripComponent() override;
 
     void paint(juce::Graphics& g) override;
@@ -25,6 +26,7 @@ public:
 private:
     int index;
     ChannelStrip& strip;
+    DeckPlayer& deck;
     juce::Colour deckColor;
 
     juce::Label headerBadge;
@@ -33,6 +35,9 @@ private:
     DjKnob midKnob    { "MID",    juce::Colour::fromRGB(156, 163, 175) };
     DjKnob lowKnob    { "LOW",    juce::Colour::fromRGB(156, 163, 175) };
     DjKnob filterKnob { "FILTER", juce::Colour::fromRGB(156, 163, 175) };
+    DjButton eqModeBtn     { "" };
+    DjButton filterModeBtn { "" };
+    juce::Label stemStatusBadge;
 
     juce::Slider volumeFader;
     VuMeter vuMeter;
@@ -41,6 +46,15 @@ private:
     float faderSeparatorY { 0.0f };
     bool ondaMode { false };
     bool aiMixMode { false };
+    bool eqStemMode { false };
+    bool filterVocalMode { false };
+    juce::File lastTrackFile;
+    int eqStemsPollTick { 0 };
+
+    void applyEqStemMode(bool stemMode, bool userAction);
+    void applyFilterVocalMode(bool vocalMode, bool userAction);
+    void showEqModeMenu();
+    void showFilterModeMenu();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChannelStripComponent)
 };

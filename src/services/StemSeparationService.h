@@ -54,7 +54,8 @@ public:
     static void downloadModelIfMissingAsync(const juce::String& url,
                                             const juce::String& name,
                                             juce::int64 expectedBytes,
-                                            std::function<void(bool, const juce::String&)> onComplete);
+                                            std::function<void(bool, const juce::String&)> onComplete,
+                                            std::function<void(float)> onProgress = {});
 
     static void resetModelAvailabilityCache();
 

@@ -159,6 +159,9 @@ DeckPlayer::DeckPlayer(juce::AudioFormatManager& fm, juce::TimeSliceThread& thre
     }
     for (auto& g : stemGain)
         g.store(1.0f);
+    for (auto& g : stemEqGain)
+        g.store(1.0f);
+    vocalStemBalance.store(0.0f);
     scratchRing.setSize(2, scratchRingSize);
     scratchRing.clear();
     scratchTail.setSize(2, scratchTailSize);
@@ -438,6 +441,8 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         stemsActive.store(false);
         stemsInRam.store(false);
         stemsReady.store(false);
+        drumCrossover.reset();
+        stemsMixSmoother.setCurrentAndTargetValue(0.0f);
         for (auto& b : stemBuffers)
             b.setSize(2, 0, false, false, true);
         stems4RamBytes.store(0, std::memory_order_relaxed);
@@ -905,6 +910,26 @@ void DeckPlayer::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     if (loopScratch.getNumSamples() < juce::jmax (1, samplesPerBlockExpected))
         loopScratch.setSize (2, juce::jmax (1, samplesPerBlockExpected), false, true, true);
 
+    const double smootherSr = sampleRate > 0.0 ? sampleRate : 44100.0;
+    drumCrossover.prepare(smootherSr, disc::stems::ComplementaryDrumCrossover::kDefaultCutoffHz);
+    for (int s = 0; s < 4; ++s)
+    {
+        stemPadSmoother[(size_t)s].reset(smootherSr, 0.018);
+        stemPadSmoother[(size_t)s].setCurrentAndTargetValue(stemGain[(size_t)s].load());
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        stemEqSmoother[(size_t)k].reset(smootherSr, 0.018);
+        stemEqSmoother[(size_t)k].setCurrentAndTargetValue(stemEqGain[(size_t)k].load());
+    }
+    const auto vbInit = disc::stems::computeVocalBalance(vocalStemBalance.load());
+    vocalBalVocSmoother.reset(smootherSr, 0.018);
+    vocalBalVocSmoother.setCurrentAndTargetValue(vbInit.vocals);
+    vocalBalMusSmoother.reset(smootherSr, 0.018);
+    vocalBalMusSmoother.setCurrentAndTargetValue(vbInit.music);
+    stemsMixSmoother.reset(smootherSr, 0.015);
+    stemsMixSmoother.setCurrentAndTargetValue((stemsActive.load() && stemsInRam.load()) ? 1.0f : 0.0f);
+
     if (bufferingSource != nullptr)
         bufferingSource->prepareToPlay(samplesPerBlockExpected, sampleRate);
 
@@ -1208,10 +1233,27 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
         resamplingSource->getNextAudioBlock(bufferToFill);
     }
 
-    // P22: modo stems — la salida audible es la suma de stems con sus gains
-    // (original muteado). La posición de cada stem se deriva del cursor del
-    // master: hereda tempo, keylock, loops y seeks sin pipeline propio.
-    if (stemsActive.load() && stemsInRam.load())
+    // P22/P25: modo stems 4-stem en RAM o 2-stem en streaming, con suavizado
+    // de ganancias (~18 ms), división complementaria KICK/HIHAT a 220 Hz y
+    // crossfade anti-clics (~15 ms) entre audio original y stems.
+    const bool want4Stem = stemsActive.load() && stemsInRam.load();
+    const bool want2Stem = !want4Stem && stems2Engaged.load() && stems2Active.load();
+    const bool mixActiveOrFading = want4Stem || want2Stem
+                                || stemsMixSmoother.isSmoothing()
+                                || stemsMixSmoother.getCurrentValue() > 0.0001f;
+
+    if (mixActiveOrFading)
+    {
+        for (int s = 0; s < 4; ++s)
+            stemPadSmoother[(size_t)s].setTargetValue(stemGain[(size_t)s].load(std::memory_order_relaxed));
+        for (int k = 0; k < 3; ++k)
+            stemEqSmoother[(size_t)k].setTargetValue(stemEqGain[(size_t)k].load(std::memory_order_relaxed));
+        const auto vb = disc::stems::computeVocalBalance(vocalStemBalance.load(std::memory_order_relaxed));
+        vocalBalVocSmoother.setTargetValue(vb.vocals);
+        vocalBalMusSmoother.setTargetValue(vb.music);
+    }
+
+    if (stemsInRam.load() && (want4Stem || (!want2Stem && (stemsMixSmoother.isSmoothing() || stemsMixSmoother.getCurrentValue() > 0.0001f))))
     {
         auto* outBuf = bufferToFill.buffer;
         const int outCh = juce::jmin(outBuf->getNumChannels(), 2);
@@ -1226,47 +1268,85 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
             const double startSec = ((double)rpBefore - latencySec * origFileSampleRate) / origFileSampleRate;
             const double stepSec = (delta / origFileSampleRate) / (double)N;
 
-            for (int ch = 0; ch < outCh; ++ch)
-            {
-                auto* out = outBuf->getWritePointer(ch, bufferToFill.startSample);
-                for (int i = 0; i < N; ++i)
-                    out[i] = 0.0f; // original fuera
-            }
+            stemsMixSmoother.setTargetValue(want4Stem ? 1.0f : 0.0f);
 
+            const float* stemPtr[4][2] {};
+            int stemLen[4] {};
+            double stemSr[4] {};
             for (int s = 0; s < 4; ++s)
             {
-                const float g = stemGain[(size_t)s].load();
-                if (g <= 0.001f)
-                    continue;
                 const auto& buf = stemBuffers[(size_t)s];
-                if (buf.getNumSamples() <= 0)
-                    continue;
-                const double stemSr = stemSampleRate[(size_t)s] > 0.0 ? stemSampleRate[(size_t)s] : origFileSampleRate;
-                const int stemCh = juce::jmin(buf.getNumChannels(), 2);
+                stemLen[s] = buf.getNumSamples();
+                stemSr[s] = stemSampleRate[(size_t)s] > 0.0 ? stemSampleRate[(size_t)s] : origFileSampleRate;
+                if (stemLen[s] > 0)
+                {
+                    const int stemCh = juce::jmin(buf.getNumChannels(), 2);
+                    stemPtr[s][0] = buf.getReadPointer(0);
+                    stemPtr[s][1] = buf.getReadPointer(stemCh > 1 ? 1 : 0);
+                }
+            }
+
+            float* outPtr[2] {};
+            for (int ch = 0; ch < outCh; ++ch)
+                outPtr[ch] = outBuf->getWritePointer(ch, bufferToFill.startSample);
+
+            for (int i = 0; i < N; ++i)
+            {
+                const float gPadVoc = stemPadSmoother[0].getNextValue();
+                const float gPadDrm = stemPadSmoother[1].getNextValue();
+                const float gPadBas = stemPadSmoother[2].getNextValue();
+                const float gPadOth = stemPadSmoother[3].getNextValue();
+                const float gHihat  = stemEqSmoother[0].getNextValue();
+                const float gMelo   = stemEqSmoother[1].getNextValue();
+                const float gKick   = stemEqSmoother[2].getNextValue();
+                const float gBalVoc = vocalBalVocSmoother.getNextValue();
+                const float gBalMus = vocalBalMusSmoother.getNextValue();
+                const float mix     = stemsMixSmoother.getNextValue();
+                const float invMix  = 1.0f - mix;
+
+                const double sec = startSec + stepSec * (double)i;
+                const double posVoc = sec * stemSr[0];
+                const double posDrm = sec * stemSr[1];
+                const double posBas = sec * stemSr[2];
+                const double posOth = sec * stemSr[3];
 
                 for (int ch = 0; ch < outCh; ++ch)
                 {
-                    auto* out = outBuf->getWritePointer(ch, bufferToFill.startSample);
-                    const float* data = buf.getReadPointer(ch % stemCh);
-                    const int len = buf.getNumSamples();
-                    for (int i = 0; i < N; ++i)
-                        out[i] += g * readStemInterp(data, len, (startSec + stepSec * (double)i) * stemSr);
+                    const float voc = (stemPtr[0][ch] != nullptr) ? readStemInterp(stemPtr[0][ch], stemLen[0], posVoc) : 0.0f;
+                    const float drm = (stemPtr[1][ch] != nullptr) ? readStemInterp(stemPtr[1][ch], stemLen[1], posDrm) : 0.0f;
+                    const float bas = (stemPtr[2][ch] != nullptr) ? readStemInterp(stemPtr[2][ch], stemLen[2], posBas) : 0.0f;
+                    const float oth = (stemPtr[3][ch] != nullptr) ? readStemInterp(stemPtr[3][ch], stemLen[3], posOth) : 0.0f;
+
+                    float drmLow = 0.0f;
+                    float drmHigh = 0.0f;
+                    drumCrossover.splitSample(ch, drm, drmLow, drmHigh);
+
+                    const float stemSum = voc * (gPadVoc * gBalVoc)
+                                        + (drmLow * gKick + drmHigh * gHihat) * (gPadDrm * gBalMus)
+                                        + bas * (gPadBas * gKick * gBalMus)
+                                        + oth * (gPadOth * gMelo * gBalMus);
+
+                    outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
                 }
             }
         }
         else
         {
-            // Seek/reversa/loop wrap: silencio limpio hasta que el cursor
-            // vuelva a avanzar de forma continua.
-            for (int ch = 0; ch < outCh; ++ch)
-                outBuf->clear(ch, bufferToFill.startSample, N);
+            drumCrossover.reset();
+            if (want4Stem)
+            {
+                // Seek/reversa/loop wrap: silencio limpio hasta que el cursor
+                // vuelva a avanzar de forma continua.
+                for (int ch = 0; ch < outCh; ++ch)
+                    outBuf->clear(ch, bufferToFill.startSample, N);
+            }
+            else
+            {
+                stemsMixSmoother.setCurrentAndTargetValue(0.0f);
+            }
         }
     }
-    // P25: modo 2-stem en streaming. Misma matemática de cursor que P22; si el
-    // tramo del bloque está dentro de la zona separada, la salida es VOC/INST
-    // del anillo (original muteado); si no, la mezcla original sigue sonando
-    // sin cortes hasta que el worker la cubra (degradación elegante).
-    else if (stems2Engaged.load() && stems2Active.load())
+    else if (stems2Engaged.load() && (stems2Active.load() || stemsMixSmoother.isSmoothing() || stemsMixSmoother.getCurrentValue() > 0.0001f))
     {
         auto* outBuf = bufferToFill.buffer;
         const int outCh = juce::jmin(outBuf->getNumChannels(), 2);
@@ -1290,49 +1370,89 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
             const bool covered = cached
                 ? (end44 <= (double)stems2CacheLen44 - 2.0)
                 : (begin44 >= (double)(cStart + 1) && end44 <= (double)(wEnd - 2));
-            stems2Covered.store(covered);
+            stems2Covered.store(want2Stem && covered);
 
             if (covered)
             {
-                const float gV = stemGain[0].load();
-                const float gI = stemGain[1].load();
+                stemsMixSmoother.setTargetValue(want2Stem ? 1.0f : 0.0f);
+                float* outPtr[2] {};
+                for (int ch = 0; ch < outCh; ++ch)
+                    outPtr[ch] = outBuf->getWritePointer(ch, bufferToFill.startSample);
+
                 if (cached)
                 {
-                    // Caché completa en RAM: lectura directa a 44.1 kHz.
                     const int cLen = (int)stems2CacheLen44;
-                    for (int ch = 0; ch < outCh; ++ch)
+                    const float* vPtr[2] {
+                        stems2CacheBuf[0].getReadPointer(0),
+                        stems2CacheBuf[0].getReadPointer(outCh > 1 ? 1 : 0)
+                    };
+                    const float* iPtr[2] {
+                        stems2CacheBuf[1].getReadPointer(0),
+                        stems2CacheBuf[1].getReadPointer(outCh > 1 ? 1 : 0)
+                    };
+                    for (int i = 0; i < N; ++i)
                     {
-                        auto* out = outBuf->getWritePointer(ch, bufferToFill.startSample);
-                        const auto cIdx = (size_t)juce::jmin(ch, 1);
-                        const auto* vD = stems2CacheBuf[0].getReadPointer((int)cIdx);
-                        const auto* iD = stems2CacheBuf[1].getReadPointer((int)cIdx);
-                        for (int i = 0; i < N; ++i)
+                        const float gPadVoc = stemPadSmoother[0].getNextValue();
+                        const float gPadIns = stemPadSmoother[1].getNextValue();
+                        (void)stemPadSmoother[2].getNextValue();
+                        (void)stemPadSmoother[3].getNextValue();
+                        for (int k = 0; k < 3; ++k)
+                            (void)stemEqSmoother[(size_t)k].getNextValue();
+                        const float gBalVoc = vocalBalVocSmoother.getNextValue();
+                        const float gBalMus = vocalBalMusSmoother.getNextValue();
+                        const float mix     = stemsMixSmoother.getNextValue();
+                        const float invMix  = 1.0f - mix;
+                        const double p44    = (startSec + stepSec * (double)i) * 44100.0;
+
+                        for (int ch = 0; ch < outCh; ++ch)
                         {
-                            const double p44 = (startSec + stepSec * (double)i) * 44100.0;
-                            out[i] = gV * readStemInterp(vD, cLen, p44)
-                                   + gI * readStemInterp(iD, cLen, p44);
+                            const float v = readStemInterp(vPtr[ch], cLen, p44);
+                            const float ins = readStemInterp(iPtr[ch], cLen, p44);
+                            const float stemSum = v * (gPadVoc * gBalVoc) + ins * (gPadIns * gBalMus);
+                            outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
                         }
                     }
                 }
                 else
                 {
-                    for (int ch = 0; ch < outCh; ++ch)
+                    for (int i = 0; i < N; ++i)
                     {
-                        auto* out = outBuf->getWritePointer(ch, bufferToFill.startSample);
-                        for (int i = 0; i < N; ++i)
+                        const float gPadVoc = stemPadSmoother[0].getNextValue();
+                        const float gPadIns = stemPadSmoother[1].getNextValue();
+                        (void)stemPadSmoother[2].getNextValue();
+                        (void)stemPadSmoother[3].getNextValue();
+                        for (int k = 0; k < 3; ++k)
+                            (void)stemEqSmoother[(size_t)k].getNextValue();
+                        const float gBalVoc = vocalBalVocSmoother.getNextValue();
+                        const float gBalMus = vocalBalMusSmoother.getNextValue();
+                        const float mix     = stemsMixSmoother.getNextValue();
+                        const float invMix  = 1.0f - mix;
+                        const double p44    = (startSec + stepSec * (double)i) * 44100.0;
+
+                        for (int ch = 0; ch < outCh; ++ch)
                         {
-                            const double p44 = (startSec + stepSec * (double)i) * 44100.0;
-                            out[i] = gV * readStems2Ring(stems2Ring[0], ch, p44, origin)
-                                   + gI * readStems2Ring(stems2Ring[1], ch, p44, origin);
+                            const float v = readStems2Ring(stems2Ring[0], ch, p44, origin);
+                            const float ins = readStems2Ring(stems2Ring[1], ch, p44, origin);
+                            const float stemSum = v * (gPadVoc * gBalVoc) + ins * (gPadIns * gBalMus);
+                            outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
                         }
                     }
                 }
+            }
+            else
+            {
+                stemsMixSmoother.setCurrentAndTargetValue(0.0f);
             }
         }
         else
         {
             stems2Covered.store(false);
+            stemsMixSmoother.setCurrentAndTargetValue(0.0f);
         }
+    }
+    else if (stemsMixSmoother.isSmoothing() || stemsMixSmoother.getCurrentValue() > 0.0001f)
+    {
+        stemsMixSmoother.setCurrentAndTargetValue(0.0f);
     }
 
     writeScratchRing(bufferToFill); // historial para la reversa del scratch
@@ -1555,6 +1675,7 @@ void DeckPlayer::applyPendingSeek(double targetSec)
     // medir samplesPerOutput (salia ~0.02 y el tramo del loop se estimaba mal,
     // de ahi que el loop siguiera desplazandose).
     seekJustApplied = true;
+    drumCrossover.reset();
     // P26: el cursor vive en muestras de archivo — la conversión usa file-rate.
     double sr = origFileSampleRate > 0.0 ? origFileSampleRate : currentSampleRate;
     double dur = trackDurationSeconds.load();
@@ -1630,7 +1751,7 @@ void DeckPlayer::setStemGainDeferred(int stemIndex, float gain, double atSec)
     PendingAction action;
     action.type = PendingAction::Type::StemSet;
     action.stemIndex = stemIndex;
-    action.stemGain = juce::jlimit(0.0f, 1.0f, gain);
+    action.stemGain = juce::jlimit(0.0f, 1.5f, gain);
     action.targetSec = atSec;
     enqueuePendingAction(action);
 }
@@ -1861,6 +1982,30 @@ void DeckPlayer::startStemsLoad(const juce::String& dir, int generation)
             publishVocalActivity(std::move(vocal));
         });
     });
+}
+
+bool DeckPlayer::requestFourStemSeparationAndActivate()
+{
+    if (!loaded.load())
+        return false;
+    const double durSec = trackDurationSeconds.load();
+    if (durSec <= 0.0 || durSec > 900.0)
+        return false;
+    if (stemsReady.load())
+    {
+        setStemsActive(true);
+        return true;
+    }
+    autoActivate4StemOnReady.store(true);
+    if (tryAttachStemsIfReady())
+        return true;
+    if (StemSeparationService::isModelAvailable())
+    {
+        StemSeparationService::getInstance().maybeEnqueue(currentFile);
+        return true;
+    }
+    autoActivate4StemOnReady.store(false);
+    return false;
 }
 
 bool DeckPlayer::tryAttachStemsIfReady()
@@ -2325,7 +2470,11 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
                     winStart = (juce::int64)rd;
                     winLen = toRead;
                     srcBuf.setSize(2, (int)toRead, false, false, false);
-                    reader->read(&srcBuf, 0, (int)toRead, winStart, true, true);
+                    if (!reader->read(&srcBuf, 0, (int)toRead, winStart, true, true))
+                    {
+                        srcBuf.clear();
+                        return 0;
+                    }
                 }
                 std::memcpy(inL.data(), srcBuf.getReadPointer(0), sizeof(float) * (size_t)toRead);
                 std::memcpy(inR.data(), srcBuf.getReadPointer(1), sizeof(float) * (size_t)toRead);
@@ -2341,7 +2490,11 @@ void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> read
                     winStart = i0;
                     winLen = juce::jmin((juce::int64) 65536, totalSrc - (juce::int64) i0);
                     srcBuf.setSize(2, (int)winLen, false, false, false);
-                    reader->read(&srcBuf, 0, (int)winLen, winStart, true, true);
+                    if (!reader->read(&srcBuf, 0, (int)winLen, winStart, true, true))
+                    {
+                        srcBuf.clear();
+                        return 0;
+                    }
                 }
                 const float p = (float)(rd - (double)winStart);
                 const int j0 = (int)p;

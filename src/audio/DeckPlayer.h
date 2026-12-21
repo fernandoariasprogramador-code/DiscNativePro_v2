@@ -12,6 +12,7 @@
 #include "TrackSection.h"
 #include "TrackStructureAnalyzer.h"
 #include "KeyDetector.h"
+#include "StemDspMath.h"
 #include "../services/PerfMonitor.h"
 
 class StretchAdapter; // PIMPL: signalsmith-stretch (pesado) no contamina los TUs que incluyen esto
@@ -99,8 +100,33 @@ public:
     void setStemGain(int index, float gain)
     {
         if (index >= 0 && index < 4)
-            stemGain[(size_t)index].store(juce::jlimit(0.0f, 1.0f, gain));
+            stemGain[(size_t)index].store(juce::jlimit(0.0f, 1.5f, gain));
     }
+    // Perillas continuas estilo VirtualDJ (0=HIHAT, 1=MELO, 2=KICK; rango 0.0..1.5)
+    // y balance vocal bipolar (VOCALS: -1.0 instrumental, 0.0 normal, +1.0 a capella).
+    void setStemEqGain(int index, float gain) noexcept
+    {
+        if (index >= 0 && index < 3)
+            stemEqGain[(size_t)index].store(juce::jlimit(0.0f, 1.5f, gain), std::memory_order_relaxed);
+    }
+    float getStemEqGain(int index) const noexcept
+    {
+        return (index >= 0 && index < 3) ? stemEqGain[(size_t)index].load(std::memory_order_relaxed) : 1.0f;
+    }
+    void setVocalStemBalance(float balance) noexcept
+    {
+        vocalStemBalance.store(juce::jlimit(-1.0f, 1.0f, balance), std::memory_order_relaxed);
+    }
+    float getVocalStemBalance() const noexcept
+    {
+        return vocalStemBalance.load(std::memory_order_relaxed);
+    }
+    void resetStemEqControls() noexcept
+    {
+        for (auto& g : stemEqGain)
+            g.store(1.0f, std::memory_order_relaxed);
+    }
+    bool requestFourStemSeparationAndActivate();
     static const char* stemName(int index)
     {
         static const char* names[] = { "vocals", "drums", "bass", "other" };
@@ -499,6 +525,14 @@ private:
     std::atomic<bool> stemsActive { false };  // modo stems: original muteado
     std::atomic<bool> stemsInRam { false };
     std::array<std::atomic<float>, 4> stemGain;
+    std::array<std::atomic<float>, 3> stemEqGain; // 0=HIHAT, 1=MELO, 2=KICK (neutral 1.0f)
+    std::atomic<float> vocalStemBalance { 0.0f }; // -1..+1 (centro 0.0f)
+    std::array<juce::LinearSmoothedValue<float>, 4> stemPadSmoother;
+    std::array<juce::LinearSmoothedValue<float>, 3> stemEqSmoother;
+    juce::LinearSmoothedValue<float> vocalBalVocSmoother;
+    juce::LinearSmoothedValue<float> vocalBalMusSmoother;
+    juce::LinearSmoothedValue<float> stemsMixSmoother;
+    disc::stems::ComplementaryDrumCrossover drumCrossover;
     juce::AudioBuffer<float> stemBuffers[4];
     double stemSampleRate[4] { 0.0, 0.0, 0.0, 0.0 };
     double origFileSampleRate { 44100.0 };

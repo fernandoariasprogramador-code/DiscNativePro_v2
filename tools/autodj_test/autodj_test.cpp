@@ -7,6 +7,7 @@
 #include "audio/AutomixPhaseMath.h"
 #include "audio/AutomixCrossfadeMath.h"
 #include "audio/ProjectAudioFormats.h"
+#include "audio/StemDspMath.h"
 #include "services/LibraryCacheManager.h"
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
@@ -1604,6 +1605,82 @@ int main(int argc, char** argv)
         const auto quietCol = WaveformTheme::computeBlendedRgbColour(0.03f, 0.03f, 0.03f);
         check(std::max({ quietCol.getRed(), quietCol.getGreen(), quietCol.getBlue() }) >= 80,
               "WaveformTheme RGB: quiet passages preserve minimum readable brightness");
+    }
+
+    // --- StemDspMath: complementary crossover, smoothed sweeps & crossfade ---
+    {
+        disc::stems::ComplementaryDrumCrossover xover;
+        xover.prepare(44100.0, 220.0);
+
+        float maxUnityErr = 0.0f;
+        float lowRmsLowFreq = 0.0f;
+        float highRmsLowFreq = 0.0f;
+        float lowRmsHighFreq = 0.0f;
+        float highRmsHighFreq = 0.0f;
+        for (int i = 0; i < 4096; ++i)
+        {
+            const double t = (double)i / 44100.0;
+            const float sig60 = 0.7f * std::sin(2.0f * 3.14159265f * 60.0f * (float)t);
+            float lo = 0.0f, hi = 0.0f;
+            xover.splitSample(0, sig60, lo, hi);
+            maxUnityErr = std::max(maxUnityErr, std::abs((lo + hi) - sig60));
+            if (i >= 1024)
+            {
+                lowRmsLowFreq += lo * lo;
+                highRmsLowFreq += hi * hi;
+            }
+        }
+        xover.reset();
+        for (int i = 0; i < 4096; ++i)
+        {
+            const double t = (double)i / 44100.0;
+            const float sig8k = 0.7f * std::sin(2.0f * 3.14159265f * 8000.0f * (float)t);
+            float lo = 0.0f, hi = 0.0f;
+            xover.splitSample(1, sig8k, lo, hi);
+            maxUnityErr = std::max(maxUnityErr, std::abs((lo + hi) - sig8k));
+            if (i >= 1024)
+            {
+                lowRmsHighFreq += lo * lo;
+                highRmsHighFreq += hi * hi;
+            }
+        }
+        check(maxUnityErr < 1e-6f, "StemDspMath: drumsLow + drumsHigh == drums (unity sum)");
+        check(lowRmsLowFreq > highRmsLowFreq * 5.0f && highRmsHighFreq > lowRmsHighFreq * 100.0f,
+              "StemDspMath: 220 Hz crossover routes kick low and hihat high cleanly");
+
+        // Rapid sweep VOCALS (-1 -> 0 -> +1) and KICK (1 -> 0 -> 1) without clicks
+        juce::LinearSmoothedValue<float> vocSm, musSm, kickSm, mixSm;
+        vocSm.reset(44100.0, 0.018);
+        musSm.reset(44100.0, 0.018);
+        kickSm.reset(44100.0, 0.018);
+        mixSm.reset(44100.0, 0.015);
+        const auto vbStart = disc::stems::computeVocalBalance(-1.0f);
+        vocSm.setCurrentAndTargetValue(vbStart.vocals);
+        musSm.setCurrentAndTargetValue(vbStart.music);
+        kickSm.setCurrentAndTargetValue(1.0f);
+        mixSm.setCurrentAndTargetValue(0.0f); // starts on original audio
+
+        float prevOut = 0.5f; // constant orig +0.5 -> crossfading into -0.5 stems
+        float maxStep = 0.0f;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            const float vBal = (blk < 6) ? -1.0f : (blk < 13 ? 0.0f : 1.0f);
+            const float kGain = (blk >= 4 && blk <= 10) ? 0.0f : 1.0f;
+            const auto vb = disc::stems::computeVocalBalance(vBal);
+            vocSm.setTargetValue(vb.vocals);
+            musSm.setTargetValue(vb.music);
+            kickSm.setTargetValue(kGain);
+            mixSm.setTargetValue(1.0f);
+            for (int i = 0; i < 256; ++i)
+            {
+                const float mix = mixSm.getNextValue();
+                const float stemOut = 0.5f * vocSm.getNextValue() - 0.5f * musSm.getNextValue() * kickSm.getNextValue();
+                const float out = 0.5f * (1.0f - mix) + stemOut * mix;
+                maxStep = std::max(maxStep, std::abs(out - prevOut));
+                prevOut = out;
+            }
+        }
+        check(maxStep < 0.01f, "StemDspMath: rapid VOCALS/KICK sweep and orig->stems crossfade have no click steps");
     }
 
     tempRoot.deleteRecursively();

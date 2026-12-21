@@ -2451,8 +2451,45 @@ void DeckComponent::resized()
     }
     auto narrow = [this](int w) { return ondaMode ? juce::jmax(16, static_cast<int>(static_cast<float>(w) * 0.85f)) : w; };
 
-    // 2b. Hot Cue pads row (28px)
-    auto hotCueRow = area.removeFromBottom(28);
+    int hotCueH = 28, hotCueGap = 6;
+    int stemsH = 22, stemsGap = 4;
+    int perfH = 24, perfGap = 6;
+    int transportH = 36, keyGap = 8, keyRowH = 28, keyAir = 8;
+
+    stemsRowShown = deck.isStemsMasterAvailable() || deck.isStemsMasterActive();
+
+    // Garantizar que en Modo Ondas a 1280x720 KEY / BEAT GRID conserve >= 24 px.
+    if (ondaMode)
+    {
+        auto calcWanted = [&]()
+        {
+            return hotCueH + hotCueGap
+                 + (stemsRowShown ? stemsH + stemsGap : 0)
+                 + perfH + perfGap
+                 + transportH + keyGap + keyRowH + keyAir;
+        };
+
+        const int availTotal = area.getHeight();
+        if (availTotal < calcWanted())
+        {
+            hotCueGap = stemsGap = perfGap = 2;
+            keyGap = keyAir = 3;
+        }
+        if (availTotal < calcWanted())
+        {
+            hotCueH = 25;
+            stemsH = 20;
+            perfH = 22;
+            transportH = 32;
+            keyRowH = 24;
+            keyGap = keyAir = 2;
+        }
+        if (stemsRowShown && availTotal < calcWanted())
+            stemsRowShown = false;
+    }
+
+    // 2b. Hot Cue pads row
+    auto hotCueRow = area.removeFromBottom(hotCueH);
     hotCueRowLabel.setBounds(hotCueRow.removeFromLeft(narrow(56)).reduced(2, 0));
     hotCueRow.removeFromLeft(2);
     magicCuesButton.setBounds(hotCueRow.removeFromLeft(narrow(34)).reduced(1, 0));
@@ -2465,22 +2502,16 @@ void DeckComponent::resized()
         if (i < DeckPlayer::numHotCues - 1)
             hotCueRow.removeFromLeft(padGap);
     }
-    area.removeFromBottom(6);
+    area.removeFromBottom(hotCueGap);
 
-    // 2c-bis. Fila de stems (22px, solo si la pista tiene stems listos).
-    // Sin visibilidad explícita los botones quedaban con sus bounds viejos
-    // superpuestos a HOT CUE al cambiar a una pista sin stems.
-    stemsRowShown = deck.isStemsMasterAvailable() || deck.isStemsMasterActive();
+    // 2c-bis. Fila de stems (solo si cabe sin sacrificar KEY / BEAT GRID en Modo Ondas).
     stemsMasterButton.setVisible(stemsRowShown);
-    // Mismo gating que refreshStemButtons(): en modo 2-stem solo viven VOC/INST.
-    // Acá se aplicaba "los 4" sin mirar el modo, y como el rótulo ya estaba al
-    // día (stems2ModeShown) nadie lo volvía a ocultar: salían DRM/BAS/OTH encima.
     const bool twoStemRow = deck.isStems2Mode();
     for (int i = 0; i < 4; ++i)
         stemButtons[static_cast<size_t>(i)].setVisible(stemsRowShown && (!twoStemRow || i < 2));
     if (stemsRowShown)
     {
-        auto stemsRow = area.removeFromBottom(22);
+        auto stemsRow = area.removeFromBottom(stemsH);
         stemsMasterButton.setBounds(stemsRow.removeFromLeft(48).reduced(1, 0));
         stemsRow.removeFromLeft(6);
         int stemW = (stemsRow.getWidth() - 18) / 4;
@@ -2490,12 +2521,11 @@ void DeckComponent::resized()
             if (i < 3)
                 stemsRow.removeFromLeft(6);
         }
-        area.removeFromBottom(4);
+        area.removeFromBottom(stemsGap);
     }
 
-    // 2c. Performance row (24px). En ONDA el orden pedido es:
-    // <REPEAT+flechas> <‹ Beat Jump size ›> ROLL LoopRollSize SLIP.
-    auto perfRow = area.removeFromBottom(24);
+    // 2c. Performance row
+    auto perfRow = area.removeFromBottom(perfH);
     if (ondaMode)
     {
         loopPrevButton.setBounds(perfRow.removeFromLeft(narrow(28)).reduced(1, 0));
@@ -2513,39 +2543,32 @@ void DeckComponent::resized()
     // P66: ROLL ocupa todo el ancho que queda entre Beat Jump y los botones
     // de la derecha (LoopRollSize / SLIP), también en modo ONDA.
     rollPadButton.setBounds(perfRow.reduced(1, 0));
-    area.removeFromBottom(6); // aire entre la fila de performance y PLAY/CUE/Loop
+    area.removeFromBottom(perfGap); // aire entre la fila de performance y PLAY/CUE/Loop
 
-    // 3. Zona inferior: barra de transporte (36 px) y, en ONDA, una fila KEY
-    // (28 px) DEBAJO de PLAY|CUE|SYNC. Se saca un solo bloque y se reparte de
-    // arriba abajo para que el orden visual sea correcto (P73b).
-    // F12: en ventanas bajas este bloque era lo último en tallarse y la fila
-    // KEY/GRID se quedaba en ~4 px. Primero se comen los aires (8 -> 4) y luego
-    // la fila, con un mínimo legible de 20 px; el déficit restante lo absorbe
-    // el jog wheel.
-    int keyGap = 8, keyRowH = 28, keyAir = 8;
+    // 3. Zona inferior: barra de transporte y, en ONDA, fila KEY/GRID debajo.
     if (ondaMode)
     {
-        const int wanted = 36 + keyGap + keyRowH + keyAir;
+        const int wanted = transportH + keyGap + keyRowH + keyAir;
         if (const int avail = area.getHeight(); avail < wanted)
         {
-            keyGap = keyAir = 4;
-            // L6: el suelo de 20 px se aplicaba al PEDIDO, no a lo que realmente
-            // había. Con avail < 64 el bottomHeight seguía superando al área y
-            // removeFromTop() dejaba la fila KEY en rectángulos vacíos (0 px)
-            // aunque el transporte sobreviviera. Si no cabe transporte + aires +
-            // fila mínima, la fila se sacrifica entera en vez de dibujarse rota.
-            if (avail >= 36 + keyGap + keyAir + 20)
-                keyRowH = avail - 36 - keyGap - keyAir;
+            keyGap = keyAir = 2;
+            if (avail >= transportH + keyGap + keyAir + 24)
+                keyRowH = avail - transportH - keyGap - keyAir;
+            else if (avail >= 28 + 24 + 2)
+            {
+                keyRowH = 24;
+                transportH = juce::jmax(28, avail - keyGap - keyAir - keyRowH);
+            }
             else
-                keyRowH = keyAir = 0;
+            {
+                keyRowH = juce::jmax(0, avail - transportH - keyGap - keyAir);
+            }
         }
     }
-    // L6: clamp al alto disponible real, en ambos modos (antes el modo clásico
-    // pedía 36 px fijos sin mirar cuánto quedaba tras el workspace central).
-    const int bottomHeight = juce::jmin(ondaMode ? 36 + keyGap + keyRowH + keyAir : 36,
+    const int bottomHeight = juce::jmin(ondaMode ? transportH + keyGap + keyRowH + keyAir : transportH,
                                         area.getHeight());
     auto bottomSection = area.removeFromBottom(bottomHeight);
-    auto bottomBar = bottomSection.removeFromTop(36);
+    auto bottomBar = bottomSection.removeFromTop(juce::jmin(transportH, bottomSection.getHeight()));
     int thirdW = (bottomBar.getWidth() - 16) / 3;
 
     playButton.setBounds(bottomBar.removeFromLeft(thirdW).reduced(2, 0));

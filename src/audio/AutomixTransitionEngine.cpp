@@ -3,6 +3,7 @@
 #include "AutomixCrossfadeMath.h"
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
+#include "../services/StemSeparationService.h"
 #include <algorithm>
 #include <cmath>
 
@@ -373,8 +374,12 @@ void AutomixTransitionEngine::update()
         {
             if (!deckA.isStemsReady() && !deckA.isStems2Active())
             {
-                deckA.setStems2Active(true, /*persistCache=*/false);
-                stemActivatedOnOutDeck = true;
+                const bool hasDiskStems2 = StemSeparationService::stems2DirFor(deckA.getCurrentFile()).isDirectory();
+                if (hasDiskStems2 || AudioEngine::getAutomixVocalStemsSetting())
+                {
+                    deckA.setStems2Active(true, /*persistCache=*/false);
+                    stemActivatedOnOutDeck = true;
+                }
             }
         }
 
@@ -433,8 +438,12 @@ void AutomixTransitionEngine::update()
         {
             if (!deckA.isStemsReady() && !deckA.isStems2Active())
             {
-                deckA.setStems2Active(true, /*persistCache=*/false);
-                stemActivatedOnOutDeck = true;
+                const bool hasDiskStems2 = StemSeparationService::stems2DirFor(deckA.getCurrentFile()).isDirectory();
+                if (hasDiskStems2 || AudioEngine::getAutomixVocalStemsSetting())
+                {
+                    deckA.setStems2Active(true, /*persistCache=*/false);
+                    stemActivatedOnOutDeck = true;
+                }
             }
         }
 

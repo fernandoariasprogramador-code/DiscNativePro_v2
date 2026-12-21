@@ -10,6 +10,10 @@
 #include <thread>
 #include <vector>
 
+#if JUCE_WINDOWS
+extern "C" OrtStatus* __stdcall OrtSessionOptionsAppendExecutionProvider_DML (OrtSessionOptions*, int);
+#endif
+
 namespace
 {
 constexpr int kSampleRate = 44100;
@@ -181,20 +185,66 @@ bool OnnxStemEngine::init(juce::String* error, bool preferCoreML)
 
     auto* api = ortApi();
     ORT_CHECK(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "DiscNativeStems", &impl->env), error);
-    ORT_CHECK(api->CreateSessionOptions(&impl->options), error);
 
-    // Freno térmico: tope de 4 hilos intra-op (mitad de núcleos, entre 1 y 4) e inter-op = 1
-    // para evitar saturación térmica y ruido de ventiladores sin ahogar el audio en vivo.
     const int hw = (int)std::thread::hardware_concurrency();
     const int intraThreads = std::clamp(hw > 0 ? hw / 2 : 2, 1, 4);
-    (void)api->SetIntraOpNumThreads(impl->options, intraThreads);
-    (void)api->SetInterOpNumThreads(impl->options, 1);
-    disableOnnxSpinning(api, impl->options);
+
+    auto configureBaseOptions = [&](OrtSessionOptions* opts)
+    {
+        // Freno térmico: tope de 4 hilos intra-op (mitad de núcleos, entre 1 y 4) e inter-op = 1
+        // para evitar saturación térmica y ruido de ventiladores sin ahogar el audio en vivo.
+        (void)api->SetIntraOpNumThreads(opts, intraThreads);
+        (void)api->SetInterOpNumThreads(opts, 1);
+        disableOnnxSpinning(api, opts);
+    };
+
+    auto logEpStatus = [] (const juce::String& line)
+    {
+        juce::Logger::writeToLog (line);
+        auto logFile = juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                           .getSiblingFile ("stems-ort.log");
+        logFile.appendText (juce::Time::getCurrentTime().toISO8601 (true) + "  " + line + "\n");
+    };
+
+    ORT_CHECK(api->CreateSessionOptions(&impl->options), error);
+    configureBaseOptions(impl->options);
+
+    bool dmlRequested = false;
+
+#if JUCE_WINDOWS
+    juce::ignoreUnused(preferCoreML);
+    const bool forceCpuStems = juce::SystemStats::getEnvironmentVariable("DISCNATIVE_FORCE_CPU_STEMS", {}).isNotEmpty();
+    if (forceCpuStems)
+    {
+        (void)api->AddSessionConfigEntry(impl->options, "session.deterministic_compute", "1");
+        logEpStatus("stems4: modo CPU forzado por DISCNATIVE_FORCE_CPU_STEMS (" + juce::String(intraThreads) + " hilos)");
+    }
+    else
+    {
+        // DirectML requiere ejecución secuencial, mem_pattern desactivado y opt básica para evitar fallos en fusión.
+        (void)api->SetSessionExecutionMode(impl->options, ORT_SEQUENTIAL);
+        (void)api->DisableMemPattern(impl->options);
+        (void)api->SetSessionGraphOptimizationLevel(impl->options, ORT_ENABLE_BASIC);
+        if (auto* dmlStatus = OrtSessionOptionsAppendExecutionProvider_DML(impl->options, 0))
+        {
+            const auto dmlErr = juce::String::fromUTF8(api->GetErrorMessage(dmlStatus));
+            api->ReleaseStatus(dmlStatus);
+            // Fallback silencioso a CPU con determinismo activo si no hay GPU DirectML válida.
+            (void)api->SetSessionGraphOptimizationLevel(impl->options, ORT_ENABLE_ALL);
+            (void)api->AddSessionConfigEntry(impl->options, "session.deterministic_compute", "1");
+            logEpStatus("stems4: DirectML no disponible (" + dmlErr + "), usando CPU ("
+                        + juce::String(intraThreads) + " hilos)");
+        }
+        else
+        {
+            dmlRequested = true;
+            logEpStatus("stems4: DirectML (GPU) activado");
+        }
+    }
+#elif JUCE_MAC
     // Inferencia bit a bit reproducible entre corridas (re-separación de una
     // pista debe dar los mismos stems).
     (void)api->AddSessionConfigEntry(impl->options, "session.deterministic_compute", "1");
-
-#if JUCE_MAC
     // P24: CoreML EP con fallback silencioso a CPU. Config ganadora en banco
     // (5 chunks, tiempo de pared): MLProgram + shapes estáticas + CPUAndNeuralEngine
     // = 1.34x vs CPU puro, salida bit-idéntica. "ALL" (con GPU) es 2x MÁS LENTO
@@ -238,9 +288,32 @@ bool OnnxStemEngine::init(juce::String* error, bool preferCoreML)
     // ORTCHAR_T es wchar_t en Windows y char en macOS/Linux: convertir según plataforma.
 #if JUCE_WINDOWS
     const juce::CharPointer_UTF16 modelPathUtf16 (model.getFullPathName().toUTF16());
-    ORT_CHECK(api->CreateSession(impl->env, reinterpret_cast<const ORTCHAR_T*> (modelPathUtf16.getAddress()),
-                                 impl->options, &impl->session), error);
+    if (auto* st = api->CreateSession(impl->env, reinterpret_cast<const ORTCHAR_T*> (modelPathUtf16.getAddress()),
+                                      impl->options, &impl->session))
+    {
+        const auto createErr = juce::String::fromUTF8(api->GetErrorMessage(st));
+        api->ReleaseStatus(st);
+        if (dmlRequested)
+        {
+            logEpStatus("stems4: DirectML falló al compilar el grafo (" + createErr
+                        + "), fallback a CPU (" + juce::String(intraThreads) + " hilos)");
+            api->ReleaseSessionOptions(impl->options);
+            impl->options = nullptr;
+            ORT_CHECK(api->CreateSessionOptions(&impl->options), error);
+            configureBaseOptions(impl->options);
+            (void)api->AddSessionConfigEntry(impl->options, "session.deterministic_compute", "1");
+            ORT_CHECK(api->CreateSession(impl->env, reinterpret_cast<const ORTCHAR_T*> (modelPathUtf16.getAddress()),
+                                         impl->options, &impl->session), error);
+        }
+        else
+        {
+            if (error != nullptr)
+                *error = createErr;
+            return false;
+        }
+    }
 #else
+    juce::ignoreUnused(dmlRequested);
     ORT_CHECK(api->CreateSession(impl->env, reinterpret_cast<const ORTCHAR_T*> (model.getFullPathName().toUTF8().getAddress()),
                                  impl->options, &impl->session), error);
 #endif

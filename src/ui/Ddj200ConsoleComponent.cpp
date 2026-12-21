@@ -5,7 +5,18 @@
 #include "LucideIcons.h"
 #include "../services/YouTubeService.h"
 #include "../services/WaveformTheme.h"
+#include "../services/StemSeparationService.h"
+#include "../audio/StemDspMath.h"
 #include <cmath>
+
+namespace
+{
+inline float ddjStemGainToKnob(float gain) noexcept
+{
+    const float g = juce::jlimit(0.0f, 1.5f, gain);
+    return (g <= 1.0f) ? (g * 0.5f) : (0.5f + (g - 1.0f));
+}
+}
 
 namespace
 {
@@ -636,8 +647,41 @@ public:
         }
     }
 
+private:
+    bool stemHighlight { false };
+
+public:
+
     float getValue() const { return value; }
     std::function<void(float)> onValueChange;
+
+    void setLabelText(const juce::String& newLabel)
+    {
+        if (label != newLabel)
+        {
+            label = newLabel;
+            repaint();
+        }
+    }
+
+    void setSubLabels(const juce::String& left, const juce::String& right)
+    {
+        if (subLeft != left || subRight != right)
+        {
+            subLeft = left;
+            subRight = right;
+            repaint();
+        }
+    }
+
+    void setStemAccent(bool active)
+    {
+        if (stemHighlight != active)
+        {
+            stemHighlight = active;
+            repaint();
+        }
+    }
 
     void paint(juce::Graphics& g) override
     {
@@ -654,9 +698,9 @@ public:
         const float cy = knobArea.getCentreY();
         const float r = diameter * 0.43f;
 
-        // Etiqueta superior (HI / MID / LOW / CFX)
+        // Etiqueta superior (HI / MID / LOW / CFX o HIHAT / MELO / KICK / VOCALS)
         g.setFont(juce::FontOptions(showSub ? 9.0f : 8.0f, juce::Font::bold));
-        g.setColour(juce::Colour::fromRGB(220, 224, 232));
+        g.setColour(stemHighlight ? UiPalette::accentBright : juce::Colour::fromRGB(220, 224, 232));
         g.drawText(label, b.withHeight(labelH), juce::Justification::centred);
 
         const float norm = (value - minValue) / juce::jmax(0.0001f, maxValue - minValue);
@@ -693,9 +737,11 @@ public:
             const float midAng = 0.0f;
             arc.addCentredArc(cx, cy, r + 1.8f, r + 1.8f, 0.0f,
                               juce::jmin(midAng, curAng), juce::jmax(midAng, curAng), true);
-            const juce::Colour arcCol = bipolar
-                ? (norm < 0.5f ? juce::Colour::fromRGB(56, 189, 248) : juce::Colour::fromRGB(251, 146, 60))
-                : juce::Colour::fromRGB(148, 163, 184).withAlpha(0.85f);
+            const juce::Colour arcCol = stemHighlight
+                ? UiPalette::accentBright
+                : (bipolar
+                    ? (norm < 0.5f ? juce::Colour::fromRGB(56, 189, 248) : juce::Colour::fromRGB(251, 146, 60))
+                    : juce::Colour::fromRGB(148, 163, 184).withAlpha(0.85f));
             g.setColour(arcCol);
             g.strokePath(arc, juce::PathStrokeType(1.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
@@ -809,6 +855,11 @@ public:
             repaint();
         }
     }
+
+private:
+    bool stemHighlight { false };
+
+public:
 
     void setRange(float newMin, float newMax)
     {
@@ -1564,18 +1615,75 @@ void Ddj200ConsoleComponent::setupMixer()
             eqKnobs[ch][static_cast<size_t>(band)] = std::make_unique<KnobWidget>(eqNames[band], 0.0f, 1.0f, 0.5f, false);
             eqKnobs[ch][static_cast<size_t>(band)]->onValueChange = [this, ch, band](float val) {
                 auto& strip = audioEngine.getMixer().getChannel(ch);
-                if (band == 0)      strip.eqHigh.store(val);
-                else if (band == 1) strip.eqMid.store(val);
-                else                strip.eqLow.store(val);
+                if (eqStemMode[static_cast<size_t>(ch)])
+                {
+                    if (band == 0)      strip.eqHigh.store(0.5f);
+                    else if (band == 1) strip.eqMid.store(0.5f);
+                    else                strip.eqLow.store(0.5f);
+                    audioEngine.getDeck(ch).setStemEqGain(band, disc::stems::stemEqKnobToGain(val));
+                }
+                else
+                {
+                    if (band == 0)      strip.eqHigh.store(val);
+                    else if (band == 1) strip.eqMid.store(val);
+                    else                strip.eqLow.store(val);
+                }
             };
             addAndMakeVisible(*eqKnobs[ch][static_cast<size_t>(band)]);
         }
 
         cfxKnobs[ch] = std::make_unique<KnobWidget>("CFX", -1.0f, 1.0f, 0.0f, true);
         cfxKnobs[ch]->onValueChange = [this, ch](float val) {
-            audioEngine.getMixer().getChannel(ch).filterKnob.store(val);
+            auto& strip = audioEngine.getMixer().getChannel(ch);
+            if (cfxVocalMode[static_cast<size_t>(ch)])
+            {
+                strip.filterKnob.store(0.0f);
+                auto& deck = audioEngine.getDeck(ch);
+                deck.setVocalStemBalance(val);
+                if (std::abs(val) > 0.01f && deck.isLoaded())
+                {
+                    if (deck.isStemsReady())
+                        deck.setStemsActive(true);
+                    else if (deck.isStems2Mode() && !deck.isStems2Active())
+                        deck.setStems2Active(true, true);
+                }
+            }
+            else
+            {
+                strip.filterKnob.store(val);
+            }
         };
         addAndMakeVisible(*cfxKnobs[ch]);
+
+        auto& eqBtn = eqModeBtns[static_cast<size_t>(ch)];
+        eqBtn.setIcon(LucideIcons::IconType::ChevronDown, 9.0f);
+        eqBtn.setCornerRadius(3.0f);
+        eqBtn.setTooltip(LanguageManager::trUtf8(
+            "Cambiar bloque EQ entre Clásico (HI/MID/LOW) y Stems (HIHAT/MELO/KICK)",
+            "Switch EQ block between Classic (HI/MID/LOW) and Stems (HIHAT/MELO/KICK)"));
+        eqBtn.onClick = [this, ch]() { showEqModeMenu(ch); };
+        addAndMakeVisible(eqBtn);
+
+        auto& cfxBtn = cfxModeBtns[static_cast<size_t>(ch)];
+        cfxBtn.setIcon(LucideIcons::IconType::ChevronDown, 9.0f);
+        cfxBtn.setCornerRadius(3.0f);
+        cfxBtn.setTooltip(LanguageManager::trUtf8(
+            "Cambiar perilla entre FILTER (CFX) y VOCALS (Instrumental ↔ A capella)",
+            "Switch knob between FILTER (CFX) and VOCALS (Instrumental ↔ Acapella)"));
+        cfxBtn.onClick = [this, ch]() { showCfxModeMenu(ch); };
+        addAndMakeVisible(cfxBtn);
+
+        auto& sepBadge = eqSepBadges[static_cast<size_t>(ch)];
+        sepBadge.setText("SEP...", juce::dontSendNotification);
+        sepBadge.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+        sepBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(251, 191, 36));
+        sepBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(40, 28, 12));
+        sepBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(180, 110, 18));
+        sepBadge.setJustificationType(juce::Justification::centred);
+        addChildComponent(sepBadge);
+
+        applyEqStemMode(ch, AudioEngine::getMixerEqStemModeSetting(ch), false);
+        applyCfxVocalMode(ch, AudioEngine::getMixerFilterVocalModeSetting(ch), false);
 
         channelFaders[ch] = std::make_unique<VerticalFaderWidget>(0.0f, 1.0f, 1.0f, false);
         channelFaders[ch]->onValueChange = [this, ch](float val) {
@@ -1684,6 +1792,155 @@ void Ddj200ConsoleComponent::showTransitionPresetMenu()
             transitionFxPresetBtn.setText(transitionPresetName(res - 1));
         }
     });
+}
+
+void Ddj200ConsoleComponent::applyEqStemMode(int ch, bool stemMode, bool userAction)
+{
+    if (ch < 0 || ch > 1)
+        return;
+
+    eqStemMode[static_cast<size_t>(ch)] = stemMode;
+    auto& deck = audioEngine.getDeck(ch);
+    auto& strip = audioEngine.getMixer().getChannel(ch);
+    auto& eqBtn = eqModeBtns[static_cast<size_t>(ch)];
+    const juce::Colour stemCol = UiPalette::accentBright;
+
+    if (stemMode)
+    {
+        const char* stemNames[3] = { "HIHAT", "MELO", "KICK" };
+        for (int b = 0; b < 3; ++b)
+        {
+            eqKnobs[ch][static_cast<size_t>(b)]->setLabelText(stemNames[b]);
+            eqKnobs[ch][static_cast<size_t>(b)]->setStemAccent(true);
+        }
+        eqBtn.setCustomColours(juce::Colour::fromRGB(22, 34, 52),
+                               stemCol,
+                               stemCol,
+                               stemCol.withAlpha(0.75f));
+        strip.eqHigh.store(0.5f);
+        strip.eqMid.store(0.5f);
+        strip.eqLow.store(0.5f);
+        if (userAction)
+        {
+            deck.resetStemEqControls();
+            for (int b = 0; b < 3; ++b)
+                eqKnobs[ch][static_cast<size_t>(b)]->setValueFromEngine(0.5f);
+        }
+        if (deck.isLoaded())
+            deck.requestFourStemSeparationAndActivate();
+    }
+    else
+    {
+        const char* classicNames[3] = { "HI", "MID", "LOW" };
+        for (int b = 0; b < 3; ++b)
+        {
+            eqKnobs[ch][static_cast<size_t>(b)]->setLabelText(classicNames[b]);
+            eqKnobs[ch][static_cast<size_t>(b)]->setStemAccent(false);
+        }
+        eqBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
+                               juce::Colour::fromRGB(150, 158, 176),
+                               stemCol,
+                               juce::Colour::fromRGB(42, 48, 62));
+        eqSepBadges[static_cast<size_t>(ch)].setVisible(false);
+        if (userAction)
+        {
+            deck.resetStemEqControls();
+            strip.eqHigh.store(0.5f);
+            strip.eqMid.store(0.5f);
+            strip.eqLow.store(0.5f);
+            for (int b = 0; b < 3; ++b)
+                eqKnobs[ch][static_cast<size_t>(b)]->setValueFromEngine(0.5f);
+        }
+    }
+}
+
+void Ddj200ConsoleComponent::applyCfxVocalMode(int ch, bool vocalMode, bool userAction)
+{
+    if (ch < 0 || ch > 1)
+        return;
+
+    cfxVocalMode[static_cast<size_t>(ch)] = vocalMode;
+    auto& deck = audioEngine.getDeck(ch);
+    auto& strip = audioEngine.getMixer().getChannel(ch);
+    auto& cfxBtn = cfxModeBtns[static_cast<size_t>(ch)];
+    const juce::Colour stemCol = UiPalette::accentBright;
+
+    if (vocalMode)
+    {
+        cfxKnobs[ch]->setLabelText("VOCALS");
+        cfxKnobs[ch]->setSubLabels("INST", "VOC");
+        cfxKnobs[ch]->setStemAccent(true);
+        cfxBtn.setCustomColours(juce::Colour::fromRGB(22, 34, 52),
+                                stemCol,
+                                stemCol,
+                                stemCol.withAlpha(0.75f));
+        strip.filterKnob.store(0.0f);
+        if (userAction)
+        {
+            deck.setVocalStemBalance(0.0f);
+            cfxKnobs[ch]->setValueFromEngine(0.0f);
+        }
+    }
+    else
+    {
+        cfxKnobs[ch]->setLabelText("CFX");
+        cfxKnobs[ch]->setSubLabels("LOW", "HI");
+        cfxKnobs[ch]->setStemAccent(false);
+        cfxBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
+                                juce::Colour::fromRGB(150, 158, 176),
+                                stemCol,
+                                juce::Colour::fromRGB(42, 48, 62));
+        if (userAction)
+        {
+            deck.setVocalStemBalance(0.0f);
+            strip.filterKnob.store(0.0f);
+            cfxKnobs[ch]->setValueFromEngine(0.0f);
+        }
+    }
+}
+
+void Ddj200ConsoleComponent::showEqModeMenu(int ch)
+{
+    if (ch < 0 || ch > 1)
+        return;
+
+    juce::PopupMenu menu;
+    menu.addItem(1, LanguageManager::trUtf8("EQ Clásico (HI / MID / LOW)", "Classic EQ (HI / MID / LOW)"),
+                 true, !eqStemMode[static_cast<size_t>(ch)]);
+    menu.addItem(2, LanguageManager::trUtf8("Stems (HIHAT / MELO / KICK)", "Stems (HIHAT / MELO / KICK)"),
+                 true, eqStemMode[static_cast<size_t>(ch)]);
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(eqModeBtns[static_cast<size_t>(ch)]),
+                       [safe = juce::Component::SafePointer<Ddj200ConsoleComponent>(this), ch](int res)
+                       {
+                           if (safe == nullptr || res == 0)
+                               return;
+                           const bool wantStem = (res == 2);
+                           AudioEngine::setMixerEqStemModeSetting(ch, wantStem);
+                           safe->applyEqStemMode(ch, wantStem, true);
+                       });
+}
+
+void Ddj200ConsoleComponent::showCfxModeMenu(int ch)
+{
+    if (ch < 0 || ch > 1)
+        return;
+
+    juce::PopupMenu menu;
+    menu.addItem(1, LanguageManager::trUtf8("FILTER (CFX)", "FILTER (CFX)"),
+                 true, !cfxVocalMode[static_cast<size_t>(ch)]);
+    menu.addItem(2, LanguageManager::trUtf8("VOCALS (Inst ↔ Acapella)", "VOCALS (Inst ↔ Acapella)"),
+                 true, cfxVocalMode[static_cast<size_t>(ch)]);
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(cfxModeBtns[static_cast<size_t>(ch)]),
+                       [safe = juce::Component::SafePointer<Ddj200ConsoleComponent>(this), ch](int res)
+                       {
+                           if (safe == nullptr || res == 0)
+                               return;
+                           const bool wantVocal = (res == 2);
+                           AudioEngine::setMixerFilterVocalModeSetting(ch, wantVocal);
+                           safe->applyCfxVocalMode(ch, wantVocal, true);
+                       });
 }
 
 void Ddj200ConsoleComponent::cyclePadMode(int deckIndex)
@@ -2006,11 +2263,72 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
 
         updatePadAppearance(d);
 
+        const bool persistedEq = AudioEngine::getMixerEqStemModeSetting(d);
+        if (persistedEq != eqStemMode[static_cast<size_t>(d)])
+            applyEqStemMode(d, persistedEq, false);
+        const bool persistedCfx = AudioEngine::getMixerFilterVocalModeSetting(d);
+        if (persistedCfx != cfxVocalMode[static_cast<size_t>(d)])
+            applyCfxVocalMode(d, persistedCfx, false);
+
+        const auto curFile = loaded ? deck.getCurrentFile() : juce::File();
+        if (curFile != eqLastTrackFile[static_cast<size_t>(d)])
+        {
+            eqLastTrackFile[static_cast<size_t>(d)] = curFile;
+            if (eqStemMode[static_cast<size_t>(d)] && loaded)
+            {
+                for (int b = 0; b < 3; ++b)
+                    deck.setStemEqGain(b, disc::stems::stemEqKnobToGain(eqKnobs[d][static_cast<size_t>(b)]->getValue()));
+                deck.requestFourStemSeparationAndActivate();
+            }
+            if (cfxVocalMode[static_cast<size_t>(d)] && loaded)
+                deck.setVocalStemBalance(cfxKnobs[d]->getValue());
+        }
+
+        if (eqStemMode[static_cast<size_t>(d)] && loaded && !deck.isStemsReady())
+        {
+            if (d == 0 ? (++eqStemsPollTick >= 30) : (eqStemsPollTick == 0))
+            {
+                if (d == 0)
+                    eqStemsPollTick = 0;
+                if (deck.tryAttachStemsIfReady())
+                    deck.setStemsActive(true);
+            }
+        }
+        else if (d == 0 && !(eqStemMode[1] && other.isLoaded() && !other.isStemsReady()))
+        {
+            eqStemsPollTick = 0;
+        }
+
+        const bool showSep = !aiMixMode && eqStemMode[static_cast<size_t>(d)] && loaded && !deck.isStemsReady();
+        auto& badge = eqSepBadges[static_cast<size_t>(d)];
+        if (showSep)
+        {
+            const float prog = StemSeparationService::getInstance().getProgressForPath(curFile.getFullPathName());
+            const auto txt = (prog > 0.01f)
+                ? ("SEP " + juce::String((int)std::round(prog * 100.0f)) + "%")
+                : juce::String("SEP...");
+            if (badge.getText() != txt)
+                badge.setText(txt, juce::dontSendNotification);
+        }
+        if (badge.isVisible() != showSep)
+            badge.setVisible(showSep);
+
         auto& strip = mx.getChannel(d);
-        eqKnobs[d][0]->setValueFromEngine(strip.eqHigh.load());
-        eqKnobs[d][1]->setValueFromEngine(strip.eqMid.load());
-        eqKnobs[d][2]->setValueFromEngine(strip.eqLow.load());
-        cfxKnobs[d]->setValueFromEngine(strip.filterKnob.load());
+        if (eqStemMode[static_cast<size_t>(d)])
+        {
+            eqKnobs[d][0]->setValueFromEngine(ddjStemGainToKnob(deck.getStemEqGain(0)));
+            eqKnobs[d][1]->setValueFromEngine(ddjStemGainToKnob(deck.getStemEqGain(1)));
+            eqKnobs[d][2]->setValueFromEngine(ddjStemGainToKnob(deck.getStemEqGain(2)));
+        }
+        else
+        {
+            eqKnobs[d][0]->setValueFromEngine(strip.eqHigh.load());
+            eqKnobs[d][1]->setValueFromEngine(strip.eqMid.load());
+            eqKnobs[d][2]->setValueFromEngine(strip.eqLow.load());
+        }
+        cfxKnobs[d]->setValueFromEngine(cfxVocalMode[static_cast<size_t>(d)]
+                                            ? deck.getVocalStemBalance()
+                                            : strip.filterKnob.load());
         channelFaders[d]->setValueFromEngine(strip.volumeFader.load());
         channelMeters[static_cast<size_t>(d)].setLevels(strip.meterPeakLeft.load(), strip.meterPeakRight.load());
 
@@ -2079,6 +2397,10 @@ void Ddj200ConsoleComponent::setAiMixMode(bool active)
                 eqKnobs[ch][static_cast<size_t>(b)]->setVisible(showEqFx);
         if (cfxKnobs[ch])
             cfxKnobs[ch]->setVisible(showEqFx);
+        eqModeBtns[static_cast<size_t>(ch)].setVisible(showEqFx);
+        cfxModeBtns[static_cast<size_t>(ch)].setVisible(showEqFx);
+        if (!showEqFx)
+            eqSepBadges[static_cast<size_t>(ch)].setVisible(false);
     }
     cueMasterBtn.setVisible(showEqFx);
     if (transitionFxBtn)
@@ -2335,9 +2657,13 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
         const float eqLabelY = static_cast<float>(eqKnobs[0][0]->getY()) - 10.0f;
         for (int ch = 0; ch < 2; ++ch)
         {
+            if (eqSepBadges[static_cast<size_t>(ch)].isVisible())
+                continue;
             const auto& k = *eqKnobs[ch][0];
-            g.drawText("EQ", juce::Rectangle<float>(static_cast<float>(k.getX()), eqLabelY,
-                                                    static_cast<float>(k.getWidth()), 10.0f),
+            g.setColour(eqStemMode[static_cast<size_t>(ch)] ? UiPalette::accentBright : juce::Colour::fromRGB(148, 156, 172));
+            g.drawText(eqStemMode[static_cast<size_t>(ch)] ? "STEM" : "EQ",
+                       juce::Rectangle<float>(static_cast<float>(k.getX()), eqLabelY,
+                                              static_cast<float>(juce::jmax(16, k.getWidth() - 15)), 10.0f),
                        juce::Justification::centred);
         }
 
@@ -2593,6 +2919,19 @@ void Ddj200ConsoleComponent::resized()
         }
         cfxKnobs[0]->setBounds(eq1.removeFromTop(knobH));
         cfxKnobs[1]->setBounds(eq2.removeFromTop(knobH));
+
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto topEqB = eqKnobs[ch][0]->getBounds();
+            eqModeBtns[static_cast<size_t>(ch)].setBounds(topEqB.getRight() - 15, topEqB.getY() - 9, 15, 14);
+            eqSepBadges[static_cast<size_t>(ch)].setBounds(topEqB.getX(), topEqB.getY() - 10,
+                                                           juce::jmax(22, topEqB.getWidth() - 17), 11);
+            const auto cfxB = cfxKnobs[ch]->getBounds();
+            cfxModeBtns[static_cast<size_t>(ch)].setBounds(cfxB.getRight() - 15, cfxB.getY() - 1, 15, 14);
+            eqModeBtns[static_cast<size_t>(ch)].toFront(false);
+            cfxModeBtns[static_cast<size_t>(ch)].toFront(false);
+            eqSepBadges[static_cast<size_t>(ch)].toFront(false);
+        }
 
         // Columna central superior: MASTER y PHONES más grandes que los EQ
         const int masterPhonesH = juce::jmin(knobH + 18, juce::jlimit(50, 74, centerMixer.getHeight() * 30 / 100));

@@ -3,6 +3,7 @@
 #include "ui/AppFonts.h"
 #include "ui/AppLookAndFeel.h"
 #include "services/StemSeparationService.h"
+#include "services/OnnxStemEngine.h"
 #include "services/UpdateService.h"
 #include "services/YouTubeAudioDownloader.h"
 
@@ -107,6 +108,43 @@ public:
         SparkleBridge::startup();
        #endif
 
+        if (commandLineParameters.contains("--bench-stems"))
+        {
+            auto rest = commandLineParameters.fromFirstOccurrenceOf("--bench-stems", false, false).trim();
+            if (rest.startsWithChar('='))
+                rest = rest.substring(1).trim();
+            rest = rest.unquoted();
+            juce::File audioFile(rest);
+            juce::File outDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                    .getChildFile("discnative_stems_bench");
+            outDir.deleteRecursively();
+            outDir.createDirectory();
+
+            OnnxStemEngine engine;
+            juce::String err;
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            const bool initOk = engine.init(&err, false);
+            const auto tInit = juce::Time::getMillisecondCounterHiRes();
+            bool sepOk = false;
+            if (initOk)
+                sepOk = engine.separate(audioFile, outDir);
+            const auto tEnd = juce::Time::getMillisecondCounterHiRes();
+            engine.shutdown();
+
+            const auto summary = "BENCH_STEMS initOk=" + juce::String(initOk ? 1 : 0)
+                               + " sepOk=" + juce::String(sepOk ? 1 : 0)
+                               + " initMs=" + juce::String(tInit - t0, 1)
+                               + " totalMs=" + juce::String(tEnd - t0, 1)
+                               + " err=" + err;
+            juce::Logger::writeToLog(summary);
+            juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                .getSiblingFile("stems-bench.txt")
+                .replaceWithText(summary + "\n");
+            outDir.deleteRecursively();
+            quit();
+            return;
+        }
+
         // Arrancar en pantalla completa (modo kiosco): tapa la barra de tareas.
         if (commandLineParameters.contains("--fullscreen"))
             juce::Desktop::getInstance().setKioskModeComponent (mainWindow.get(), false);
@@ -116,10 +154,16 @@ public:
             auto path = commandLineParameters.fromFirstOccurrenceOf("--snapshot", false, false).trim();
             if (path.startsWithChar('='))
                 path = path.substring(1).trim();
+            if (path.contains(" "))
+                path = path.upToFirstOccurrenceOf(" ", false, false).trim();
+            path = path.unquoted();
             if (path.isEmpty())
                 path = "/tmp/discnativepro_snap.png";
 
-            juce::Timer::callAfterDelay(400, [this, path]() {
+            if (commandLineParameters.contains("--snap-1280"))
+                mainWindow->centreWithSize(1280, 720);
+
+            juce::Timer::callAfterDelay(500, [this, path]() {
                 if (mainWindow != nullptr && mainWindow->getContentComponent() != nullptr)
                 {
                     auto* comp = mainWindow->getContentComponent();

@@ -17,6 +17,14 @@ public:
     }
 
     void setAccentColour(juce::Colour c) { accent = c; repaint(); }
+    void setLabelText(const juce::String& newLabel)
+    {
+        if (label != newLabel)
+        {
+            label = newLabel;
+            repaint();
+        }
+    }
 
     void paint(juce::Graphics& g) override
     {

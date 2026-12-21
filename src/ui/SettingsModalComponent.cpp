@@ -674,14 +674,42 @@ void SettingsModalComponent::setupGeneralTab()
                                  juce::dontSendNotification);
     stemsModeCombo.onChange = [this]() {
         const bool precompute4 = (stemsModeCombo.getSelectedId() == 2);
+        if (precompute4 && !StemSeparationService::isModelAvailable())
+        {
+            juce::AlertWindow::showOkCancelBox(
+                juce::MessageBoxIconType::QuestionIcon,
+                LanguageManager::trUtf8("Descargar modelo 4-stem", "Download 4-stem model"),
+                LanguageManager::trUtf8("El modo Completo necesita descargar el modelo 4-stem htdemucs (171 MB). ¿Descargar ahora?",
+                                        "Full mode requires downloading the 4-stem htdemucs model (171 MB). Download now?"),
+                LanguageManager::trUtf8("Descargar", "Download"),
+                LanguageManager::trUtf8("Cancelar", "Cancel"),
+                this,
+                juce::ModalCallbackFunction::create(
+                    [safe = juce::Component::SafePointer<SettingsModalComponent>(this)](int result)
+                    {
+                        if (safe == nullptr)
+                            return;
+                        if (result == 1)
+                        {
+                            safe->audioEngine.getDeck(0).setStemsPrecompute4(true);
+                            safe->audioEngine.getDeck(1).setStemsPrecompute4(true);
+                            safe->audioEngine.getPreviewDeck().setStemsPrecompute4(true);
+                            DeckPlayer::saveStemsModeDefault(true);
+                            safe->startStemsModelDownload(StemsModel::fourStem);
+                        }
+                        else
+                        {
+                            safe->stemsModeCombo.setSelectedId(1, juce::dontSendNotification);
+                        }
+                    }));
+            return;
+        }
         audioEngine.getDeck(0).setStemsPrecompute4(precompute4);
         audioEngine.getDeck(1).setStemsPrecompute4(precompute4);
         // El preview deck tiene su propio átomo (lee el default solo en el ctor);
         // sin esto queda en modo viejo hasta reiniciar la app.
         audioEngine.getPreviewDeck().setStemsPrecompute4(precompute4);
         DeckPlayer::saveStemsModeDefault(precompute4);
-        if (precompute4 && !StemSeparationService::isModelAvailable())
-            startStemsModelDownload(StemsModel::fourStem);
     };
     bodyContent.addChildComponent(stemsModeCombo);
 
@@ -911,6 +939,9 @@ void SettingsModalComponent::startStemsModelDownload(StemsModel which)
     const char* const fileName = four ? "htdemucs_fp32.onnx" : "uvr_mdxnet_voc_ft_fp16.onnx";
     const juce::int64 expectedBytes = four ? 171373582 : 33400054;
 
+    const juce::String progressPrefixEs = four ? "Descargando 4-stem... " : "Descargando 2-stem... ";
+    const juce::String progressPrefixEn = four ? "Downloading 4-stem... " : "Downloading 2-stem... ";
+
     StemSeparationService::downloadModelIfMissingAsync(url, fileName, expectedBytes,
         [safe = juce::Component::SafePointer<SettingsModalComponent>(this), four, idle](bool ok, const juce::String& err)
     {
@@ -930,6 +961,17 @@ void SettingsModalComponent::startStemsModelDownload(StemsModel which)
                                                    juce::String::fromUTF8("Descarga del modelo"),
                                                    LanguageManager::trUtf8("No se pudo descargar: ", "Download failed: ") + err);
         }
+    },
+        [safe = juce::Component::SafePointer<SettingsModalComponent>(this), four, progressPrefixEs, progressPrefixEn](float frac)
+    {
+        if (safe == nullptr)
+            return;
+        const int pct = juce::jlimit(0, 100, (int)std::round(frac * 100.0f));
+        const auto txt = LanguageManager::trUtf8(progressPrefixEs.toRawUTF8(), progressPrefixEn.toRawUTF8())
+                       + juce::String(pct) + " %";
+        auto& b = four ? safe->stemsDownloadBtn : safe->stems2DownloadBtn;
+        b.setText(txt);
+        safe->stemsStatusDescLabel.setText(txt, juce::dontSendNotification);
     });
 }
 

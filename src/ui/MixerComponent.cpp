@@ -2,9 +2,9 @@
 #include "UiPalette.h"
 
 MixerComponent::MixerComponent(AudioEngine& engine)
-    : channel1(0, engine.getMixer().getChannel(0), UiPalette::accentBright),
+    : channel1(0, engine.getMixer().getChannel(0), engine.getDeck(0), UiPalette::accentBright),
       centerColumn(engine),
-      channel2(1, engine.getMixer().getChannel(1), juce::Colour::fromRGB(148, 163, 184))
+      channel2(1, engine.getMixer().getChannel(1), engine.getDeck(1), juce::Colour::fromRGB(148, 163, 184))
 {
     centerColumn.onAiMixModeChanged = [this](bool active) {
         channel1.setAiMixMode(active);

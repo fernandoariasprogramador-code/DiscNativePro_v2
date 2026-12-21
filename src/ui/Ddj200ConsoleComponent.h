@@ -129,8 +129,15 @@ private:
     std::array<DeckUi, 2> decks;
 
     // Controles Mixer Central
-    std::array<std::unique_ptr<KnobWidget>, 3> eqKnobs[2]; // 0=HI, 1=MID, 2=LOW
+    std::array<std::unique_ptr<KnobWidget>, 3> eqKnobs[2]; // 0=HI/HIHAT, 1=MID/MELO, 2=LOW/KICK
     std::unique_ptr<KnobWidget> cfxKnobs[2];
+    std::array<DjButton, 2> eqModeBtns;
+    std::array<DjButton, 2> cfxModeBtns;
+    std::array<juce::Label, 2> eqSepBadges;
+    std::array<bool, 2> eqStemMode { false, false };
+    std::array<bool, 2> cfxVocalMode { false, false };
+    std::array<juce::File, 2> eqLastTrackFile;
+    int eqStemsPollTick { 0 };
     std::unique_ptr<KnobWidget> masterVolKnob;
     std::unique_ptr<KnobWidget> phonesVolKnob;
     std::unique_ptr<VerticalFaderWidget> channelFaders[2];
@@ -167,6 +174,10 @@ private:
     void updateRangeLabel(int d);
     void executePadAction(int d, int padIdx, bool shifted, bool isNoteOn);
     void showTransitionPresetMenu();
+    void applyEqStemMode(int ch, bool stemMode, bool userAction);
+    void applyCfxVocalMode(int ch, bool vocalMode, bool userAction);
+    void showEqModeMenu(int ch);
+    void showCfxModeMenu(int ch);
     void syncFromEngineToUi();
     int determineIncomingDeckForAi() const;
     int deckAtPoint(juce::Point<int> pt) const;

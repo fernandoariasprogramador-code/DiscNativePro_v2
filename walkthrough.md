@@ -136,3 +136,29 @@
 - **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: **0 errores** y **0 warnings** en el código modificado.
 - **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
 - **Relanzamiento Release**: `DiscNativePro.exe` levantado y verificado activo.
+
+
+## Motor de Stems (DirectML + DSP sin clics) y Perillas Stems EQ estilo VirtualDJ (`HIHAT / MELO / KICK + VOCALS`)
+
+### Cambios implementados
+
+1. **DirectML + fallback automático en `OnnxStemEngine` ([OnnxStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/OnnxStemEngine.cpp)):**
+   - Habilitado `OrtSessionOptionsAppendExecutionProvider_DML(opts, 0)` bajo `#if JUCE_WINDOWS` con `ORT_SEQUENTIAL`, `DisableMemPattern()` y `ORT_ENABLE_BASIC` + logging en `stems-ort.log`.
+   - Si DML falla al inicializar o al compilar el grafo en `CreateSession`, realiza fallback automático a CPU (4 hilos + `session.deterministic_compute = "1"`) garantizando separación 4-stem funcional en Windows.
+2. **Crossover complementario 220 Hz y suavizado lock-free ([StemDspMath.h](file:///d:/Nacho%20DEV/DJ/src/audio/StemDspMath.h), [DeckPlayer.h](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.h), [DeckPlayer.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.cpp)):**
+   - `disc::stems::ComplementaryDrumCrossover` (LPF Butterworth 2.º orden estéreo a `220 Hz`) divide `drums` sin pérdida ni cancelación de fase (`drumsLow + drumsHigh == drums`).
+   - Rampas `juce::LinearSmoothedValue<float>` (`18 ms` en `stemPadSmoother`, `stemEqSmoother` rango `0.0..1.5`, `vocalBalVocSmoother`/`vocalBalMusSmoother` y `15 ms` en `stemsMixSmoother`) para transición limpia original ↔ stems y barridos sin *zipper noise* ni asignaciones en el hilo de audio.
+   - Mapeo multiplicativo con mutes MIDI/pads: `KICK` = `drumsLow + bass`, `HIHAT` = `drumsHigh`, `MELO` = `other`, `VOCALS` bipolar `-1..+1` (activo tanto en 4-stem como en 2-stem en vivo).
+3. **Blindaje de lectura `.m4a`, guard Automix y descarga con progreso ([DeckPlayer.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.cpp), [AutomixTransitionEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AutomixTransitionEngine.cpp), [StemSeparationService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.cpp), [SettingsModalComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/SettingsModalComponent.cpp)):**
+   - `DeckPlayer::fillFeed()` verifica el retorno booleano de `reader->read(...)` antes de pasar datos a `TwoStemEngine`.
+   - `AutomixTransitionEngine` solo activa 2-stem JIT si existe caché en disco o `automix.useVocalStems = true`.
+   - Al elegir `Completo (4 stems)` sin modelo local se solicita confirmación (`AlertWindow::showOkCancelBox`) y se reporta `%` real en descarga.
+4. **Selectores `▼` VirtualDJ y protección Modo Ondas ([ChannelStripComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ChannelStripComponent.cpp), [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp), [DeckComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.cpp)):**
+   - Menús `EQ Clásico ↔ Stems (HIHAT / MELO / KICK)` y `FILTER/CFX ↔ VOCALS` por bandeja, con tooltips bilingües, persistencia en `settings.json` (`mixer.eqStemMode1`/`2`, `mixer.filterVocalMode1`/`2`), auto-encolado + micro-badge `SEP...` y `KEY / BEAT GRID` protegido (`>= 24 px`) en Modo Ondas a `1280×720`.
+
+### Verificación y benchmark real
+
+- **Modelos `.onnx` aprovisionados:** `uvr_mdxnet_voc_ft_fp16.onnx` (33,400,054 bytes) y `htdemucs_fp32.onnx` (171,373,582 bytes) presentes en `%APPDATA%\DiscNativePro\models\`.
+- **Benchmark `OnnxStemEngine` (`E:\Descargas\50_aos_joan_sebastian_RXD3rrfj6Lw.mp3`):** DirectML reportó `MLOperatorAuthorImpl.cpp(2853)` `80070057` en `CreateSession` al compilar el grafo de `htdemucs_fp32.onnx`, activándose el fallback automático a CPU (4 hilos): `initMs=2240.5`, `totalMs=125799.5` (~125.8 s), `initOk=1 sepOk=1`.
+- **Pruebas unitarias (`autodj_test.exe`):** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (incluye suma unitaria del crossover `drumsLow + drumsHigh == drums`, respuesta de frecuencias y barridos rápidos `VOCALS`/`KICK` + crossfade sin clics).
+- **Build Release (`cmake --build build --config Release --target DiscNativePro autodj_test`):** **0 errores** y **0 warnings** en los archivos tocados; snapshots UI verificados en `2decks`, `waves` (`1280×720`) y `ddj200`.
