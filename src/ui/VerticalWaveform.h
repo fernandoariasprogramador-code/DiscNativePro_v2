@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../audio/DeckPlayer.h"
+#include "BeatBarKeeper.h"
 #include <cmath>
 
 class VerticalWaveform : public juce::Component,
@@ -12,6 +13,7 @@ public:
     ~VerticalWaveform() override;
 
     void paint(juce::Graphics& g) override;
+    void resized() override;
     void timerCallback() override;
     void visibilityChanged() override;
     void applyRefreshRate(int fps);
@@ -47,6 +49,7 @@ private:
     juce::uint32 lastSections1 { 0 }, lastSections2 { 0 };
     size_t lastPeaks1 { 0 }, lastPeaks2 { 0 };
     size_t lastVocal1 { 0 }, lastVocal2 { 0 };
+    juce::uint64 lastThemeRev { 0 };
 
     // Estado del loop de cada deck. Se compara con el del DeckPlayer para
     // repintar al activarlo o desactivarlo aunque el transporte este parado
@@ -68,6 +71,7 @@ private:
 
     LoopState lastLoop1;
     LoopState lastLoop2;
+    BeatBarKeeper beatKeeper;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VerticalWaveform)
 };

@@ -1313,6 +1313,10 @@ void SettingsModalComponent::refreshLanguage()
     waveMidLabel.setText(LanguageManager::trUtf8("Medios (Mid):", "Mids (Mid):"), juce::dontSendNotification);
     waveHighLabel.setText(LanguageManager::trUtf8("Agudos (High):", "Highs (High):"), juce::dontSendNotification);
     designPresetLabel.setText(LanguageManager::trUtf8("Esquemas predefinidos:", "Preset schemes:"), juce::dontSendNotification);
+    presetVdjRgbBtn.setText(LanguageManager::trUtf8("RGB Mezclado (VirtualDJ)", "Blended RGB (VirtualDJ)"));
+    presetVdjRgbBtn.setTooltip(LanguageManager::trUtf8(
+        "Preset: mezcla aditiva RGB por frecuencia estilo VirtualDJ (graves rojos, medios verdes, agudos azules)",
+        "Preset: VirtualDJ-style additive RGB frequency blend (red lows, green mids, blue highs)"));
     presetRgbBtn.setText(LanguageManager::trUtf8("RGB Multicolor", "RGB Multicolor"));
     presetRgbBtn.setTooltip(LanguageManager::trUtf8("Preset: RGB multicolor para las ondas", "Preset: multicolor RGB waveforms"));
     presetNeonBtn.setText(LanguageManager::trUtf8("Azul Acero", "Steel Blue"));
@@ -2590,6 +2594,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(8, "Color de los graves de la onda", "Waveform low color", &waveLowSwatch);
     add(8, "Color de los medios de la onda", "Waveform mid color", &waveMidSwatch);
     add(8, "Color de los agudos de la onda", "Waveform high color", &waveHighSwatch);
+    add(8, "Preset RGB Mezclado VirtualDJ", "Blended RGB VirtualDJ preset", &presetVdjRgbBtn);
     add(8, "Preset RGB multicolor", "RGB multicolor preset", &presetRgbBtn);
     add(8, "Preset azul acero", "Steel blue preset", &presetNeonBtn);
     add(8, "Preset plata mono", "Mono silver preset", &presetSilverBtn);
@@ -2986,6 +2991,7 @@ void SettingsModalComponent::setupDesignTab()
         bodyContent.addChildComponent(btn);
     };
 
+    setupPreset(presetVdjRgbBtn, WaveformTheme::VirtualDjRgb);
     setupPreset(presetRgbBtn, WaveformTheme::RgbMulticolor);
     setupPreset(presetNeonBtn, WaveformTheme::BlueSteel);
     setupPreset(presetSilverBtn, WaveformTheme::SilverMono);
@@ -3247,6 +3253,13 @@ void SettingsModalComponent::refreshDesignSwatches()
     };
     styleDeckToggle(deckTheme1Btn, designDeckIndex == 0);
     styleDeckToggle(deckTheme2Btn, designDeckIndex == 1);
+
+    const bool vdjActive = WaveformTheme::isRgbBlended(deck);
+    presetVdjRgbBtn.setCustomColours(
+        vdjActive ? UiPalette::accent.withAlpha(0.24f) : juce::Colour::fromRGB(32, 35, 48),
+        vdjActive ? UiPalette::accentBright : juce::Colour::fromRGB(200, 205, 220),
+        UiPalette::accentBright,
+        vdjActive ? UiPalette::accentBright : juce::Colour::fromRGB(45, 50, 68));
 
     repaint();
 }
@@ -3755,6 +3768,7 @@ void SettingsModalComponent::updateTabVisibility()
     waveMidSwatch.setVisible(isDesign);
     waveHighSwatch.setVisible(isDesign);
     designPresetLabel.setVisible(isDesign);
+    presetVdjRgbBtn.setVisible(isDesign);
     presetRgbBtn.setVisible(isDesign);
     presetNeonBtn.setVisible(isDesign);
     presetSilverBtn.setVisible(isDesign);
@@ -4596,13 +4610,17 @@ void SettingsModalComponent::resized()
         designPresetLabel.setBounds(tArea.removeFromTop(20));
         tArea.removeFromTop(4);
 
-        auto presetRow = tArea.removeFromTop(28);
-        int presetW = (presetRow.getWidth() - 16) / 3;
-        presetRgbBtn.setBounds(presetRow.removeFromLeft(presetW));
-        presetRow.removeFromLeft(8);
-        presetNeonBtn.setBounds(presetRow.removeFromLeft(presetW));
-        presetRow.removeFromLeft(8);
-        presetSilverBtn.setBounds(presetRow);
+        auto presetRow1 = tArea.removeFromTop(28);
+        const int halfPresetW = (presetRow1.getWidth() - 8) / 2;
+        presetVdjRgbBtn.setBounds(presetRow1.removeFromLeft(halfPresetW));
+        presetRow1.removeFromLeft(8);
+        presetRgbBtn.setBounds(presetRow1);
+        tArea.removeFromTop(8);
+
+        auto presetRow2 = tArea.removeFromTop(28);
+        presetNeonBtn.setBounds(presetRow2.removeFromLeft(halfPresetW));
+        presetRow2.removeFromLeft(8);
+        presetSilverBtn.setBounds(presetRow2);
     }
 
     // --- Tab 9: Versión Layout (Unconditionally set bounds) ---

@@ -8,10 +8,16 @@ namespace
     const juce::String lowSuffix  { "Low" };
     const juce::String midSuffix  { "Mid" };
     const juce::String highSuffix { "High" };
+    constexpr const char* kRgbBlendedGlobalKey = "waveform.rgbBlended";
 
     juce::String keyFor(int deck, const juce::String& suffix)
     {
         return juce::String("wave") + suffix + juce::String(deck + 1);
+    }
+
+    juce::String rgbBlendedKeyFor(int deck)
+    {
+        return juce::String("waveform.rgbBlended") + juce::String(deck + 1);
     }
 
     juce::String legacyKeyFor(const juce::String& suffix)
@@ -44,12 +50,14 @@ WaveformTheme::Theme WaveformTheme::defaultsForDeck(int deck)
     {
         return { UiPalette::waveLowDeckOne,
                  UiPalette::waveMidDeckOne,
-                 UiPalette::waveHighDeckOne };
+                 UiPalette::waveHighDeckOne,
+                 false };
     }
 
     return { UiPalette::waveLowDeckTwo,
              UiPalette::waveMidDeckTwo,
-             UiPalette::waveHighDeckTwo };
+             UiPalette::waveHighDeckTwo,
+             false };
 }
 
 WaveformTheme::ThemeArray WaveformTheme::loadFromDisk()
@@ -63,6 +71,10 @@ WaveformTheme::ThemeArray WaveformTheme::loadFromDisk()
     auto json = juce::JSON::parse(file);
     if (!json.isObject())
         return themes;
+
+    const bool globalRgbBlended = json.hasProperty(kRgbBlendedGlobalKey)
+                                    ? static_cast<bool>(json[kRgbBlendedGlobalKey])
+                                    : false;
 
     // ARGB int round-trip (sin parseo de strings, sin riesgo de formato)
     for (int deck = 0; deck < numDecks; ++deck)
@@ -87,6 +99,12 @@ WaveformTheme::ThemeArray WaveformTheme::loadFromDisk()
         readBand(lowSuffix,  theme.low);
         readBand(midSuffix,  theme.mid);
         readBand(highSuffix, theme.high);
+
+        const juce::Identifier deckBlendKey(rgbBlendedKeyFor(deck));
+        if (json.hasProperty(deckBlendKey))
+            theme.rgbBlended = static_cast<bool>(json[deckBlendKey]);
+        else
+            theme.rgbBlended = globalRgbBlended;
     }
 
     return themes;
@@ -103,13 +121,17 @@ void WaveformTheme::saveToDisk()
 
     if (auto* obj = json.getDynamicObject())
     {
+        bool anyBlended = false;
         for (int deck = 0; deck < numDecks; ++deck)
         {
             const auto& theme = cached(deck);
             obj->setProperty(keyFor(deck, lowSuffix),  (int)theme.low.getARGB());
             obj->setProperty(keyFor(deck, midSuffix),  (int)theme.mid.getARGB());
             obj->setProperty(keyFor(deck, highSuffix), (int)theme.high.getARGB());
+            obj->setProperty(rgbBlendedKeyFor(deck), theme.rgbBlended);
+            anyBlended = anyBlended || theme.rgbBlended;
         }
+        obj->setProperty(kRgbBlendedGlobalKey, anyBlended);
 
         // Las claves legacy se eliminan tras el primer guardado con el
         // nuevo formato por bandeja.
@@ -130,20 +152,31 @@ void WaveformTheme::applyPreset(int deck, int preset)
         theme.low  = juce::Colour::fromRGB(30, 58, 95);
         theme.mid  = juce::Colour::fromRGB(62, 95, 138);
         theme.high = juce::Colour::fromRGB(127, 163, 204);
+        theme.rgbBlended = false;
     }
     else if (preset == SilverMono)
     {
         theme.low  = juce::Colour::fromRGB(85, 85, 85);
         theme.mid  = juce::Colour::fromRGB(153, 153, 153);
         theme.high = juce::Colour::fromRGB(238, 238, 238);
+        theme.rgbBlended = false;
+    }
+    else if (preset == VirtualDjRgb)
+    {
+        theme.low  = juce::Colour::fromRGB(255, 51, 102);
+        theme.mid  = juce::Colour::fromRGB(140, 232, 58);
+        theme.high = juce::Colour::fromRGB(56, 189, 248);
+        theme.rgbBlended = true;
     }
     else // RgbMulticolor
     {
         theme.low  = juce::Colour::fromRGB(230, 57, 70);
         theme.mid  = juce::Colour::fromRGB(255, 159, 28);
         theme.high = UiPalette::accentBright;
+        theme.rgbBlended = false;
     }
 
     cached(deck) = theme;
+    bumpRevision();
     saveToDisk();
 }

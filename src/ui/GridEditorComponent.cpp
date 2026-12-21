@@ -237,6 +237,7 @@ void GridEditorComponent::paint(juce::Graphics& g)
     const auto& low = deck.getPeaksLow();
     const auto& mid = deck.getPeaksMid();
     const auto& high = deck.getPeaksHigh();
+    const auto& total = deck.getPeaksTotal();
     const size_t numPeaks = low.size();
     if (numPeaks == 0)
         return;
@@ -245,37 +246,68 @@ void GridEditorComponent::paint(juce::Graphics& g)
     const double offset = deck.getFirstBeatOffset();
     const double interval = deck.getBpm() > 0.0 ? 60.0 / deck.getBpm() : 0.0;
 
-    // --- Peaks: 3 bandas apiladas simétricas (como el overview vertical). ---
+    // --- Peaks: barritas de 1 px con max-pooling y soporte RGB Mezclado ---
     const float cx = canvas.getCentreX();
     const float midY = canvas.getCentreY();
     const float maxHalfAmp = canvas.getHeight() * 0.5f - 14.0f;
+    const bool hasTotal = (total.size() == numPeaks);
+    const bool rgbBlended = WaveformTheme::isRgbBlended(deckIdx);
+    const double invDurPeaks = static_cast<double>(numPeaks) / totalDur;
+    const int canvasW = static_cast<int>(canvas.getWidth());
 
-    for (int x = 0; x < (int)canvas.getWidth(); ++x)
+    for (int x = 0; x < canvasW; ++x)
     {
-        double t = offset + ((double)x - (canvas.getWidth() * 0.5)) / pixelsPerSecond;
-        if (t < 0.0 || t > totalDur)
+        const double t0 = offset + (static_cast<double>(x) - (canvas.getWidth() * 0.5)) / pixelsPerSecond;
+        const double t1 = t0 + (1.0 / pixelsPerSecond);
+        if (t1 < 0.0 || t0 > totalDur)
             continue;
 
-        double fIdx = (t / totalDur) * (double)numPeaks;
-        size_t i0 = (size_t)fIdx;
-        if (i0 >= numPeaks) i0 = numPeaks - 1;
-        size_t i1 = (i0 + 1 < numPeaks) ? i0 + 1 : i0;
-        float fr = (float)(fIdx - (double)i0);
+        const size_t i0 = std::min(numPeaks - 1, static_cast<size_t>(std::max(0.0, t0 * invDurPeaks)));
+        const size_t i1 = std::min(numPeaks - 1, static_cast<size_t>(std::max(0.0, t1 * invDurPeaks)));
 
-        float lowV  = low[i0]  + fr * (low[i1]  - low[i0]);
-        float midV  = mid[i0]  + fr * (mid[i1]  - mid[i0]);
-        float highV = high[i0] + fr * (high[i1] - high[i0]);
+        float lowV = 0.0f, midV = 0.0f, highV = 0.0f, totalV = 0.0f;
+        for (size_t k = i0; k <= i1; ++k)
+        {
+            if (low[k] > lowV) lowV = low[k];
+            if (k < mid.size() && mid[k] > midV) midV = mid[k];
+            if (k < high.size() && high[k] > highV) highV = high[k];
+            if (hasTotal && total[k] > totalV) totalV = total[k];
+        }
+        if (!hasTotal)
+            totalV = std::max({ lowV, midV, highV });
+        if (totalV < 0.008f)
+            continue;
 
-        const float px = canvas.getX() + (float)x;
+        const float px = canvas.getX() + static_cast<float>(x);
+        const float envAmp = totalV * maxHalfAmp;
+        const float coreAmp = std::min(envAmp, std::max(midV * 0.70f, totalV * 0.46f) * maxHalfAmp);
 
-        g.setColour(WaveformTheme::low(deckIdx));
-        g.fillRect(px, midY - lowV * maxHalfAmp, 1.0f, lowV * maxHalfAmp * 2.0f);
+        if (rgbBlended)
+        {
+            const juce::Colour col = WaveformTheme::computeBlendedRgbColour(lowV, midV, highV);
+            g.setColour(col.withAlpha(0.94f));
+            g.fillRect(px, midY - envAmp, 1.0f, envAmp * 2.0f);
+            if (coreAmp >= 1.0f)
+            {
+                g.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                g.fillRect(px, midY - coreAmp, 1.0f, coreAmp * 2.0f);
+            }
+        }
+        else
+        {
+            g.setColour(WaveformTheme::low(deckIdx));
+            g.fillRect(px, midY - envAmp, 1.0f, envAmp * 2.0f);
 
-        g.setColour(WaveformTheme::mid(deckIdx));
-        g.fillRect(px, midY - midV * maxHalfAmp * 0.7f, 1.0f, midV * maxHalfAmp * 1.4f);
+            g.setColour(WaveformTheme::mid(deckIdx));
+            g.fillRect(px, midY - coreAmp, 1.0f, coreAmp * 2.0f);
 
-        g.setColour(WaveformTheme::high(deckIdx));
-        g.fillRect(px, midY - highV * maxHalfAmp * 0.45f, 1.0f, highV * maxHalfAmp * 0.9f);
+            if (lowV >= 0.50f || highV >= 0.50f)
+            {
+                const float crest = std::min(envAmp, std::max(lowV, highV) * maxHalfAmp * 0.52f);
+                g.setColour(WaveformTheme::high(deckIdx));
+                g.fillRect(px, midY - crest, 1.0f, crest * 2.0f);
+            }
+        }
     }
 
     // --- Líneas de beat (grid actual), downbeat cada 4 con número de compás. ---

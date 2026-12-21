@@ -4,7 +4,8 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     : audioEngine(engine),
       mixer(engine.getMixer()),
       verticalWaveform(engine.getDeck(0), engine.getDeck(1)),
-      aiMixPanel(engine)
+      aiMixPanel(engine),
+      phraseRing(engine)
 {
 
     // Top Controls: Master, Meter, Phones
@@ -28,6 +29,7 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     // Middle: Dual Vertical Waveform & AI MIX toggle/panel
     addAndMakeVisible(verticalWaveform);
     addChildComponent(aiMixPanel);
+    addAndMakeVisible(phraseRing);
 
     aiMixButton.setFontSize(9.0f);
     aiMixButton.setCornerRadius(3.5f);
@@ -106,7 +108,12 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
 
     syncTempoBlendState();
     setAiMixMode(false);
-    startTimerHz(30);
+    startTimerHz(juce::jmin(30, AudioEngine::getWaveformFpsSetting()));
+}
+
+void CenterColumnComponent::applyRefreshRate(int fps)
+{
+    startTimerHz(juce::jmin(30, fps >= 45 ? 60 : 30));
 }
 
 CenterColumnComponent::~CenterColumnComponent()
@@ -183,6 +190,7 @@ void CenterColumnComponent::timerCallback()
 
     // El motor es la unica verdad del Tempo Blend (AutoMix tambien lo cambia por codigo)
     syncTempoBlendState();
+    phraseRing.updateFromEngine();
     if (aiMixMode)
         aiMixPanel.syncFromEngine();
 
@@ -308,7 +316,20 @@ void CenterColumnComponent::resized()
     {
         masterKnob.setBounds(knobRow.removeFromLeft(48).reduced(0, 1));
         phonesKnob.setBounds(knobRow.removeFromRight(48).reduced(0, 1));
-        masterMeter.setBounds(knobRow.reduced(8, 4));
+        constexpr int ringSize = 44;
+        if (knobRow.getWidth() >= ringSize + 32)
+        {
+            phraseRing.setVisible(true);
+            phraseRing.setBounds(knobRow.withSizeKeepingCentre(ringSize, ringSize).withY(1));
+            auto meterSlot = knobRow.withRight(phraseRing.getX() - 4);
+            const int meterW = juce::jmin(24, meterSlot.getWidth());
+            masterMeter.setBounds(meterSlot.withSizeKeepingCentre(meterW, knobRow.getHeight() - 8));
+        }
+        else
+        {
+            phraseRing.setVisible(false);
+            masterMeter.setBounds(knobRow.reduced(8, 4));
+        }
         aiMixButton.setBounds(topArea.removeFromRight(56).reduced(1, 0));
         topArea.removeFromRight(4);
         loudnessLabel.setBounds(topArea.reduced(2, 0));
@@ -341,21 +362,38 @@ void CenterColumnComponent::resized()
         }
 
         auto faderArea = area.reduced(8, 6);
-        const int gap = 12;
-        const int halfWidth = juce::jmax(36, (faderArea.getWidth() - gap) / 2);
-        auto leftHalf = faderArea.removeFromLeft(halfWidth);
-        faderArea.removeFromLeft(gap);
-
-        // Mismo patrón que el channel strip: fader a la izquierda, vumetro
-        // angosto a la derecha, ambos dentro de la mitad del deck.
         auto placeDeck = [](juce::Rectangle<int> half, juce::Slider& fader, VuMeter& meter) {
             auto meterArea = half.removeFromRight(juce::jmin(12, half.getWidth() / 4));
             half.removeFromRight(4);
             meter.setBounds(meterArea.reduced(0, 2));
             fader.setBounds(half);
         };
-        placeDeck(leftHalf, ondaFader1, ondaMeter1);
-        placeDeck(faderArea, ondaFader2, ondaMeter2);
+
+        if (!aiMixMode && faderArea.getHeight() >= 52 && faderArea.getWidth() >= 140)
+        {
+            constexpr int ringSize = 46;
+            constexpr int ringGap = 6;
+            const int halfWidth = juce::jmax(36, (faderArea.getWidth() - ringSize - ringGap * 2) / 2);
+            auto leftHalf = faderArea.removeFromLeft(halfWidth);
+            faderArea.removeFromLeft(ringGap);
+            auto ringSlot = faderArea.removeFromLeft(ringSize);
+            faderArea.removeFromLeft(ringGap);
+
+            phraseRing.setVisible(true);
+            phraseRing.setBounds(ringSlot.withSizeKeepingCentre(ringSize, ringSize));
+            placeDeck(leftHalf, ondaFader1, ondaMeter1);
+            placeDeck(faderArea, ondaFader2, ondaMeter2);
+        }
+        else
+        {
+            phraseRing.setVisible(false);
+            const int gap = 12;
+            const int halfWidth = juce::jmax(36, (faderArea.getWidth() - gap) / 2);
+            auto leftHalf = faderArea.removeFromLeft(halfWidth);
+            faderArea.removeFromLeft(gap);
+            placeDeck(leftHalf, ondaFader1, ondaMeter1);
+            placeDeck(faderArea, ondaFader2, ondaMeter2);
+        }
     }
     else if (aiMixMode)
     {

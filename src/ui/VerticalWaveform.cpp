@@ -10,10 +10,20 @@ VerticalWaveform::VerticalWaveform(DeckPlayer& p1, DeckPlayer& p2)
     : deck1(p1), deck2(p2)
 {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+    addAndMakeVisible(beatKeeper);
+    beatKeeper.updateFromDecks(deck1, deck2);
     // P72: arrancar siempre. visibilityChanged() con isShowing() podía dejar
     // el timer detenido si la ventana aún no era visible al construir el
     // componente (wave congelado aunque la pista sonara).
     startTimerHz(AudioEngine::getWaveformFpsSetting());
+}
+
+void VerticalWaveform::resized()
+{
+    constexpr int keeperW = 70;
+    constexpr int keeperH = 20;
+    beatKeeper.setVisible(getWidth() >= 110 && getHeight() >= 48);
+    beatKeeper.setBounds((getWidth() - keeperW) / 2, 3, keeperW, keeperH);
 }
 
 void VerticalWaveform::visibilityChanged()
@@ -25,6 +35,7 @@ void VerticalWaveform::visibilityChanged()
     {
         lastPos1 = -1.0;
         lastPos2 = -1.0;
+        beatKeeper.updateFromDecks(deck1, deck2);
         startTimerHz(AudioEngine::getWaveformFpsSetting());
         repaint();
     }
@@ -47,12 +58,15 @@ VerticalWaveform::~VerticalWaveform()
 
 void VerticalWaveform::timerCallback()
 {
+    beatKeeper.updateFromDecks(deck1, deck2);
+
     const double p1 = deck1.getPosition();
     const double p2 = deck2.getPosition();
     // Tambien repinta con el transporte parado: un seek en pausa mueve la
     // aguja sin que ningun deck este sonando.
     // P40: tambien repinta si cambia el loop de un deck (activarlo en pausa
     // tiene que mostrar la region al instante, no al siguiente beat).
+    const juce::uint64 themeRev = WaveformTheme::getRevision();
     if (deck1.isPlaying() || deck2.isPlaying()
         || std::abs(p1 - lastPos1) > 1e-4
         || std::abs(p2 - lastPos2) > 1e-4
@@ -60,7 +74,8 @@ void VerticalWaveform::timerCallback()
         || lastLoop2.differsFrom(deck2)
         || lastSections1 != deck1.getSectionRevision() || lastSections2 != deck2.getSectionRevision()
         || lastPeaks1 != deck1.getPeaksLow().size() || lastPeaks2 != deck2.getPeaksLow().size()
-        || lastVocal1 != deck1.getVocalActivity().size() || lastVocal2 != deck2.getVocalActivity().size())
+        || lastVocal1 != deck1.getVocalActivity().size() || lastVocal2 != deck2.getVocalActivity().size()
+        || lastThemeRev != themeRev)
     {
         lastPos1 = p1;
         lastPos2 = p2;
@@ -70,6 +85,7 @@ void VerticalWaveform::timerCallback()
         lastPeaks2 = deck2.getPeaksLow().size();
         lastVocal1 = deck1.getVocalActivity().size();
         lastVocal2 = deck2.getVocalActivity().size();
+        lastThemeRev = themeRev;
         lastLoop1 = { deck1.isLooping(), deck1.getLoopStart(), deck1.getLoopLength() };
         lastLoop2 = { deck2.isLooping(), deck2.getLoopStart(), deck2.getLoopLength() };
         repaint();
@@ -148,6 +164,7 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
     const auto& low = player.getPeaksLow();
     const auto& mid = player.getPeaksMid();
     const auto& high = player.getPeaksHigh();
+    const auto& total = player.getPeaksTotal();
     if (low.empty()) return;
 
     size_t numPeaks = low.size();
@@ -159,8 +176,7 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
 
     // Zoom de la vista (rueda del raton). Ventana por defecto ~7-8 s.
     float maxHalfAmp = deckWidth * 0.44f;
-    float barHeight = 2.0f;
-    float rowStep = 2.0f; // filas densas estilo referencia (djay): 1-2 px
+    float rowStep = 2.0f;
 
     // Time window visible on screen (scrolling downwards into centerY)
     float pastTimeSpan = (totalHeight - centerY + 10.0f) / pixelsPerSecond;
@@ -182,45 +198,96 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
         g.drawRect(startX, top, deckWidth, bottom - top, 1.0f);
     }
 
-    // Render 3-band bars en el MISMO orden que el overview horizontal:
-    // graves (base) -> medios -> agudos (detalle encima).
-    // Índice fraccional + interpolación: variación continua aunque la fila
-    // caiga entre dos puntos de datos (adiós efecto escalera/peine).
-    for (float y = 0.0f; y < totalHeight; y += rowStep)
+    // Renderizado nítido de barritas de 1 px alineadas a píxel exacto + max-pooling
+    const int deckIndex = isLeft ? 0 : 1;
+    const bool rgbBlended = WaveformTheme::isRgbBlended(deckIndex);
+    const bool hasTotal = (total.size() == numPeaks);
+    const int totalHInt = std::max(0, static_cast<int>(std::floor(totalHeight)));
+    const double invDurPeaks = static_cast<double>(numPeaks) / totalDur;
+
+    juce::RectangleList<float> lowRects, midRects, highRects;
+    if (!rgbBlended)
     {
-        // Exact time offset for this Y coordinate
-        double sliceTime = currentTime + (centerY - y) / pixelsPerSecond;
-        if (sliceTime < 0.0 || sliceTime > totalDur)
+        lowRects.ensureStorageAllocated(totalHInt);
+        midRects.ensureStorageAllocated(totalHInt);
+        highRects.ensureStorageAllocated(totalHInt / 2);
+    }
+
+    for (int py = 0; py < totalHInt; ++py)
+    {
+        const double t0 = currentTime + (centerY - static_cast<float>(py + 1)) / static_cast<double>(pixelsPerSecond);
+        const double t1 = currentTime + (centerY - static_cast<float>(py)) / static_cast<double>(pixelsPerSecond);
+        if (t1 < 0.0 || t0 > totalDur)
             continue;
 
-        double fIdx = (sliceTime / totalDur) * (double)numPeaks;
-        size_t i0 = (size_t)fIdx;
-        if (i0 >= numPeaks) i0 = numPeaks - 1;
-        size_t i1 = (i0 + 1 < numPeaks) ? i0 + 1 : i0;
-        float fr = (float)(fIdx - (double)i0);
+        const double c0 = std::max(0.0, t0);
+        const double c1 = std::min(totalDur, t1);
+        const size_t i0 = std::min(numPeaks - 1, static_cast<size_t>(std::floor(c0 * invDurPeaks)));
+        const size_t i1 = std::min(numPeaks - 1, static_cast<size_t>(std::floor(c1 * invDurPeaks)));
 
-        float lowV = low[i0] + fr * (low[i1] - low[i0]);
-        float midV = mid[i0] + fr * (mid[i1] - mid[i0]);
-        float highV = high[i0] + fr * (high[i1] - high[i0]);
+        float lowV = 0.0f, midV = 0.0f, highV = 0.0f, totalV = 0.0f;
+        for (size_t i = i0; i <= i1; ++i)
+        {
+            if (low[i] > lowV) lowV = low[i];
+            if (i < mid.size() && mid[i] > midV) midV = mid[i];
+            if (i < high.size() && high[i] > highV) highV = high[i];
+            if (hasTotal && total[i] > totalV) totalV = total[i];
+        }
+        if (!hasTotal)
+            totalV = std::max({ lowV, midV, highV });
 
-        float lowW = lowV * maxHalfAmp;
-        float midW = midV * maxHalfAmp;
-        float highW = highV * maxHalfAmp;
+        if (totalV < 0.008f)
+            continue;
 
-        // Índice de bandeja: mitad izquierda = Deck 1 (0), derecha = Deck 2 (1)
-        const int deckIndex = isLeft ? 0 : 1;
+        const float fy = static_cast<float>(py);
+        const float envAmp = totalV * maxHalfAmp * 0.96f;
+        if (envAmp < 0.5f)
+            continue;
 
-        // 1. Low frequency bass base (tema de esta bandeja)
-        g.setColour(WaveformTheme::low(deckIndex));
-        g.fillRect(deckCenterX - lowW, y, lowW * 2.0f, barHeight);
+        const float coreAmp = std::min(envAmp, std::max(midV * 0.72f, totalV * 0.46f) * maxHalfAmp);
 
-        // 2. Mid frequency vocals/leads (tema de esta bandeja)
-        g.setColour(WaveformTheme::mid(deckIndex));
-        g.fillRect(deckCenterX - midW, y, midW * 2.0f, barHeight);
+        if (rgbBlended)
+        {
+            const juce::Colour col = WaveformTheme::computeBlendedRgbColour(lowV, midV, highV);
+            g.setColour(col.withAlpha(0.94f));
+            g.fillRect(deckCenterX - envAmp, fy, envAmp * 2.0f, 1.0f);
+            if (coreAmp >= 1.0f)
+            {
+                g.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                g.fillRect(deckCenterX - coreAmp, fy, coreAmp * 2.0f, 1.0f);
+            }
+        }
+        else
+        {
+            lowRects.addWithoutMerging({ deckCenterX - envAmp, fy, envAmp * 2.0f, 1.0f });
+            if (coreAmp >= 0.5f)
+                midRects.addWithoutMerging({ deckCenterX - coreAmp, fy, coreAmp * 2.0f, 1.0f });
+            if (lowV >= 0.50f || highV >= 0.50f)
+            {
+                const float crestAmp = std::min(envAmp, std::max(lowV, highV) * maxHalfAmp * 0.56f);
+                if (crestAmp >= 0.5f)
+                    highRects.addWithoutMerging({ deckCenterX - crestAmp, fy, crestAmp * 2.0f, 1.0f });
+            }
+        }
+    }
 
-        // 3. High frequency transients (tema de esta bandeja)
-        g.setColour(WaveformTheme::high(deckIndex));
-        g.fillRect(deckCenterX - highW, y, highW * 2.0f, barHeight);
+    if (!rgbBlended)
+    {
+        if (!lowRects.isEmpty())
+        {
+            g.setColour(WaveformTheme::low(deckIndex));
+            g.fillRectList(lowRects);
+        }
+        if (!midRects.isEmpty())
+        {
+            g.setColour(WaveformTheme::mid(deckIndex));
+            g.fillRectList(midRects);
+        }
+        if (!highRects.isEmpty())
+        {
+            g.setColour(WaveformTheme::high(deckIndex));
+            g.fillRectList(highRects);
+        }
     }
 
     // Region de loop (P40): mismo criterio de color que el overview

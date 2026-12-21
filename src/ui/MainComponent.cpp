@@ -1877,6 +1877,7 @@ void MainComponent::openSettings(int targetTab)
         deck2.applyWaveformRefreshRate(fps);
         precisionWaves.applyRefreshRate(fps);
         mixer.getVerticalWaveform().applyRefreshRate(fps);
+        mixer.getCenterColumn().applyRefreshRate(fps);
         ddj200Console.applyWaveformRefreshRate(fps);
     };
 

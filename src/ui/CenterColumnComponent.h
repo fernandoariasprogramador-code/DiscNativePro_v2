@@ -8,6 +8,7 @@
 #include "DjLookAndFeel.h"
 #include "DjButton.h"
 #include "AiMixControlPanel.h"
+#include "PhraseRingComponent.h"
 #include <functional>
 
 class CenterColumnComponent : public juce::Component,
@@ -26,6 +27,7 @@ public:
     // sigue igual.
     void setOndaMode(bool active);
     void setAiMixMode(bool active);
+    void applyRefreshRate(int fps);
     bool isAiMixMode() const { return aiMixMode; }
 
     AiMixControlPanel& getAiMixPanel() { return aiMixPanel; }
@@ -49,6 +51,7 @@ private:
     // Middle section: Dual Vertical Waveform & AI MIX Panel
     VerticalWaveform verticalWaveform;
     AiMixControlPanel aiMixPanel;
+    PhraseRingComponent phraseRing;
     DjButton aiMixButton { "AI MIX" };
     bool aiMixMode { false };
 

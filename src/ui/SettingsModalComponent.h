@@ -321,6 +321,7 @@ private:
     DjButton waveMidSwatch;
     DjButton waveHighSwatch;
     juce::Label designPresetLabel;
+    DjButton presetVdjRgbBtn;
     DjButton presetRgbBtn;
     DjButton presetNeonBtn;
     DjButton presetSilverBtn;

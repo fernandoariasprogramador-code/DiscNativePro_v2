@@ -247,10 +247,11 @@ public:
     double getDetectedBpm() const    { return detectedBpm.load(); }
     double getDetectedOffset() const { return detectedOffsetSeconds.load(); }
 
-    // Waveform peak data (3 frequency bands)
-    const std::vector<float>& getPeaksLow() const  { return peaksLow; }
-    const std::vector<float>& getPeaksMid() const  { return peaksMid; }
-    const std::vector<float>& getPeaksHigh() const { return peaksHigh; }
+    // Waveform peak data (3 frequency bands + total envelope peak)
+    const std::vector<float>& getPeaksLow() const   { return peaksLow; }
+    const std::vector<float>& getPeaksMid() const   { return peaksMid; }
+    const std::vector<float>& getPeaksHigh() const  { return peaksHigh; }
+    const std::vector<float>& getPeaksTotal() const { return peaksTotal; }
     bool hasWaveformData() const { return !peaksLow.empty(); }
 
     // Los vectores de secciones pertenecen al hilo de mensajes, nunca al callback de audio.
@@ -454,6 +455,7 @@ private:
     std::vector<float> peaksLow;
     std::vector<float> peaksMid;
     std::vector<float> peaksHigh;
+    std::vector<float> peaksTotal;
     std::vector<TrackSection> sections;
     std::atomic<bool> sectionsReady { false };
     juce::uint32 sectionRevision { 0 };
@@ -573,10 +575,10 @@ private:
     void startKeySectionAnalysis();
     static void computeQuickOverview(juce::AudioFormatReader* reader, size_t numPoints,
                                      std::vector<float>& low, std::vector<float>& mid,
-                                     std::vector<float>& high);
+                                     std::vector<float>& high, std::vector<float>& total);
     static void computeFullOverview(juce::AudioFormatReader* reader, size_t numPoints,
                                     std::vector<float>& low, std::vector<float>& mid,
-                                    std::vector<float>& high);
+                                    std::vector<float>& high, std::vector<float>& total);
     static void publishIfCurrent(const std::shared_ptr<AnalysisShared>& shared, int generation,
                                  std::function<void()> publishFn);
 

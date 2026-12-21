@@ -261,6 +261,7 @@ void OverviewWaveform::updateWaveform()
     const size_t peaksSz = deck.getPeaksLow().size();
     const juce::uint32 secRev = deck.getSectionRevision();
     const juce::uint32 structRev = deck.getStructureRevision();
+    const juce::uint64 themeRev = WaveformTheme::getRevision();
     const bool lpActive = deck.isLooping();
     const double lpStart = deck.getLoopStart();
     const double lpLen = deck.getLoopLength();
@@ -271,6 +272,7 @@ void OverviewWaveform::updateWaveform()
                       || (peaksSz != lastPeaksCount)
                       || (secRev != lastSectionRev)
                       || (structRev != lastStructureRev)
+                      || (themeRev != lastThemeRev)
                       || (lpActive != lastLoopActive)
                       || (lpActive && (std::abs(lpStart - lastLoopStart) > 1e-4 || std::abs(lpLen - lastLoopLen) > 1e-4))
                       || (lastZoomDrawn != zoomFactor);
@@ -280,7 +282,7 @@ void OverviewWaveform::updateWaveform()
 
     // Respetar tope de 30 FPS (o ajuste elegido) cuando la reproducción avanza continuamente
     if (!isDraggingMixOut && peaksSz == lastPeaksCount && structRev == lastStructureRev
-        && secRev == lastSectionRev && (nowMs - lastRepaintMs) < minIntervalMs)
+        && secRev == lastSectionRev && themeRev == lastThemeRev && (nowMs - lastRepaintMs) < minIntervalMs)
     {
         return;
     }
@@ -291,6 +293,7 @@ void OverviewWaveform::updateWaveform()
     lastPeaksCount = peaksSz;
     lastSectionRev = secRev;
     lastStructureRev = structRev;
+    lastThemeRev = themeRev;
     lastLoopActive = lpActive;
     lastLoopStart = lpStart;
     lastLoopLen = lpLen;
@@ -395,12 +398,15 @@ void OverviewWaveform::paint(juce::Graphics& g)
     const auto& low = deck.getPeaksLow();
     const auto& mid = deck.getPeaksMid();
     const auto& high = deck.getPeaksHigh();
+    const auto& total = deck.getPeaksTotal();
     if (!low.empty() && spanPx >= 1.0f)
     {
         const float scale = juce::jlimit(1.0f, 4.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
         const int wInt = getWidth();
         const int hInt = getHeight();
         const size_t numPeaks = low.size();
+        const bool hasTotal = (total.size() == numPeaks);
+        const bool rgbBlended = WaveformTheme::isRgbBlended(deckIdx);
 
         uint64_t pSig = static_cast<uint64_t>(numPeaks);
         pSig = (pSig * 1315423911ULL) ^ reinterpret_cast<uintptr_t>(low.data());
@@ -409,6 +415,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
         uint64_t thSig = WaveformTheme::low(deckIdx).getARGB();
         thSig = (thSig * 16777619ULL) ^ WaveformTheme::mid(deckIdx).getARGB();
         thSig = (thSig * 16777619ULL) ^ WaveformTheme::high(deckIdx).getARGB();
+        thSig = (thSig * 16777619ULL) ^ (rgbBlended ? 1ULL : 0ULL);
 
         const double secPerPx = visSpan / static_cast<double>(spanPx);
         const bool visMoved = (std::abs(visStart - cachedVisStart) > secPerPx * 0.35)
@@ -436,9 +443,12 @@ void OverviewWaveform::paint(juce::Graphics& g)
             lowRects.clear();
             midRects.clear();
             highRects.clear();
-            lowRects.ensureStorageAllocated(pxCount + 2);
-            midRects.ensureStorageAllocated(pxCount + 2);
-            highRects.ensureStorageAllocated(pxCount + 2);
+            if (!rgbBlended)
+            {
+                lowRects.ensureStorageAllocated(pxCount + 2);
+                midRects.ensureStorageAllocated(pxCount + 2);
+                highRects.ensureStorageAllocated(pxCount + 2);
+            }
 
             constexpr float kSilenceThreshold = 0.008f;
             const double invDurPeaks = static_cast<double>(numPeaks) / dur;
@@ -453,72 +463,91 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 float lVal = low[idx0];
                 float mVal = (idx0 < mid.size()) ? mid[idx0] : 0.0f;
                 float hVal = (idx0 < high.size()) ? high[idx0] : 0.0f;
+                float tVal = hasTotal ? total[idx0] : std::max({ lVal, mVal, hVal });
                 for (size_t k = idx0 + 1; k <= idx1; ++k)
                 {
                     if (low[k] > lVal) lVal = low[k];
                     if (k < mid.size() && mid[k] > mVal) mVal = mid[k];
                     if (k < high.size() && high[k] > hVal) hVal = high[k];
+                    if (hasTotal && total[k] > tVal) tVal = total[k];
                 }
+                if (!hasTotal)
+                    tVal = std::max({ lVal, mVal, hVal });
+
+                if (tVal < kSilenceThreshold)
+                    continue;
 
                 const float fpx = static_cast<float>(px);
-                if (verticalMode)
+                const float maxAxis = verticalMode ? halfWidth : halfHeight;
+                const float envAmp = tVal * maxAxis * 0.94f;
+                const float coreAmp = std::min(envAmp, std::max(mVal * 0.72f, tVal * 0.46f) * maxAxis);
+
+                if (rgbBlended)
                 {
-                    if (lVal >= kSilenceThreshold)
+                    const juce::Colour col = WaveformTheme::computeBlendedRgbColour(lVal, mVal, hVal);
+                    wg.setColour(col.withAlpha(0.94f));
+                    if (verticalMode)
                     {
-                        const float lAmp = lVal * halfWidth * 0.94f;
-                        lowRects.addWithoutMerging({ halfWidth - lAmp, fpx, lAmp * 2.0f, 1.0f });
+                        wg.fillRect(halfWidth - envAmp, fpx, envAmp * 2.0f, 1.0f);
+                        if (coreAmp >= 1.0f)
+                        {
+                            wg.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                            wg.fillRect(halfWidth - coreAmp, fpx, coreAmp * 2.0f, 1.0f);
+                        }
                     }
-                    if (mVal >= kSilenceThreshold)
+                    else
                     {
-                        const float mAmp = mVal * halfWidth * 0.72f;
-                        midRects.addWithoutMerging({ halfWidth - mAmp, fpx, mAmp * 2.0f, 1.0f });
+                        wg.fillRect(fpx, halfHeight - envAmp, 1.0f, envAmp * 2.0f);
+                        if (coreAmp >= 1.0f)
+                        {
+                            wg.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                            wg.fillRect(fpx, halfHeight - coreAmp, 1.0f, coreAmp * 2.0f);
+                        }
                     }
-                    if (hVal >= 0.28f)
+                }
+                else if (verticalMode)
+                {
+                    lowRects.addWithoutMerging({ halfWidth - envAmp, fpx, envAmp * 2.0f, 1.0f });
+                    if (coreAmp >= 0.5f)
+                        midRects.addWithoutMerging({ halfWidth - coreAmp, fpx, coreAmp * 2.0f, 1.0f });
+                    if (lVal >= 0.50f || hVal >= 0.50f)
                     {
-                        const float normK = (hVal - 0.28f) / 0.72f;
-                        const float hAmp = std::min(halfWidth,
-                                                    std::max(lVal * halfWidth * 0.94f, mVal * halfWidth * 0.76f)
-                                                        * (0.45f + 0.55f * normK));
-                        highRects.addWithoutMerging({ halfWidth - hAmp, fpx, hAmp * 2.0f, 1.0f });
+                        const float hAmp = std::min(envAmp, std::max(lVal, hVal) * halfWidth * 0.56f);
+                        if (hAmp >= 0.5f)
+                            highRects.addWithoutMerging({ halfWidth - hAmp, fpx, hAmp * 2.0f, 1.0f });
                     }
                 }
                 else
                 {
-                    if (lVal >= kSilenceThreshold)
+                    lowRects.addWithoutMerging({ fpx, halfHeight - envAmp, 1.0f, envAmp * 2.0f });
+                    if (coreAmp >= 0.5f)
+                        midRects.addWithoutMerging({ fpx, halfHeight - coreAmp, 1.0f, coreAmp * 2.0f });
+                    if (lVal >= 0.50f || hVal >= 0.50f)
                     {
-                        const float lAmp = lVal * halfHeight * 0.94f;
-                        lowRects.addWithoutMerging({ fpx, halfHeight - lAmp, 1.0f, lAmp * 2.0f });
-                    }
-                    if (mVal >= kSilenceThreshold)
-                    {
-                        const float mAmp = mVal * halfHeight * 0.72f;
-                        midRects.addWithoutMerging({ fpx, halfHeight - mAmp, 1.0f, mAmp * 2.0f });
-                    }
-                    if (hVal >= 0.28f)
-                    {
-                        const float normK = (hVal - 0.28f) / 0.72f;
-                        const float hAmp = std::min(halfHeight,
-                                                    std::max(lVal * halfHeight * 0.92f, mVal * halfHeight * 0.76f)
-                                                        * (0.45f + 0.55f * normK));
-                        highRects.addWithoutMerging({ fpx, halfHeight - hAmp, 1.0f, hAmp * 2.0f });
+                        const float hAmp = std::min(envAmp, std::max(lVal, hVal) * halfHeight * 0.56f);
+                        if (hAmp >= 0.5f)
+                            highRects.addWithoutMerging({ fpx, halfHeight - hAmp, 1.0f, hAmp * 2.0f });
                     }
                 }
             }
 
-            if (!lowRects.isEmpty())
+            if (!rgbBlended)
             {
-                wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.92f));
-                wg.fillRectList(lowRects);
-            }
-            if (!midRects.isEmpty())
-            {
-                wg.setColour(WaveformTheme::mid(deckIdx).withAlpha(0.94f));
-                wg.fillRectList(midRects);
-            }
-            if (!highRects.isEmpty())
-            {
-                wg.setColour(WaveformTheme::high(deckIdx).brighter(0.22f).withAlpha(0.95f));
-                wg.fillRectList(highRects);
+                if (!lowRects.isEmpty())
+                {
+                    wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.92f));
+                    wg.fillRectList(lowRects);
+                }
+                if (!midRects.isEmpty())
+                {
+                    wg.setColour(WaveformTheme::mid(deckIdx).withAlpha(0.94f));
+                    wg.fillRectList(midRects);
+                }
+                if (!highRects.isEmpty())
+                {
+                    wg.setColour(WaveformTheme::high(deckIdx).brighter(0.22f).withAlpha(0.95f));
+                    wg.fillRectList(highRects);
+                }
             }
 
             cachedW = wInt;

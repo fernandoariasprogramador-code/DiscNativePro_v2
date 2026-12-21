@@ -55,6 +55,7 @@ uint64_t computeThemeSignature(int deckIndex)
     h = mixHash(h, WaveformTheme::low(deckIndex).getARGB());
     h = mixHash(h, WaveformTheme::mid(deckIndex).getARGB());
     h = mixHash(h, WaveformTheme::high(deckIndex).getARGB());
+    h = mixHash(h, WaveformTheme::isRgbBlended(deckIndex) ? 1ULL : 0ULL);
     return h;
 }
 
@@ -96,17 +97,19 @@ void resolveMirrorWaveColours(int deckIndex, bool mirrorMode,
 void samplePeaksForPixel(const std::vector<float>& low,
                          const std::vector<float>& mid,
                          const std::vector<float>& high,
+                         const std::vector<float>& total,
                          double totalDur,
                          double tStart,
                          double tEnd,
                          float& outLow,
                          float& outMid,
-                         float& outHigh) noexcept
+                         float& outHigh,
+                         float& outTotal) noexcept
 {
     const size_t numPeaks = low.size();
     if (numPeaks == 0 || totalDur <= 0.0 || tEnd <= 0.0 || tStart >= totalDur)
     {
-        outLow = outMid = outHigh = 0.0f;
+        outLow = outMid = outHigh = outTotal = 0.0f;
         return;
     }
 
@@ -117,115 +120,21 @@ void samplePeaksForPixel(const std::vector<float>& low,
     const double f1 = juce::jlimit(0.0, static_cast<double>(numPeaks - 1), cEnd * scale);
 
     const size_t i0 = static_cast<size_t>(std::floor(f0));
-    const size_t i1 = static_cast<size_t>(std::floor(f1));
+    const size_t i1 = std::min(numPeaks - 1, static_cast<size_t>(std::floor(f1)));
 
-    if (i1 > i0)
+    float maxL = 0.0f, maxM = 0.0f, maxH = 0.0f, maxT = 0.0f;
+    const bool hasTotal = (total.size() == numPeaks);
+    for (size_t i = i0; i <= i1; ++i)
     {
-        float maxL = 0.0f, maxM = 0.0f, maxH = 0.0f;
-        const size_t end = std::min(i1, numPeaks - 1);
-        for (size_t i = i0; i <= end; ++i)
-        {
-            if (low[i] > maxL) maxL = low[i];
-            if (i < mid.size() && mid[i] > maxM) maxM = mid[i];
-            if (i < high.size() && high[i] > maxH) maxH = high[i];
-        }
-        outLow = maxL;
-        outMid = maxM;
-        outHigh = maxH;
+        if (low[i] > maxL) maxL = low[i];
+        if (i < mid.size() && mid[i] > maxM) maxM = mid[i];
+        if (i < high.size() && high[i] > maxH) maxH = high[i];
+        if (hasTotal && total[i] > maxT) maxT = total[i];
     }
-    else
-    {
-        const double fMid = 0.5 * (f0 + f1);
-        const size_t idx = std::min(static_cast<size_t>(fMid), numPeaks - 1);
-        const size_t next = (idx + 1 < numPeaks) ? idx + 1 : idx;
-        const float fr = static_cast<float>(fMid - static_cast<double>(idx));
-
-        outLow = low[idx] + fr * (low[next] - low[idx]);
-        outMid = (idx < mid.size())
-                     ? (mid[idx] + fr * ((next < mid.size() ? mid[next] : mid[idx]) - mid[idx]))
-                     : 0.0f;
-        outHigh = (idx < high.size())
-                      ? (high[idx] + fr * ((next < high.size() ? high[next] : high[idx]) - high[idx]))
-                      : 0.0f;
-    }
-}
-
-void buildSymmetricSilhouette(juce::Path& path,
-                              const std::vector<float>& heightsPx,
-                              int pad,
-                              int visibleWidth,
-                              float centerY,
-                              float minHeightPx)
-{
-    path.clear();
-    const int total = static_cast<int>(heightsPx.size());
-    int i = 0;
-    while (i < total)
-    {
-        while (i < total && heightsPx[static_cast<size_t>(i)] < minHeightPx)
-            ++i;
-        if (i >= total)
-            break;
-
-        const int segStart = i;
-        while (i < total && heightsPx[static_cast<size_t>(i)] >= minHeightPx)
-            ++i;
-        const int segEnd = i - 1;
-
-        const int drawStart = std::max(0, segStart - 1);
-        const int drawEnd = std::min(total - 1, segEnd + 1);
-        const float x0 = static_cast<float>(drawStart - pad);
-        const float xLast = static_cast<float>(drawEnd - pad);
-        if (xLast < -2.0f || x0 > static_cast<float>(visibleWidth + 2))
-            continue;
-
-        path.startNewSubPath(x0, centerY - heightsPx[static_cast<size_t>(drawStart)]);
-        for (int k = drawStart + 1; k <= drawEnd; ++k)
-            path.lineTo(static_cast<float>(k - pad), centerY - heightsPx[static_cast<size_t>(k)]);
-
-        for (int k = drawEnd; k >= drawStart; --k)
-            path.lineTo(static_cast<float>(k - pad), centerY + heightsPx[static_cast<size_t>(k)]);
-
-        path.closeSubPath();
-    }
-}
-
-void buildDirectionalSilhouette(juce::Path& path,
-                                const std::vector<float>& heightsPx,
-                                int pad,
-                                int visibleWidth,
-                                float baselineY,
-                                float dir,
-                                float minHeightPx)
-{
-    path.clear();
-    const int total = static_cast<int>(heightsPx.size());
-    int i = 0;
-    while (i < total)
-    {
-        while (i < total && heightsPx[static_cast<size_t>(i)] < minHeightPx)
-            ++i;
-        if (i >= total)
-            break;
-
-        const int segStart = i;
-        while (i < total && heightsPx[static_cast<size_t>(i)] >= minHeightPx)
-            ++i;
-        const int segEnd = i - 1;
-
-        const int drawStart = std::max(0, segStart - 1);
-        const int drawEnd = std::min(total - 1, segEnd + 1);
-        const float x0 = static_cast<float>(drawStart - pad);
-        const float xLast = static_cast<float>(drawEnd - pad);
-        if (xLast < -2.0f || x0 > static_cast<float>(visibleWidth + 2))
-            continue;
-
-        path.startNewSubPath(x0, baselineY);
-        for (int k = drawStart; k <= drawEnd; ++k)
-            path.lineTo(static_cast<float>(k - pad), baselineY + dir * heightsPx[static_cast<size_t>(k)]);
-        path.lineTo(xLast, baselineY);
-        path.closeSubPath();
-    }
+    outLow = maxL;
+    outMid = maxM;
+    outHigh = maxH;
+    outTotal = hasTotal ? maxT : std::max({ maxL, maxM, maxH });
 }
 } // namespace
 
@@ -288,6 +197,7 @@ const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRender
         const auto& low = player.getPeaksLow();
         const auto& mid = player.getPeaksMid();
         const auto& high = player.getPeaksHigh();
+        const auto& total = player.getPeaksTotal();
         if (!low.empty())
         {
             const float height = static_cast<float>(laneHeight);
@@ -296,90 +206,103 @@ const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRender
             const double invPps = 1.0 / static_cast<double>(pixelsPerSecond);
             const double tileStartSec = static_cast<double>(tileIdx * kTileWidthPx) * invPps;
             const float maxExtent = mirrorMode ? (height * 0.45f) : (height * 0.86f);
+            const float dir = invert ? 1.0f : -1.0f;
+            const bool rgbBlended = WaveformTheme::isRgbBlended(deckIndex);
 
-            constexpr int kPad = 2;
-            const int sampleLen = kTileWidthPx + kPad * 2 + 1;
-            std::vector<float> rawOuter(static_cast<size_t>(sampleLen), 0.0f);
-            std::vector<float> rawBody(static_cast<size_t>(sampleLen), 0.0f);
-            std::vector<float> kickPx(static_cast<size_t>(sampleLen), 0.0f);
-
-            for (int idx = 0; idx < sampleLen; ++idx)
+            juce::RectangleList<float> outerRects, bodyRects, kickRects;
+            if (!rgbBlended)
             {
-                const int px = idx - kPad;
+                outerRects.ensureStorageAllocated(kTileWidthPx);
+                bodyRects.ensureStorageAllocated(kTileWidthPx);
+                kickRects.ensureStorageAllocated(kTileWidthPx / 2);
+            }
+
+            for (int px = 0; px < kTileWidthPx; ++px)
+            {
                 const double t0 = tileStartSec + static_cast<double>(px) * invPps;
                 const double t1 = t0 + invPps;
 
-                float lowV = 0.0f, midV = 0.0f, highV = 0.0f;
-                samplePeaksForPixel(low, mid, high, duration, t0, t1, lowV, midV, highV);
+                float lowV = 0.0f, midV = 0.0f, highV = 0.0f, totalV = 0.0f;
+                samplePeaksForPixel(low, mid, high, total, duration, t0, t1,
+                                    lowV, midV, highV, totalV);
 
-                if (lowV >= 0.008f)
-                    rawOuter[static_cast<size_t>(idx)] = lowV * maxExtent * 0.96f;
+                if (totalV < 0.008f)
+                    continue;
 
-                if (midV >= 0.008f)
-                    rawBody[static_cast<size_t>(idx)] = std::min(rawOuter[static_cast<size_t>(idx)], midV * maxExtent * 0.72f);
+                const float envAmp = totalV * maxExtent * 0.96f;
+                if (envAmp < 0.5f)
+                    continue;
 
-                // Resalte afilado solo en ataques reales de golpes graves / kicks
-                if (highV >= 0.28f)
+                const float coreAmp = std::min(envAmp, std::max(midV * 0.72f, totalV * 0.46f) * maxExtent);
+                const float x = static_cast<float>(px);
+                const bool isMirror = mirrorMode;
+
+                auto addBar = [x, isMirror, centerY, baselineY, dir](juce::RectangleList<float>& list, float amp) {
+                    if (amp < 0.5f)
+                        return;
+                    if (isMirror)
+                        list.addWithoutMerging({ x, centerY - amp, 1.0f, amp * 2.0f });
+                    else if (dir > 0.0f)
+                        list.addWithoutMerging({ x, baselineY, 1.0f, amp });
+                    else
+                        list.addWithoutMerging({ x, baselineY - amp, 1.0f, amp });
+                };
+
+                if (rgbBlended)
                 {
-                    const float normK = (highV - 0.28f) / 0.72f;
-                    const float peakCap = std::max(rawOuter[static_cast<size_t>(idx)],
-                                                   rawBody[static_cast<size_t>(idx)] * 1.10f);
-                    kickPx[static_cast<size_t>(idx)] = std::min(maxExtent,
-                                                                peakCap * (0.45f + 0.55f * normK));
+                    const juce::Colour col = WaveformTheme::computeBlendedRgbColour(lowV, midV, highV);
+                    tg.setColour(col.withAlpha(0.94f));
+                    if (mirrorMode)
+                        tg.fillRect(x, centerY - envAmp, 1.0f, envAmp * 2.0f);
+                    else if (dir > 0.0f)
+                        tg.fillRect(x, baselineY, 1.0f, envAmp);
+                    else
+                        tg.fillRect(x, baselineY - envAmp, 1.0f, envAmp);
+
+                    if (coreAmp >= 1.0f)
+                    {
+                        tg.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                        if (mirrorMode)
+                            tg.fillRect(x, centerY - coreAmp, 1.0f, coreAmp * 2.0f);
+                        else if (dir > 0.0f)
+                            tg.fillRect(x, baselineY, 1.0f, coreAmp);
+                        else
+                            tg.fillRect(x, baselineY - coreAmp, 1.0f, coreAmp);
+                    }
+                }
+                else
+                {
+                    addBar(outerRects, envAmp);
+                    addBar(bodyRects, coreAmp);
+
+                    if (lowV >= 0.50f || highV >= 0.50f)
+                    {
+                        const float crest = std::min(envAmp, std::max(lowV, highV) * maxExtent * 0.56f);
+                        addBar(kickRects, crest);
+                    }
                 }
             }
 
-            // Suavizado ligero de 5 puntos en silueta exterior y cuerpo para curvas orgánicas continuas
-            std::vector<float> outerPx(static_cast<size_t>(sampleLen), 0.0f);
-            std::vector<float> bodyPx(static_cast<size_t>(sampleLen), 0.0f);
-            for (int idx = 0; idx < sampleLen; ++idx)
+            if (!rgbBlended)
             {
-                const size_t iM2 = static_cast<size_t>(std::max(0, idx - 2));
-                const size_t iM1 = static_cast<size_t>(std::max(0, idx - 1));
-                const size_t i0  = static_cast<size_t>(idx);
-                const size_t iP1 = static_cast<size_t>(std::min(sampleLen - 1, idx + 1));
-                const size_t iP2 = static_cast<size_t>(std::min(sampleLen - 1, idx + 2));
-                outerPx[i0] = 0.12f * rawOuter[iM2] + 0.22f * rawOuter[iM1] + 0.32f * rawOuter[i0]
-                            + 0.22f * rawOuter[iP1] + 0.12f * rawOuter[iP2];
-                bodyPx[i0]  = 0.12f * rawBody[iM2]  + 0.22f * rawBody[iM1]  + 0.32f * rawBody[i0]
-                            + 0.22f * rawBody[iP1]  + 0.12f * rawBody[iP2];
-            }
+                juce::Colour outerCol, bodyCol, kickCol;
+                resolveMirrorWaveColours(deckIndex, mirrorMode, outerCol, bodyCol, kickCol);
 
-            juce::Path outerPath, bodyPath, kickPath;
-            if (mirrorMode)
-            {
-                buildSymmetricSilhouette(outerPath, outerPx, kPad, kTileWidthPx, centerY, 0.4f);
-                buildSymmetricSilhouette(bodyPath, bodyPx, kPad, kTileWidthPx, centerY, 0.4f);
-                buildSymmetricSilhouette(kickPath, kickPx, kPad, kTileWidthPx, centerY, 0.6f);
-            }
-            else
-            {
-                const float dir = invert ? 1.0f : -1.0f;
-                buildDirectionalSilhouette(outerPath, outerPx, kPad, kTileWidthPx, baselineY, dir, 0.4f);
-                buildDirectionalSilhouette(bodyPath, bodyPx, kPad, kTileWidthPx, baselineY, dir, 0.4f);
-                buildDirectionalSilhouette(kickPath, kickPx, kPad, kTileWidthPx, baselineY, dir, 0.6f);
-            }
-
-            juce::Colour outerCol, bodyCol, kickCol;
-            resolveMirrorWaveColours(deckIndex, mirrorMode, outerCol, bodyCol, kickCol);
-
-            // 1) Silueta exterior oscura
-            if (!outerPath.isEmpty())
-            {
-                tg.setColour(outerCol.withAlpha(0.95f));
-                tg.fillPath(outerPath);
-            }
-            // 2) Cuerpo energético medio
-            if (!bodyPath.isEmpty())
-            {
-                tg.setColour(bodyCol.withAlpha(0.96f));
-                tg.fillPath(bodyPath);
-            }
-            // 3) Resalte brillante de golpes graves / kicks
-            if (!kickPath.isEmpty())
-            {
-                tg.setColour(kickCol.withAlpha(0.98f));
-                tg.fillPath(kickPath);
+                if (!outerRects.isEmpty())
+                {
+                    tg.setColour(outerCol.withAlpha(0.95f));
+                    tg.fillRectList(outerRects);
+                }
+                if (!bodyRects.isEmpty())
+                {
+                    tg.setColour(bodyCol.withAlpha(0.96f));
+                    tg.fillRectList(bodyRects);
+                }
+                if (!kickRects.isEmpty())
+                {
+                    tg.setColour(kickCol.withAlpha(0.98f));
+                    tg.fillRectList(kickRects);
+                }
             }
         }
     }
@@ -412,6 +335,8 @@ ScrollingWaveform::ScrollingWaveform(DeckPlayer& d1, DeckPlayer& d2)
     : deck1(d1), deck2(d2)
 {
     setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+    addAndMakeVisible(beatKeeper);
+    beatKeeper.updateFromDecks(deck1, deck2);
     // P72: arrancar siempre (mismo criterio que VerticalWaveform).
     startTimerHz(AudioEngine::getWaveformFpsSetting());
 }
@@ -431,6 +356,7 @@ void ScrollingWaveform::visibilityChanged()
         lastPos2 = -1.0;
         smoother1.reset(deck1.getPosition());
         smoother2.reset(deck2.getPosition());
+        beatKeeper.updateFromDecks(deck1, deck2);
         startTimerHz(AudioEngine::getWaveformFpsSetting());
         repaint();
     }
@@ -454,15 +380,22 @@ void ScrollingWaveform::resized()
         pixelsPerSecond = juce::jlimit(20.0f, 300.0f, (float)getWidth() / 8.0f);
         zoomInitialised = true;
     }
+
+    constexpr int keeperW = 70;
+    constexpr int keeperH = 20;
+    beatKeeper.setVisible(getWidth() >= 140 && getHeight() >= 48);
+    beatKeeper.setBounds((getWidth() - keeperW) / 2, 2, keeperW, keeperH);
 }
 
 void ScrollingWaveform::timerCallback()
 {
     prunePendingBadges();
+    beatKeeper.updateFromDecks(deck1, deck2);
     const double p1 = deck1.getPosition();
     const double p2 = deck2.getPosition();
     // Repinta tambien con el transporte parado: un seek en pausa mueve la
     // aguja sin que ningun deck este sonando (patron VerticalWaveform/P40).
+    const juce::uint64 themeRev = WaveformTheme::getRevision();
     if (deck1.isPlaying() || deck2.isPlaying()
         || std::abs(p1 - lastPos1) > 1e-4
         || std::abs(p2 - lastPos2) > 1e-4
@@ -470,7 +403,8 @@ void ScrollingWaveform::timerCallback()
         || lastLoop2.differsFrom(deck2)
         || lastSections1 != deck1.getSectionRevision() || lastSections2 != deck2.getSectionRevision()
         || lastPeaks1 != deck1.getPeaksLow().size() || lastPeaks2 != deck2.getPeaksLow().size()
-        || lastVocal1 != deck1.getVocalActivity().size() || lastVocal2 != deck2.getVocalActivity().size())
+        || lastVocal1 != deck1.getVocalActivity().size() || lastVocal2 != deck2.getVocalActivity().size()
+        || lastThemeRev != themeRev)
     {
         lastPos1 = p1;
         lastPos2 = p2;
@@ -480,6 +414,7 @@ void ScrollingWaveform::timerCallback()
         lastPeaks2 = deck2.getPeaksLow().size();
         lastVocal1 = deck1.getVocalActivity().size();
         lastVocal2 = deck2.getVocalActivity().size();
+        lastThemeRev = themeRev;
         lastLoop1 = { deck1.isLooping(), deck1.getLoopStart(), deck1.getLoopLength() };
         lastLoop2 = { deck2.isLooping(), deck2.getLoopStart(), deck2.getLoopLength() };
         repaint();
@@ -906,43 +841,6 @@ void ScrollingWaveform::drawCenterBeatStrip(juce::Graphics& g, juce::Rectangle<f
     drawDeckTicks(deck2, 1, renderPos2, midY, halfStripH);
 }
 
-void ScrollingWaveform::drawPhaseIndicator(juce::Graphics& g, juce::Rectangle<float> bounds)
-{
-    if (!deck1.isLoaded() || !deck2.isLoaded()
-        || deck1.getLengthInSeconds() <= 0.0 || deck2.getLengthInSeconds() <= 0.0)
-        return;
-
-    // Desfase de fase envuelto a [-0.5, 0.5): 0 = beats alineados.
-    double diff = deck1.getBeatPhase() - deck2.getBeatPhase();
-    diff -= std::floor(diff + 0.5);
-
-    const float meterW = 150.0f;
-    const float meterH = 14.0f;
-    const float centerX = std::floor(bounds.getCentreX());
-    juce::Rectangle<float> meter(centerX - meterW * 0.5f, bounds.getY() + 3.0f, meterW, meterH);
-
-    g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
-    g.setColour(juce::Colour::fromRGB(142, 149, 165));
-    g.drawText(LanguageManager::trUtf8("FASE", "PHASE"),
-               (int)(meter.getX() - 38.0f), (int)meter.getY(), 34, (int)meterH,
-               juce::Justification::centredRight, false);
-
-    g.setColour(juce::Colour::fromRGB(22, 24, 32).withAlpha(0.92f));
-    g.fillRoundedRectangle(meter, 4.0f);
-    g.setColour(juce::Colour::fromRGB(45, 50, 65));
-    g.drawRoundedRectangle(meter, 4.0f, 1.0f);
-
-    g.setColour(juce::Colours::white.withAlpha(0.35f));
-    g.drawVerticalLine((int)centerX, meter.getY() + 2.0f, meter.getBottom() - 2.0f);
-
-    const float markerX = juce::jlimit(meter.getX() + 4.0f, meter.getRight() - 4.0f,
-                                       centerX + (float)diff * (meterW - 12.0f));
-    const bool aligned = std::abs(diff) < 0.06;
-    g.setColour(aligned ? juce::Colour::fromRGB(74, 222, 128)
-                        : juce::Colour::fromRGB(245, 158, 11));
-    g.fillRoundedRectangle(markerX - 2.0f, meter.getY() + 2.0f, 4.0f, meterH - 4.0f, 2.0f);
-}
-
 void ScrollingWaveform::paint(juce::Graphics& g)
 {
     PERF_SCOPE(PerfMetricId::ScrollingWaveformPaint);
@@ -993,6 +891,4 @@ void ScrollingWaveform::paint(juce::Graphics& g)
     g.drawText("1", 6, 4, 20, 14, juce::Justification::centredLeft, false);
     g.setColour(b2.brighter(0.20f));
     g.drawText("2", 6, static_cast<int>(dividerY) + (centeredMirrorMode ? 14 : 4), 20, 14, juce::Justification::centredLeft, false);
-
-    drawPhaseIndicator(g, getLocalBounds().toFloat());
 }

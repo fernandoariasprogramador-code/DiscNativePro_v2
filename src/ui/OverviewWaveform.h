@@ -84,6 +84,7 @@ private:
     double lastLoopStart { 0.0 };
     double lastLoopLen { 0.0 };
     int lastZoomDrawn { 1 };
+    juce::uint64 lastThemeRev { 0 };
 
     double videoPos { 0.0 };
     double videoDur { 0.0 };

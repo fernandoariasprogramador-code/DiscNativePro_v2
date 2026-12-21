@@ -11,6 +11,8 @@
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
 #include "services/PerfMonitor.h"
+#include "services/WaveformTheme.h"
+#include "ui/PhraseBeatMath.h"
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -1519,6 +1521,90 @@ int main(int argc, char** argv)
         }
     }
 #endif
+
+    // --- PhraseBeatMath: beat index, phase wrapping & auto-phrase detection ---
+    {
+        check(PhraseBeatMath::computeActiveBeatIndex(false, 128.0, 1.0, 0.0) == -1,
+              "PhraseBeatMath: unloaded deck returns -1");
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 0.0, 1.0, 0.0) == -1,
+              "PhraseBeatMath: zero BPM returns -1");
+        // 120 BPM => 0.5 s/beat, offset = 0.25 s
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 120.0, 0.26, 0.25) == 0,
+              "PhraseBeatMath: beat 0 just after firstBeatOffset");
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 120.0, 0.76, 0.25) == 1,
+              "PhraseBeatMath: beat 1");
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 120.0, 1.26, 0.25) == 2,
+              "PhraseBeatMath: beat 2");
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 120.0, 1.76, 0.25) == 3,
+              "PhraseBeatMath: beat 3");
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 120.0, 2.26, 0.25) == 0,
+              "PhraseBeatMath: wraps back to beat 0");
+        check(PhraseBeatMath::computeActiveBeatIndex(true, 120.0, 0.10, 0.25) == 3,
+              "PhraseBeatMath: pre-offset negative beat wraps cleanly to 3");
+
+        const double p0 = PhraseBeatMath::computePhrasePhase(true, 120.0, 0.25, 0.25, 16);
+        const double pHalf = PhraseBeatMath::computePhrasePhase(true, 120.0, 4.25, 0.25, 16);
+        const double pNeg = PhraseBeatMath::computePhrasePhase(true, 120.0, 0.0, 0.25, 16);
+        check(std::abs(p0 - 0.0) < 1e-6 && std::abs(pHalf - 0.5) < 1e-6
+                  && pNeg > 0.9 && pNeg < 1.0,
+              "PhraseBeatMath: continuous phrase phase wraps in [0, 1)");
+
+        check(PhraseBeatMath::fallbackPhraseLengthForBpm(98.0, 190.0) == 8,
+              "PhraseBeatMath: <114 BPM fallback is 8 beats");
+        check(PhraseBeatMath::fallbackPhraseLengthForBpm(126.0, 210.0) == 16,
+              "PhraseBeatMath: 114-138 BPM short track fallback is 16 beats");
+        check(PhraseBeatMath::fallbackPhraseLengthForBpm(128.0, 360.0) == 32,
+              "PhraseBeatMath: extended mix (>=330s) fallback is 32 beats");
+        check(PhraseBeatMath::fallbackPhraseLengthForBpm(142.0, 200.0) == 32,
+              "PhraseBeatMath: >138 BPM fallback is 32 beats");
+
+        // Synthetic 8-bar (32-beat) blocks -> energy jumps every 8 bars detect 32
+        std::vector<float> energy32(48, 0.35f);
+        for (size_t b = 8; b < energy32.size(); b += 16)
+            for (size_t k = b; k < std::min(energy32.size(), b + 8); ++k)
+                energy32[k] = 0.85f;
+        check(PhraseBeatMath::detectDominantPhraseLength(126.0, 200.0, energy32, {}) == 32,
+              "PhraseBeatMath: energy jumps every 8 bars detect 32-beat phrase");
+
+        // Synthetic 4-bar (16-beat) blocks -> energy jumps every 4 bars detect 16
+        std::vector<float> energy16(36, 0.30f);
+        for (size_t b = 4; b < energy16.size(); b += 8)
+            for (size_t k = b; k < std::min(energy16.size(), b + 4); ++k)
+                energy16[k] = 0.85f;
+        check(PhraseBeatMath::detectDominantPhraseLength(100.0, 200.0, energy16, {}) == 16,
+              "PhraseBeatMath: energy jumps every 4 bars detect 16-beat phrase");
+
+        // Synthetic 2-bar (8-beat) blocks -> energy jumps every 2 bars detect 8
+        std::vector<float> energy8(32, 0.30f);
+        for (size_t b = 2; b < energy8.size(); b += 4)
+            for (size_t k = b; k < std::min(energy8.size(), b + 2); ++k)
+                energy8[k] = 0.85f;
+        check(PhraseBeatMath::detectDominantPhraseLength(124.0, 200.0, energy8, {}) == 8,
+              "PhraseBeatMath: energy jumps every 2 bars detect 8-beat phrase");
+    }
+
+    // --- WaveformTheme::computeBlendedRgbColour ---
+    {
+        const auto bassCol = WaveformTheme::computeBlendedRgbColour(0.95f, 0.05f, 0.02f);
+        check(bassCol.getRed() > bassCol.getGreen() && bassCol.getRed() > bassCol.getBlue() && bassCol.getRed() >= 200,
+              "WaveformTheme RGB: pure bass produces red/pink dominant color");
+
+        const auto midCol = WaveformTheme::computeBlendedRgbColour(0.05f, 0.95f, 0.05f);
+        check(midCol.getGreen() > midCol.getRed() && midCol.getGreen() > midCol.getBlue() && midCol.getGreen() >= 200,
+              "WaveformTheme RGB: pure mid produces green/yellow dominant color");
+
+        const auto highCol = WaveformTheme::computeBlendedRgbColour(0.02f, 0.05f, 0.95f);
+        check(highCol.getBlue() > highCol.getRed() && highCol.getBlue() > highCol.getGreen() && highCol.getBlue() >= 200,
+              "WaveformTheme RGB: pure high produces blue/cyan dominant color");
+
+        const auto dropCol = WaveformTheme::computeBlendedRgbColour(0.95f, 0.95f, 0.95f);
+        check(dropCol.getRed() >= 225 && dropCol.getGreen() >= 225 && dropCol.getBlue() >= 225,
+              "WaveformTheme RGB: strong 3-band hit converges toward bright white");
+
+        const auto quietCol = WaveformTheme::computeBlendedRgbColour(0.03f, 0.03f, 0.03f);
+        check(std::max({ quietCol.getRed(), quietCol.getGreen(), quietCol.getBlue() }) >= 80,
+              "WaveformTheme RGB: quiet passages preserve minimum readable brightness");
+    }
 
     tempRoot.deleteRecursively();
 

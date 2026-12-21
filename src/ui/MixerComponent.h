@@ -19,6 +19,7 @@ public:
     void setAiMixMode(bool active);
     AiMixControlPanel& getAiMixPanel() { return centerColumn.getAiMixPanel(); }
     VerticalWaveform& getVerticalWaveform() { return centerColumn.getVerticalWaveform(); }
+    CenterColumnComponent& getCenterColumn() { return centerColumn; }
 
 private:
     ChannelStripComponent channel1;

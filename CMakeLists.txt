@@ -216,6 +216,11 @@ target_sources(DiscNativePro
         src/ui/MarqueeLabel.cpp
         src/ui/VerticalWaveform.h
         src/ui/VerticalWaveform.cpp
+        src/ui/PhraseBeatMath.h
+        src/ui/BeatBarKeeper.h
+        src/ui/BeatBarKeeper.cpp
+        src/ui/PhraseRingComponent.h
+        src/ui/PhraseRingComponent.cpp
         src/ui/ChannelStripComponent.h
         src/ui/ChannelStripComponent.cpp
         src/ui/CenterColumnComponent.h

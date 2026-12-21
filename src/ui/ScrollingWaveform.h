@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../audio/DeckPlayer.h"
+#include "BeatBarKeeper.h"
 #include "WaveformPositionSmoother.h"
 #include <cmath>
 #include <cstdint>
@@ -80,7 +81,6 @@ private:
                           double renderPos);
     void drawCenterBeatStrip(juce::Graphics& g, juce::Rectangle<float> stripArea,
                              double renderPos1, double renderPos2);
-    void drawPhaseIndicator(juce::Graphics& g, juce::Rectangle<float> bounds);
     DeckPlayer& deckForY(float y) const;
     void applyDragPosition(const juce::MouseEvent& e);
 
@@ -102,6 +102,7 @@ private:
     juce::uint32 lastSections1 { 0 }, lastSections2 { 0 };
     size_t lastPeaks1 { 0 }, lastPeaks2 { 0 };
     size_t lastVocal1 { 0 }, lastVocal2 { 0 };
+    juce::uint64 lastThemeRev { 0 };
 
     // Mismo criterio que VerticalWaveform (P40): repintar al cambiar el loop
     // aunque el transporte este parado.
@@ -134,6 +135,7 @@ private:
     };
     std::vector<PendingBadge> pendingBadges;
     void prunePendingBadges();
+    BeatBarKeeper beatKeeper;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ScrollingWaveform)
 };
