@@ -5,6 +5,11 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+env:
+  STEM_MODELS: |-
+    uvr_mdxnet_voc_ft_fp16.onnx 33400054 ba78609ca94d5f8aabfd5b95e07840c99d91fb51a217d9599c5da815d90492c2
+    htdemucs_fp32.onnx 171373582 afaab4c0171c65f2d15f45db5dd528402862c8daeaf3ccec4a8c48f56a65328a
+
 jobs:
   build-windows:
     name: Build Windows x64 Native Binary
@@ -26,9 +31,26 @@ jobs:
         run: |
           nuget install Microsoft.Web.WebView2 -Version 1.0.2903.40 -OutputDirectory packages
 
+      - name: Fetch and verify both bundled stem models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          New-Item -ItemType Directory -Force -Path assets\models | Out-Null
+          foreach ($entry in ($env:STEM_MODELS.Trim() -split '\r?\n')) {
+            $model, $size, $sha = $entry -split '\s+'
+            $dst = "assets\models\$model"
+            Invoke-WebRequest -Uri "https://github.com/axel-molina/DiscNativePro/releases/download/models-v1/$model" -OutFile "$dst.part"
+            if ((Get-Item "$dst.part").Length -ne [long]$size -or
+                (Get-FileHash "$dst.part" -Algorithm SHA256).Hash -ne $sha) {
+              throw "Invalid size or SHA256 for $model"
+            }
+            Move-Item "$dst.part" $dst -Force
+          }
+
       - name: Configure CMake
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}/packages"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DDISCNATIVEPRO_REQUIRE_STEM_MODELS=ON -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}/packages"
 
       - name: Build DiscNativePro (Release)
         run: |
@@ -64,10 +86,22 @@ jobs:
             Copy-Item $ortPath -Destination "dist\$ortDll"
             Write-Host "Copied $ortDll to dist\"
           }
+          # Modelos ONNX de stems: van junto al .exe en dist\models\ para que el
+          # ZIP portátil funcione fuera de línea en cualquier PC sin descarga manual.
+          New-Item -ItemType Directory -Force -Path "dist\models" | Out-Null
+          foreach ($entry in ($env:STEM_MODELS.Trim() -split '\r?\n')) {
+            $model, $size, $sha = $entry -split '\s+'
+            Copy-Item (Join-Path $exeDir "models\$model") -Destination "dist\models\$model"
+            if ((Get-Item "dist\models\$model").Length -ne [long]$size -or
+                (Get-FileHash "dist\models\$model" -Algorithm SHA256).Hash -ne $sha) {
+              throw "Invalid bundled model in dist: $model"
+            }
+          }
           # Guarda de regresión: el paquete debe llevar TODO lo que el loader
-          # necesita. Si falta una DLL, el job falla en vez de publicar un
-          # artefacto que no arranca.
-          $required = @("DiscNativePro.exe", "WebView2Loader.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll")
+          # necesita y ambos modelos .onnx.
+          $required = @("DiscNativePro.exe", "WebView2Loader.dll", "onnxruntime.dll",
+                        "onnxruntime_providers_shared.dll", "models\uvr_mdxnet_voc_ft_fp16.onnx",
+                        "models\htdemucs_fp32.onnx")
           $missing = $required | Where-Object { -not (Test-Path "dist\$_") }
           if ($missing) {
             Write-Error "Missing files in dist: $($missing -join ', ')"

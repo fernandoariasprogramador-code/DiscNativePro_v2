@@ -162,3 +162,13 @@
 - **Benchmark `OnnxStemEngine` (`E:\Descargas\50_aos_joan_sebastian_RXD3rrfj6Lw.mp3`):** DirectML reportó `MLOperatorAuthorImpl.cpp(2853)` `80070057` en `CreateSession` al compilar el grafo de `htdemucs_fp32.onnx`, activándose el fallback automático a CPU (4 hilos): `initMs=2240.5`, `totalMs=125799.5` (~125.8 s), `initOk=1 sepOk=1`.
 - **Pruebas unitarias (`autodj_test.exe`):** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (incluye suma unitaria del crossover `drumsLow + drumsHigh == drums`, respuesta de frecuencias y barridos rápidos `VOCALS`/`KICK` + crossfade sin clics).
 - **Build Release (`cmake --build build --config Release --target DiscNativePro autodj_test`):** **0 errores** y **0 warnings** en los archivos tocados; snapshots UI verificados en `2decks`, `waves` (`1280×720`) y `ddj200`.
+
+
+## Empaquetado automático de modelos ONNX en CI Windows ([build-windows.yml](file:///d:/Nacho%20DEV/DJ/.github/workflows/build-windows.yml))
+
+### Causa raíz
+- El artefacto portátil `DiscNativePro-Windows-x64.zip` generado en cada push a `main` por [build-windows.yml](file:///d:/Nacho%20DEV/DJ/.github/workflows/build-windows.yml) no incluía `models\uvr_mdxnet_voc_ft_fp16.onnx` ni `models\htdemucs_fp32.onnx`, por lo que al ejecutarlo en otra PC limpia sin descarga previa de modelos, Stems EQ y VOCALS no disponían de los `.onnx` en disco.
+
+### Corrección
+- Añadido en [build-windows.yml](file:///d:/Nacho%20DEV/DJ/.github/workflows/build-windows.yml) el paso `Fetch and verify both bundled stem models` (con verificación exacta de tamaño y SHA256), la bandera `-DDISCNATIVEPRO_REQUIRE_STEM_MODELS=ON` en CMake, la copia/validación de `dist\models\*.onnx` y su inclusión en el guard `$required` antes de crear `DiscNativePro-Windows-x64.zip`.
+- Verificados compilación Release (`0` errores), `autodj_test.exe` (`ALL AUTODJ & PORTABLE CACHE TESTS PASSED`) y relanzamiento de `DiscNativePro.exe`.
