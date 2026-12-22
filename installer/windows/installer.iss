@@ -47,9 +47,11 @@ Source: "..\..\dist\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; onnxruntime.dll junto al .exe, la app no arranca (0xc000007b / 0xc0000135).
 Source: "..\..\dist\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\onnxruntime_providers_shared.dll"; DestDir: "{app}"; Flags: ignoreversion
-; Ambos modelos son obligatorios en el instalador oficial.
-Source: "..\..\dist\models\uvr_mdxnet_voc_ft_fp16.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
-Source: "..\..\dist\models\htdemucs_fp32.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
+; Modelos Spleeter 4-stems ONNX obligatorios en el instalador oficial.
+Source: "..\..\dist\models\spleeter4\vocals.wide.fp16.onnx"; DestDir: "{app}\models\spleeter4"; Flags: ignoreversion
+Source: "..\..\dist\models\spleeter4\drums.wide.fp16.onnx"; DestDir: "{app}\models\spleeter4"; Flags: ignoreversion
+Source: "..\..\dist\models\spleeter4\bass.wide.fp16.onnx"; DestDir: "{app}\models\spleeter4"; Flags: ignoreversion
+Source: "..\..\dist\models\spleeter4\other.wide.fp16.onnx"; DestDir: "{app}\models\spleeter4"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

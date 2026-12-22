@@ -35,6 +35,8 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
         {
             strip.eqHigh.store(0.5f);
             deck.setStemEqGain(0, disc::stems::stemEqKnobToGain(val));
+            if (std::abs(val - 0.5f) > 0.02f)
+                deck.ensureStemEqControlActive("stem_eq_knob");
         }
         else
         {
@@ -52,6 +54,8 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
         {
             strip.eqMid.store(0.5f);
             deck.setStemEqGain(1, disc::stems::stemEqKnobToGain(val));
+            if (std::abs(val - 0.5f) > 0.02f)
+                deck.ensureStemEqControlActive("stem_eq_knob");
         }
         else
         {
@@ -69,6 +73,8 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
         {
             strip.eqLow.store(0.5f);
             deck.setStemEqGain(2, disc::stems::stemEqKnobToGain(val));
+            if (std::abs(val - 0.5f) > 0.02f)
+                deck.ensureStemEqControlActive("stem_eq_knob");
         }
         else
         {
@@ -85,14 +91,7 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
         if (filterVocalMode)
         {
             strip.filterKnob.store(0.0f);
-            deck.setVocalStemBalance(val);
-            if (std::abs(val) > 0.01f && deck.isLoaded())
-            {
-                if (deck.isStemsReady())
-                    deck.setStemsActive(true);
-                else if (deck.isStems2Mode() && !deck.isStems2Active())
-                    deck.setStems2Active(true, true);
-            }
+            deck.applyVocalKnobControl(val);
         }
         else
         {
@@ -117,12 +116,15 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
     filterModeBtn.onClick = [this]() { showFilterModeMenu(); };
     addAndMakeVisible(filterModeBtn);
 
-    stemStatusBadge.setText("SEP...", juce::dontSendNotification);
+    stemStatusBadge.setText("4S", juce::dontSendNotification);
     stemStatusBadge.setFont(juce::FontOptions(8.0f, juce::Font::bold));
     stemStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(251, 191, 36));
     stemStatusBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(40, 28, 12));
     stemStatusBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(180, 110, 18));
     stemStatusBadge.setJustificationType(juce::Justification::centred);
+    stemStatusBadge.setTooltip(LanguageManager::trUtf8(
+        "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
+        "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));
     addChildComponent(stemStatusBadge);
 
     applyEqStemMode(AudioEngine::getMixerEqStemModeSetting(index), false);
@@ -220,8 +222,9 @@ void ChannelStripComponent::applyEqStemMode(bool stemMode, bool userAction)
             midKnob.setValue(0.5, juce::dontSendNotification);
             lowKnob.setValue(0.5, juce::dontSendNotification);
         }
-        if (deck.isLoaded())
-            deck.requestFourStemSeparationAndActivate();
+        deck.setEqStemUiActive(true);
+        if (userAction && deck.isLoaded())
+            deck.requestStemsSeparation("eq_stem_menu", true);
     }
     else
     {
@@ -236,6 +239,7 @@ void ChannelStripComponent::applyEqStemMode(bool stemMode, bool userAction)
                                    juce::Colour::fromRGB(203, 213, 225),
                                    juce::Colour::fromRGB(62, 72, 92));
         stemStatusBadge.setVisible(false);
+        deck.setEqStemUiActive(false);
         if (userAction)
         {
             deck.resetStemEqControls();
@@ -252,6 +256,7 @@ void ChannelStripComponent::applyEqStemMode(bool stemMode, bool userAction)
 void ChannelStripComponent::applyFilterVocalMode(bool vocalMode, bool userAction)
 {
     filterVocalMode = vocalMode;
+    deck.setFilterVocalUiActive(vocalMode);
     const juce::Colour neutralKnob(156, 163, 175);
     const juce::Colour stemCol = UiPalette::accentBright;
 
@@ -268,6 +273,8 @@ void ChannelStripComponent::applyFilterVocalMode(bool vocalMode, bool userAction
         {
             deck.setVocalStemBalance(0.0f);
             filterKnob.setValue(0.0, juce::dontSendNotification);
+            if (deck.isLoaded())
+                deck.requestStemsSeparation("vocal_menu", true);
         }
     }
     else
@@ -344,12 +351,6 @@ void ChannelStripComponent::timerCallback()
     if (!volumeFader.isMouseButtonDown())
         volumeFader.setValue(strip.volumeFader.load(), juce::dontSendNotification);
 
-    if (!highKnob.isMouseButtonDown())
-        highKnob.setValue(strip.eqHigh.load(), juce::dontSendNotification);
-
-    if (!midKnob.isMouseButtonDown())
-        midKnob.setValue(strip.eqMid.load(), juce::dontSendNotification);
-
     const bool persistedEq = AudioEngine::getMixerEqStemModeSetting(index);
     if (persistedEq != eqStemMode)
         applyEqStemMode(persistedEq, false);
@@ -363,36 +364,43 @@ void ChannelStripComponent::timerCallback()
         lastTrackFile = curFile;
         if (eqStemMode && deck.isLoaded())
         {
-            deck.setStemEqGain(0, disc::stems::stemEqKnobToGain((float)highKnob.getValue()));
-            deck.setStemEqGain(1, disc::stems::stemEqKnobToGain((float)midKnob.getValue()));
-            deck.setStemEqGain(2, disc::stems::stemEqKnobToGain((float)lowKnob.getValue()));
-            deck.requestFourStemSeparationAndActivate();
+            const float h = (float) highKnob.getValue();
+            const float m = (float) midKnob.getValue();
+            const float l = (float) lowKnob.getValue();
+            deck.setStemEqGain(0, disc::stems::stemEqKnobToGain(h));
+            deck.setStemEqGain(1, disc::stems::stemEqKnobToGain(m));
+            deck.setStemEqGain(2, disc::stems::stemEqKnobToGain(l));
+            if (std::abs(h - 0.5f) > 0.02f || std::abs(m - 0.5f) > 0.02f || std::abs(l - 0.5f) > 0.02f)
+                deck.ensureStemEqControlActive("stem_eq_track_load");
         }
         if (filterVocalMode && deck.isLoaded())
-            deck.setVocalStemBalance((float)filterKnob.getValue());
+            deck.applyVocalKnobControl((float)filterKnob.getValue());
     }
 
-    if (eqStemMode && deck.isLoaded() && !deck.isStemsReady())
-    {
-        if (++eqStemsPollTick >= 30)
-        {
-            eqStemsPollTick = 0;
-            if (deck.tryAttachStemsIfReady())
-                deck.setStemsActive(true);
-        }
-    }
-    else
-    {
-        eqStemsPollTick = 0;
-    }
-
-    const bool showSepBadge = !aiMixMode && eqStemMode && deck.isLoaded() && !deck.isStemsReady();
+    const auto stage = (!aiMixMode && eqStemMode && deck.isLoaded())
+        ? deck.getActiveStemStage()
+        : DeckPlayer::ActiveStemStage::Off;
+    const bool showSepBadge = (stage != DeckPlayer::ActiveStemStage::Off);
     if (showSepBadge)
     {
-        const float prog = StemSeparationService::getInstance().getProgressForPath(curFile.getFullPathName());
-        const auto txt = (prog > 0.01f)
-            ? ("SEP " + juce::String((int)std::round(prog * 100.0f)) + "%")
-            : juce::String("SEP...");
+        juce::String txt;
+        if (stage == DeckPlayer::ActiveStemStage::Ready)
+        {
+            txt = "4S";
+            stemStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
+            stemStatusBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(14, 34, 24));
+            stemStatusBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(34, 197, 94));
+        }
+        else
+        {
+            int done4 = 0, tot4 = 0;
+            deck.getFourStemStreamProgress(done4, tot4);
+            const int pct = (tot4 > 0) ? juce::jlimit(12, 99, (int)std::round(100.0 * done4 / tot4)) : 12;
+            txt = juce::String(pct) + "%";
+            stemStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(245, 158, 11));
+            stemStatusBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(36, 26, 12));
+            stemStatusBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(146, 64, 14));
+        }
         if (stemStatusBadge.getText() != txt)
             stemStatusBadge.setText(txt, juce::dontSendNotification);
     }

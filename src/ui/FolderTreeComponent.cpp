@@ -278,38 +278,31 @@ void FolderTreeComponent::TreeViewInternal::mouseDown(const juce::MouseEvent& e)
                                   + juce::String(row.totalCount) + " "
                                   + LanguageManager::trUtf8("canciones)", "tracks)");
             m.addItem(1, itemText, true, false);
-            m.addItem(2, LanguageManager::trUtf8("Separar 4 stems (carpeta)", "Separate 4 stems (folder)"), true, false);
             m.addSeparator();
-            m.addItem(3, LanguageManager::trUtf8("Analizar BPM / Ritmo / Key (caché oculto)", "Analyze BPM / Beatgrid / Key (hidden cache)"), true, false);
-            m.addItem(4, LanguageManager::trUtf8("Re-analizar carpeta completa (forzar)", "Force re-analyze full folder"), true, false);
+            m.addItem(2, LanguageManager::trUtf8("Analizar BPM / Ritmo / Key (caché oculto)", "Analyze BPM / Beatgrid / Key (hidden cache)"), true, false);
+            m.addItem(3, LanguageManager::trUtf8("Re-analizar carpeta completa (forzar)", "Force re-analyze full folder"), true, false);
             m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
                 [this, path = row.fullPath](int res) {
                     if (res == 1 && owner.onUnsyncFolder)
                         owner.onUnsyncFolder(path);
-                    else if (res == 2 && owner.onPrecalcFolder)
-                        owner.onPrecalcFolder(path);
-                    else if (res == 3 && owner.onAnalyzeFolder)
+                    else if (res == 2 && owner.onAnalyzeFolder)
                         owner.onAnalyzeFolder(path, false);
-                    else if (res == 4 && owner.onAnalyzeFolder)
+                    else if (res == 3 && owner.onAnalyzeFolder)
                         owner.onAnalyzeFolder(path, true);
                 });
         }
         else if (row.fullPath == "Todas las Pistas" || row.fullPath == "Descargas")
         {
             // P26: las carpetas del sistema no se desincronizan, pero sí
-            // permiten precalcular stems y analizar BPM/Key/Ritmo.
+            // permiten analizar BPM/Key/Ritmo.
             juce::PopupMenu m;
-            m.addItem(1, LanguageManager::trUtf8("Separar 4 stems (carpeta)", "Separate 4 stems (folder)"), true, false);
-            m.addSeparator();
-            m.addItem(2, LanguageManager::trUtf8("Analizar BPM / Ritmo / Key (caché oculto)", "Analyze BPM / Beatgrid / Key (hidden cache)"), true, false);
-            m.addItem(3, LanguageManager::trUtf8("Re-analizar carpeta completa (forzar)", "Force re-analyze full folder"), true, false);
+            m.addItem(1, LanguageManager::trUtf8("Analizar BPM / Ritmo / Key (caché oculto)", "Analyze BPM / Beatgrid / Key (hidden cache)"), true, false);
+            m.addItem(2, LanguageManager::trUtf8("Re-analizar carpeta completa (forzar)", "Force re-analyze full folder"), true, false);
             m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition(),
                 [this, path = row.fullPath](int res) {
-                    if (res == 1 && owner.onPrecalcFolder)
-                        owner.onPrecalcFolder(path);
-                    else if (res == 2 && owner.onAnalyzeFolder)
+                    if (res == 1 && owner.onAnalyzeFolder)
                         owner.onAnalyzeFolder(path, false);
-                    else if (res == 3 && owner.onAnalyzeFolder)
+                    else if (res == 2 && owner.onAnalyzeFolder)
                         owner.onAnalyzeFolder(path, true);
                 });
         }

@@ -21,7 +21,8 @@ DerivedData/
 !third_party/onnxruntime/**/*.so
 !third_party/onnxruntime/**/*.so.*
 
-# P23: modelo ML de stems (171 MB, generado con tools/export_stems_model.py)
+# P23: modelos ONNX de stems Spleeter (descargados / empaquetados aparte)
+assets/models/**/*.onnx
 assets/models/*.onnx
 assets/models/*.onnx.data
 # ref npy temporales de la verificacion del export

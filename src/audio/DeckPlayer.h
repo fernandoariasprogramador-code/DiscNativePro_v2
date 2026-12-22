@@ -16,7 +16,6 @@
 #include "../services/PerfMonitor.h"
 
 class StretchAdapter; // PIMPL: signalsmith-stretch (pesado) no contamina los TUs que incluyen esto
-class TwoStemEngine;  // P25: motor 2-stem (declaración adelantada, PIMPL igual)
 
 class DeckPlayer : public juce::AudioSource
 {
@@ -24,8 +23,9 @@ public:
     DeckPlayer(juce::AudioFormatManager& formatManager, juce::TimeSliceThread& thread);
     ~DeckPlayer() override;
 
-    // Load track from file path using disk streaming
+    // Load/unload track from file path using disk streaming
     bool loadFile(const juce::File& audioFile);
+    void unloadFile();
 
     // AudioSource interface
     void prepareToPlay(int samplesPerBlockExpected, double sampleRate) override;
@@ -34,7 +34,7 @@ public:
 
     void setRenderPerfMetric(PerfMetricId id) noexcept { renderPerfMetric = id; }
     size_t getStems4RamBytes() const noexcept { return stems4RamBytes.load(std::memory_order_relaxed); }
-    size_t getStems2RamBytes() const noexcept { return stems2RamBytes.load(std::memory_order_relaxed); }
+    size_t getStemsRamBytes() const noexcept  { return stems4RamBytes.load(std::memory_order_relaxed); }
 
     // Transport controls
     void play();
@@ -82,17 +82,14 @@ public:
     void setKeyShiftSemitones(int st) { keyShiftSemitones.store(juce::jlimit(-6, 6, st)); updatePlaybackSpeed(); }
     int getKeyShiftSemitones() const  { return keyShiftSemitones.load(); }
 
-    // P22: stems (vocals/drums/bass/other precálculados offline con Demucs).
-    // Los buffers en RAM siguen el cursor del master: heredan tempo, keylock,
-    // loops y seeks sin duplicar el pipeline.
-    bool isStemsReady() const  { return stemsReady.load(); }
-    bool isStemsActive() const { return stemsActive.load(); }
-    bool isStemsLoaded() const { return stemsInRam.load(); } // buffers en RAM listos
-    void setStemsActive(bool on) { if (stemsReady.load()) stemsActive.store(on); }
-    // P23f: si la pista cargada aún no tiene stems pero ya están separados en
-    // disco (la separación terminó DESPUÉS de la carga), los adjunta al vuelo.
-    // Devuelve true si los adjuntó. Liviano: 4 chequeos de existencia de archivo.
-    bool tryAttachStemsIfReady();
+    // Stems Spleeter 4-Stems ONNX (CPU puro, 100 % en RAM, cero caché en disco).
+    // Los buffers int16_t[4] viven solo mientras la pista está cargada.
+    bool isStemsInRam() const noexcept  { return stemsInRam.load(std::memory_order_acquire); }
+    bool isStemsReady() const noexcept  { return stemsFullDone.load(std::memory_order_acquire); }
+    bool isStemsActive() const noexcept { return stemsActive.load(std::memory_order_acquire); }
+    bool isStemsLoaded() const noexcept { return stemsInRam.load(std::memory_order_acquire); }
+    bool isStemsCursorCovered() const noexcept;
+    void setStemsActive(bool on);
     float getStemGain(int index) const
     {
         return (index >= 0 && index < 4) ? stemGain[(size_t)index].load() : 0.0f;
@@ -126,68 +123,67 @@ public:
         for (auto& g : stemEqGain)
             g.store(1.0f, std::memory_order_relaxed);
     }
-    bool requestFourStemSeparationAndActivate();
+    enum class ActiveStemStage { Off, Separating, Ready };
+    enum class StemBypassReason : uint8_t
+    {
+        NotRequested = 0,
+        KnobsNeutral,
+        BufferNull,
+        SplitNotDone,
+        IndexOutOfRange,
+        MixSmootherZero,
+        StretcherBypass,
+        NoneStemsApplied
+    };
+    struct StemDiagSnapshot
+    {
+        bool loaded { false };
+        bool playing { false };
+        bool eqStemMode { false };
+        bool filterVocalMode { false };
+        float hihatGain { 1.0f };
+        float meloGain { 1.0f };
+        float kickGain { 1.0f };
+        float vocalsBalance { 0.0f };
+        bool stemBufferAllocated { false };
+        int splitsDone { 0 };
+        int splitsTotal { 0 };
+        juce::int64 playbackSample { 0 };
+        double stemSample44 { 0.0 };
+        int splitIdx { -1 };
+        bool splitIsDone { false };
+        float stemsMixValue { 0.0f };
+        StemBypassReason bypassReason { StemBypassReason::NotRequested };
+        float rmsOriginal { 0.0f };
+        float rmsDeckOut { 0.0f };
+    };
+    static const char* stemBypassReasonName(StemBypassReason r) noexcept;
+    ActiveStemStage getActiveStemStage() const noexcept;
+    void getFourStemStreamProgress(int& doneOut, int& totalOut) const noexcept;
+    void setEqStemUiActive(bool on) noexcept;
+    void setFilterVocalUiActive(bool on) noexcept;
+    void setLiveStemDeckIndex(int idx) noexcept { stemLiveDeckBit = idx; }
+    StemDiagSnapshot getStemDiagSnapshot() const noexcept;
+    bool isStemsCapable() const noexcept
+    {
+        if (!loaded.load() || !stemsModelOk.load())
+            return false;
+        const double durSec = trackDurationSeconds.load();
+        return durSec > 0.0 && durSec <= 900.0;
+    }
+    bool requestStemsSeparation(const juce::String& triggerReason = "manual", bool activateMaster = true);
+    void ensureStemEqControlActive(const juce::String& triggerReason = "stem_eq_knob");
+    void applyVocalKnobControl(float balance);
+    bool isStemsMasterAvailable() const noexcept { return isStemsCapable(); }
+    bool isStemsMasterActive() const noexcept    { return stemsActive.load(std::memory_order_acquire); }
+    void toggleStemsMaster();
+    void ensureStemsRequestedOnPad();
+    void cancelAndReleaseStems();
     static const char* stemName(int index)
     {
         static const char* names[] = { "vocals", "drums", "bass", "other" };
         return (index >= 0 && index < 4) ? names[index] : "";
     }
-
-    // P25: modo 2-stem en streaming (TwoStemEngine corre adelantado al cursor
-    // en un hilo propio del deck). Gains: stemGain[0] = VOC, stemGain[1] = INST.
-    bool isStems2Engaged() const { return stems2Engaged.load(); }
-    bool isStems2Active() const  { return stems2Active.load(); }
-
-    // S3 (issue #6): con arranque perezoso, "engaged" (worker corriendo o caché
-    // en RAM) ya no alcanza para decidir si el modo 2-stem es el vigente: hay que
-    // ofrecer el botón ANTES de pulsarlo. Capacidad = pista cargada de duración
-    // usable, modo Rápido y modelo presente. Sin I/O: la disponibilidad del
-    // modelo se resuelve una vez en loadFile, no en cada tick de la UI.
-    bool stems2Capable() const
-    {
-        if (!loaded.load() || stemsPrecompute4.load() || !stems2ModelOk.load())
-            return false;
-        const double durSec = trackDurationSeconds.load();
-        return durSec > 0.0 && durSec <= 900.0;
-    }
-    bool stems4Capable() const
-    {
-        if (!loaded.load() || !stemsPrecompute4.load() || !stems4ModelOk.load())
-            return false;
-        const double durSec = trackDurationSeconds.load();
-        return durSec > 0.0 && durSec <= 900.0;
-    }
-    // El 2-stem manda si está vivo o puede arrancar, y no hay 4-stem en RAM que
-    // lo cancele (el callback de audio prioriza los stems completos).
-    bool isStems2Mode() const
-    {
-        return !isStemsReady() && (stems2Engaged.load() || stems2Capable());
-    }
-    void setStems2Active(bool on, bool persistCache = true);
-    bool isStems2Covered() const { return stems2Covered.load(); }
-    bool isStems2Cached() const  { return stems2Cached.load(); }
-    // Master de stems con conocimiento de modo: 4-stem (P22) si está listo,
-    // 2-stem en caso contrario. UI y MIDI lo comparten.
-    bool isStemsMasterAvailable() const
-    {
-        return isStemsReady() || isStems2Mode() || stems4Capable();
-    }
-    bool isStemsMasterActive() const
-    {
-        return isStemsReady() ? isStemsActive() : isStems2Active();
-    }
-    void toggleStemsMaster();
-    // Carga perezosa: al pulsar cualquier pad de stem, dispara la separación
-    // (2-stem desde el cursor o 4-stem en cola) si aún no estaba activa.
-    void ensureStemsRequestedOnPad();
-
-    // P25 Fase D: modo de stems para pistas nuevas.
-    // false = Rápido (2-stem en streaming, default) / true = Completo (4-stem precompute).
-    // Persistido en settings.json ("stemsMode") como "fast"/"full".
-    void setStemsPrecompute4(bool on) { stemsPrecompute4.store(on); }
-    bool isStemsPrecompute4() const   { return stemsPrecompute4.load(); }
-    static bool loadStemsModeDefault();
-    static void saveStemsModeDefault(bool precompute4);
 
     // Scratch v2: la mano es dueña de la aguja. UI publica velocidad (rev/s
     // con signo); el hilo de audio integra la posición por bloque.
@@ -520,10 +516,26 @@ private:
     std::shared_ptr<AnalysisShared> analysis;
 
     // P22: stems en RAM. Los buffers solo se publican en el hilo de mensajes
-    // (antes de stemsInRam) y el hilo de audio no los lee hasta la bandera.
-    std::atomic<bool> stemsReady { false };   // hay 4 WAVs válidos para esta pista
-    std::atomic<bool> stemsActive { false };  // modo stems: original muteado
+    // Spleeter 4-Stems ONNX 100 % en RAM (int16_t a 44.1 kHz estéreo, cero disco).
+    // Se asignan en MT antes de stemsInRam=true; el worker solo escribe en
+    // stemBuffers y publica stemSplitDone[splitIdx] con memory_order_release.
+    static constexpr int kMaxStemTrackSeconds = 900;
+    std::atomic<bool> stemsModelOk { false };
     std::atomic<bool> stemsInRam { false };
+    std::atomic<bool> stemsFullDone { false };
+    std::atomic<bool> stemsActive { false };
+    std::atomic<bool> eqStemUiActive { false };
+    std::atomic<bool> filterVocalUiActive { false };
+    std::atomic<bool> stemRequestedFlag { false };
+    std::atomic<juce::int64> diagPlaybackSample { 0 };
+    std::atomic<double> diagStemSample44 { 0.0 };
+    std::atomic<int> diagSplitIdx { -1 };
+    std::atomic<bool> diagSplitIsDone { false };
+    std::atomic<float> diagStemsMixValue { 0.0f };
+    std::atomic<uint8_t> diagBypassReason { 0 };
+    std::atomic<float> diagRmsOriginal { 0.0f };
+    std::atomic<float> diagRmsDeckOut { 0.0f };
+    double lastStemStartSec { -1.0 };
     std::array<std::atomic<float>, 4> stemGain;
     std::array<std::atomic<float>, 3> stemEqGain; // 0=HIHAT, 1=MELO, 2=KICK (neutral 1.0f)
     std::atomic<float> vocalStemBalance { 0.0f }; // -1..+1 (centro 0.0f)
@@ -533,76 +545,23 @@ private:
     juce::LinearSmoothedValue<float> vocalBalMusSmoother;
     juce::LinearSmoothedValue<float> stemsMixSmoother;
     disc::stems::ComplementaryDrumCrossover drumCrossover;
-    juce::AudioBuffer<float> stemBuffers[4];
-    double stemSampleRate[4] { 0.0, 0.0, 0.0, 0.0 };
-    double origFileSampleRate { 44100.0 };
+
+    disc::stems::Int16StereoStem stemBuffers[4]; // [voc, drm, bas, oth] @ 44100 Hz
+    std::unique_ptr<std::atomic<uint8_t>[]> stemSplitDone;
+    std::atomic<int> stemTotalSamples44 { 0 };
+    std::atomic<int> stemTotalSplits { 0 };
+    std::atomic<int> stemSplitsDoneCount { 0 };
+    std::atomic<bool> stemCursorCovered { false };
+    std::atomic<size_t> stems4RamBytes { 0 };
+    std::atomic<juce::uint64> stemJobGeneration { 0 };
 
     // P26: factor de conversión file→device (origFileSampleRate/currentSampleRate).
-    // Muestras de archivo que hay que consumir por muestra de dispositivo para
-    // reproducir a velocidad real. Atómico: lo escriben loadFile/prepareToPlay
-    // (bajo lock) y lo leen applyPlaybackSpeed (también bajo lock, B1) y el
-    // callback.
     std::atomic<double> rateFactor { 1.0 };
 
-    void startStemsLoad(const juce::String& dir, int generation);
-    static float readStemInterp(const float* data, int length, double pos);
-
-    // P25: streaming 2-stem. El anillo (voc/ins a 44.1 kHz) lo escribe el
-    // worker de separación y lo lee el callback de audio; la zona cubierta es
-    // [max(origin, writeEnd - anillo), writeEnd) en muestras absolutas 44.1k.
-    // Coordinación lock-free: el worker publica writeEnd DESPUÉS de escribir
-    // los samples (release), el callback lee solo lo cubierto.
-    static constexpr int stems2RingSamples = 44100 * 20; // ~20 s (7 MB por deck)
-    std::atomic<bool> stems2Engaged { false };
-    std::atomic<bool> stems2Active { false };
-    std::atomic<bool> stems2Covered { false };
-    std::atomic<juce::int64> s2Origin44 { 0 };   // muestra 44.1k del slot 0
-    std::atomic<juce::int64> s2WriteEnd44 { 0 }; // primera muestra NO cubierta
-    std::atomic<juce::int64> s2SeekGen { 0 };
-    std::atomic<juce::int64> s2SeekTarget44 { 0 };
-    juce::AudioBuffer<float> stems2Ring[2]; // [voc, ins], 2 canales
-    // P25 Fase D: caché 2-stem completa en RAM (segunda carga instantánea).
-    // Escritos en el hilo de mensajes y publicados con stems2Cached; el
-    // callback no los lee hasta ver la bandera.
-    std::atomic<bool> stems2Cached { false };
-    juce::AudioBuffer<float> stems2CacheBuf[2]; // [voc, ins] a 44.1 kHz
-    juce::int64 stems2CacheLen44 { 0 };         // muestras 44.1k disponibles
-    // Escritura de la caché (solo el worker del pool; declarados antes del
-    // pool para que en la destrucción inversa el job termine primero).
-    std::unique_ptr<juce::AudioFormatWriter> s2CacheWV, s2CacheWI;
-    std::atomic<bool> stems2CacheDone { false };
-    // El motor se declara ANTES del pool: en la destrucción inversa el pool
-    // (y su job) terminan antes de destruir el engine.
-    std::unique_ptr<TwoStemEngine> stems2Engine;
-    juce::ThreadPool stems2Pool { juce::ThreadPoolOptions{}
-                                      .withThreadName("Stems2")
-                                      .withNumberOfThreads(1)
-                                      .withDesiredThreadPriority(juce::Thread::Priority::background) };
-    std::atomic<bool> stems2Quit { false }; // ~DeckPlayer lo enciende: los jobs-lambda no ven shouldExit()
-    // S3: señalar un arranque nuevo sin matar el deck. Cada job captura el valor
-    // de la época y sale cuando cambia; stems2Quit es de una sola vía y no sirve
-    // para re-arrancar.
-    std::atomic<int> s2AbortSeq { 0 };
-    // S3: TwoStemEngine::isModelAvailable() toca disco, así que se resuelve una
-    // vez en loadFile y stems2Capable()/resized() solo leen el átomo.
-    std::atomic<bool> stems2ModelOk { false };
-    std::atomic<bool> stems4ModelOk { false };
-    std::atomic<bool> autoActivate4StemOnReady { false };
+    double origFileSampleRate { 44100.0 };
     PerfMetricId renderPerfMetric { PerfMetricId::Deck1Render };
-    std::atomic<size_t> stems4RamBytes { 0 };
-    std::atomic<size_t> stems2RamBytes { 0 };
-
-    bool startStems2FromCursor(bool persistCache = true);
-    void stopStems2Worker();
-    void startStems2Stream(std::shared_ptr<juce::AudioFormatReader> reader,
-                           const juce::File& audioFile, juce::int64 startOrigin44,
-                           int generation, int abortSeq, bool persistCache = true);
-    bool loadStems2Cache(const juce::File& cacheDir);
-    static float readStems2Ring(const juce::AudioBuffer<float>& ring, int ch, double pos44,
-                                juce::int64 origin44);
-
-    // P25 Fase D: modo de stems para pistas nuevas (Rápido=2-stem streaming).
-    std::atomic<bool> stemsPrecompute4 { false };
+    int stemLiveDeckBit { 0 };
+    static std::atomic<int> nextStemDeckBit;
 
     void startAnalysis(std::shared_ptr<juce::AudioFormatReader> analysisReader, int generation);
     void startSectionAnalysis(std::shared_ptr<juce::AudioFormatReader> reader = {});

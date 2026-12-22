@@ -37,9 +37,6 @@ public:
     // Valoración por canción: 0–5, persistida de inmediato (no se invalida por modTime/size).
     int getRating(const juce::File& file);
     void updateRating(const juce::File& file, int rating);
-    void updateStemsStatus(const juce::File& file, const juce::String& status, const juce::String& dir);
-    juce::String getStemsStatus(const juce::File& file); // "none"/"processing"/"ready" ("" = sin entrada)
-    bool hasStemsJobInProgress(); // algún track con separación en curso
 
     void loadCache();
     void saveCache();

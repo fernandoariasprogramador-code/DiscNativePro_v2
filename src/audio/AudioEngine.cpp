@@ -96,7 +96,6 @@ namespace
     constexpr const char* automixTransBeatsProperty = "automix.transitionBeats";
     constexpr const char* automixCrossfaderCurveProperty = "automix.crossfaderCurve";
     constexpr const char* waveformFpsProperty = "ui.waveformFps";
-    constexpr const char* automixVocalStemsProperty = "automix.useVocalStems";
     constexpr const char* mixerEqStemModeProperty = "mixer.eqStemMode";
     constexpr const char* mixerEqStemMode1Property = "mixer.eqStemMode1";
     constexpr const char* mixerEqStemMode2Property = "mixer.eqStemMode2";
@@ -248,6 +247,9 @@ AudioEngine::AudioEngine()
     // Curva de crossfader Automix IA (por defecto Club / Full-Center)
     djMixer.setAutomixCrossfaderCurve(getAutomixCrossfaderCurveSetting());
 
+    deck1.setLiveStemDeckIndex(0);
+    deck2.setLiveStemDeckIndex(1);
+    previewDeck.setLiveStemDeckIndex(-1);
     deck1.setRenderPerfMetric(PerfMetricId::Deck1Render);
     deck2.setRenderPerfMetric(PerfMetricId::Deck2Render);
     previewDeck.setRenderPerfMetric(PerfMetricId::Count); // no mezclar preview en stats de Deck 1/2
@@ -322,12 +324,15 @@ bool AudioEngine::initialise()
 
     deviceManager.addAudioCallback(this);
     deviceManager.addChangeListener(this);
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        stemDiagLogger.startTimer(500);
     return true;
 }
 
 void AudioEngine::shutdown()
 {
     isShuttingDown.store(true);
+    stemDiagLogger.stopTimer();
     cancelPendingUpdate();
     broadcastService.stopBroadcast();
     audioRecorder.stopRecording();
@@ -344,6 +349,51 @@ juce::File AudioEngine::getSettingsFile()
     if (!appData.exists())
         appData.createDirectory();
     return appData.getChildFile("settings.json");
+}
+
+void AudioEngine::appendStemDiagLogSnapshot()
+{
+    if (isShuttingDown.load())
+        return;
+
+    juce::String lines;
+    const auto ts = juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S");
+    for (int d = 0; d < 2; ++d)
+    {
+        const auto s = getDeck(d).getStemDiagSnapshot();
+        if (!s.loaded)
+            continue;
+        if (!s.playing && !s.eqStemMode && !s.filterVocalMode && !s.stemBufferAllocated)
+            continue;
+
+        lines << "[" << ts << "] D" << (d + 1)
+              << " eqStemMode=" << (s.eqStemMode ? "1" : "0")
+              << " filterVocalMode=" << (s.filterVocalMode ? "1" : "0")
+              << " knobs=(hihat=" << juce::String(s.hihatGain, 2)
+              << ",melo=" << juce::String(s.meloGain, 2)
+              << ",kick=" << juce::String(s.kickGain, 2)
+              << ",voc=" << juce::String(s.vocalsBalance, 2) << ")"
+              << " stemBufferAllocated=" << (s.stemBufferAllocated ? "1" : "0")
+              << " splits=" << s.splitsDone << "/" << s.splitsTotal
+              << " playbackSample=" << s.playbackSample
+              << " stemSample44=" << juce::String(s.stemSample44, 1)
+              << " splitIdx=" << s.splitIdx
+              << " splitIsDone=" << (s.splitIsDone ? "1" : "0")
+              << " stemsMixValue=" << juce::String(s.stemsMixValue, 3)
+              << " bypassReason=" << DeckPlayer::stemBypassReasonName(s.bypassReason)
+              << " rmsOriginal=" << juce::String(s.rmsOriginal, 5)
+              << " rmsDeckOut=" << juce::String(s.rmsDeckOut, 5)
+              << "\n";
+    }
+
+    if (lines.isEmpty())
+        return;
+
+    const auto logFile = getSettingsFile().getParentDirectory().getChildFile("stems_diag.log");
+    if (logFile.existsAsFile() && logFile.getSize() > 512 * 1024)
+        logFile.replaceWithText(lines);
+    else
+        logFile.appendText(lines);
 }
 
 juce::File AudioEngine::getDefaultRecordingDirectory() const
@@ -1089,16 +1139,6 @@ int AudioEngine::getWaveformFpsSetting()
 void AudioEngine::setWaveformFpsSetting(int fps)
 {
     writeIntSetting(waveformFpsProperty, fps >= 45 ? 60 : 30);
-}
-
-bool AudioEngine::getAutomixVocalStemsSetting()
-{
-    return readBoolSetting(automixVocalStemsProperty, false);
-}
-
-void AudioEngine::setAutomixVocalStemsSetting(bool enabled)
-{
-    writeBoolSetting(automixVocalStemsProperty, enabled);
 }
 
 bool AudioEngine::getMixerEqStemModeSetting(int channelIdx)

@@ -32,8 +32,7 @@ enum class PerfMetricId : size_t
     LibraryTablePaint,
 
     // Workers de fondo e IA
-    TwoStemWorker,
-    FourStemWorker,
+    SpleeterWorker,
     BeatDetectorAnalyze,
     KeyDetectorAnalyze,
     FolderScanner,

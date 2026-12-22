@@ -250,8 +250,6 @@ private:
     int stemsMasterShown { -1 };                 // cache (0 off, 1 listo, 2 activo)
     std::array<int, 4> stemButtonShown { -1, -1, -1, -1 }; // cache (gain > 0.5)
     bool stemsRowShown { false };                // cache de visibilidad (evita resized() por tick)
-    bool stems2ModeShown { false };              // P25: modo VOC/INST vs VOC/DRM/BAS/OTH
-    int stemsPollTick { 0 };                     // P23f: throttle 1 s del chequeo de adopción de stems
     void refreshStemButtons();
     // Tooltip compuesto: refreshTooltips() no lo re-traduce, hay que rebuildarlo.
     void updateStemButtonTooltips();

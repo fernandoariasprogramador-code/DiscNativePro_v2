@@ -4,11 +4,12 @@
 #include "SectionAnalyzer.h"
 #include "TrackStructureAnalyzer.h"
 #include "StretchAdapter.h"
-#include "AudioEngine.h" // getSettingsFile (persistencia del modo de stems)
+#if !defined(DISCNATIVEPRO_HEADLESS_TEST)
+#include "AudioEngine.h"
+#endif
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
 #include "../services/StemSeparationService.h"
-#include "../services/TwoStemEngine.h"
 #include <juce_events/juce_events.h>
 #include <algorithm>
 #include <cmath>
@@ -43,6 +44,9 @@ void normaliseBand(std::vector<float>& band)
 // defecto). Sin clave o JSON inválido → true.
 bool readMagicCuesDefaultSetting()
 {
+#if defined(DISCNATIVEPRO_HEADLESS_TEST)
+    return true;
+#else
     auto file = AudioEngine::getSettingsFile();
     if (!file.existsAsFile())
         return true;
@@ -52,6 +56,17 @@ bool readMagicCuesDefaultSetting()
         return true;
 
     return json["magicCuesDefault"];
+#endif
+}
+
+void readMixWindowPctSetting(int& minPct, int& maxPct)
+{
+#if defined(DISCNATIVEPRO_HEADLESS_TEST)
+    minPct = 45;
+    maxPct = 65;
+#else
+    AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+#endif
 }
 
 // F2: etiqueta de clave con el mismo criterio que usa analyze() en el deck.
@@ -113,30 +128,30 @@ std::vector<float> finaliseVocalActivity(const std::vector<double>& sums,
     return out;
 }
 
-// F3: envolvente a partir del stem de voz completo en RAM (4-stem o caché
-// 2-stem). Se recorre por bucket (rangos contiguos, cache-friendly) para no
-// hacer una división por muestra.
-std::vector<float> vocalActivityFromBuffer(const juce::AudioBuffer<float>& buf)
+// F3: envolvente a partir del stem de voz completo en RAM (int16_t en Etapa B1).
+// Se recorre por bucket (rangos contiguos, cache-friendly) para no hacer división por muestra.
+std::vector<float> vocalActivityFromStem(const disc::stems::Int16StereoStem& stem)
 {
-    const int n = buf.getNumSamples();
-    if (n <= 0 || buf.getNumChannels() <= 0)
+    const int n = stem.numSamples;
+    if (n <= 0 || stem.ch[0].size() < (size_t)n)
         return {};
     const int points = DeckPlayer::vocalActivityPoints;
     std::vector<double> sums((size_t)points, 0.0);
     std::vector<juce::int64> counts((size_t)points, 0);
-    const int chans = juce::jmin(2, buf.getNumChannels());
+    constexpr double kInv32768 = 1.0 / 32768.0;
     for (int b = 0; b < points; ++b)
     {
         const juce::int64 start = (juce::int64)b * n / points;
         const juce::int64 end = (juce::int64)(b + 1) * n / points;
         double sum = 0.0;
         juce::int64 count = 0;
-        for (int ch = 0; ch < chans; ++ch)
+        for (int c = 0; c < 2; ++c)
         {
-            const float* data = buf.getReadPointer(ch);
+            const int16_t* data = stem.ch[(size_t)c].data();
             for (juce::int64 i = start; i < end; ++i)
             {
-                sum += (double)data[i] * (double)data[i];
+                const double v = (double)data[i] * kInv32768;
+                sum += v * v;
                 ++count;
             }
         }
@@ -147,10 +162,13 @@ std::vector<float> vocalActivityFromBuffer(const juce::AudioBuffer<float>& buf)
 }
 } // namespace
 
+std::atomic<int> DeckPlayer::nextStemDeckBit { 0 };
+
 DeckPlayer::DeckPlayer(juce::AudioFormatManager& fm, juce::TimeSliceThread& thread)
     : formatManager(fm), diskThread(thread),
       stretcher(std::make_unique<StretchAdapter>()),
-      analysis(std::make_shared<AnalysisShared>())
+      analysis(std::make_shared<AnalysisShared>()),
+      stemLiveDeckBit(nextStemDeckBit.fetch_add(1) & 1)
 {
     for (size_t i = 0; i < hotCues.size(); ++i)
     {
@@ -170,20 +188,13 @@ DeckPlayer::DeckPlayer(juce::AudioFormatManager& fm, juce::TimeSliceThread& thre
     seekPending.store(false);
     seekTargetSec.store(0.0);
     firstBeatOffsetSeconds.store(0.0);
-    stemsPrecompute4.store(loadStemsModeDefault());
 }
 DeckPlayer::~DeckPlayer()
 {
-    // Ningún trabajo pendiente vuelve a tocar este deck (ver publishIfCurrent).
-    // El DeckPlayer se destruye en el hilo de mensajes, igual que las
-    // publicaciones diferidas, así que la bandera basta como barrera.
     if (analysis != nullptr)
         analysis->alive.store(false);
 
-    // El job del pool chequea esta bandera cada pasada (≤ 25 ms + una llamada
-    // al motor ~0.35 s); el destructor del pool espera su salida.
-    stems2Quit.store(true);
-
+    cancelAndReleaseStems();
     releaseResources();
 }
 
@@ -195,6 +206,9 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
     auto* reader = formatManager.createReaderFor(audioFile);
     if (reader == nullptr)
         return false;
+
+    // Abortar y liberar stems de la pista anterior fuera del lock RT.
+    cancelAndReleaseStems();
 
     // P5: segundo reader, exclusivo del worker de análisis. Los
     // AudioFormatReader no son seguros para lecturas concurrentes con la
@@ -381,7 +395,7 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
                     if (!restored.mixOutManualOverride)
                     {
                         int minPct = 45, maxPct = 65;
-                        AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+                        readMixWindowPctSetting(minPct, maxPct);
                         const double bpmVal = originalBpm.load() >= 40.0 ? originalBpm.load() : meta.bpm;
                         const double offVal = firstBeatOffsetSeconds.load();
                         const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
@@ -436,64 +450,59 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         // aplica directamente en vez de encolar el aviso.
         applyPlaybackSpeed();
 
-        // P22: nueva pista = stems de la anterior fuera. Bajo el mismo lock
-        // que getNextAudioBlock: sin ventana de carrera con el hilo de audio.
         stemsActive.store(false);
         stemsInRam.store(false);
-        stemsReady.store(false);
+        stemsFullDone.store(false);
+        stemsModelOk.store(false);
+        stemCursorCovered.store(false);
+        stemTotalSamples44.store(0);
+        stemTotalSplits.store(0);
+        stemSplitsDoneCount.store(0);
+        stemRequestedFlag.store(false, std::memory_order_relaxed);
+        diagPlaybackSample.store(0, std::memory_order_relaxed);
+        diagStemSample44.store(0.0, std::memory_order_relaxed);
+        diagSplitIdx.store(-1, std::memory_order_relaxed);
+        diagSplitIsDone.store(false, std::memory_order_relaxed);
+        diagStemsMixValue.store(0.0f, std::memory_order_relaxed);
+        diagBypassReason.store(static_cast<uint8_t>(StemBypassReason::NotRequested), std::memory_order_relaxed);
+        diagRmsOriginal.store(0.0f, std::memory_order_relaxed);
+        diagRmsDeckOut.store(0.0f, std::memory_order_relaxed);
+        lastStemStartSec = -1.0;
         drumCrossover.reset();
         stemsMixSmoother.setCurrentAndTargetValue(0.0f);
-        for (auto& b : stemBuffers)
-            b.setSize(2, 0, false, false, true);
-        stems4RamBytes.store(0, std::memory_order_relaxed);
-
-        // P25: el streaming 2-stem de la pista anterior también fuera.
-        stems2Active.store(false);
-        stems2Engaged.store(false);
-        stems2Covered.store(false);
-        stems2Cached.store(false);
-        stems2CacheDone.store(false); // nueva pista: el worker puede armar caché otra vez
-        stems2CacheLen44 = 0;
-        stems2ModelOk.store(false); // S3: la capacidad se recalcula por pista abajo
-        stems4ModelOk.store(false);
-        autoActivate4StemOnReady.store(false);
-        for (auto& b : stems2CacheBuf)
-            b.setSize(2, 0, false, false, true);
-        stems2RamBytes.store(0, std::memory_order_relaxed);
 
         loaded.store(true);
     }
 
-    // Carga perezosa de Stems: si ya hay caché local (4-stem o 2-stem), se adopta
-    // y actualiza su timestamp LRU. Si NO hay caché, NUNCA arrancamos ONNX ni
-    // encolamos StemSeparationService al cargar; solo preparamos los flags de
-    // capacidad para disparar cuando el usuario pulse STEMS o un pad.
-    const auto stemDir = StemSeparationService::stemsDirFor(audioFile);
     const double durSec = trackDurationSeconds.load();
-    if (stemDir.isNotEmpty() && durSec > 0.0 && durSec <= 900.0)
-    {
-        StemSeparationService::touchCacheDir(juce::File(stemDir));
-        stemsReady.store(true);
-        startStemsLoad(stemDir, generation);
-    }
-    else if (const auto s2Dir = StemSeparationService::stems2DirFor(audioFile);
-             loadStems2Cache(s2Dir))
-    {
-        StemSeparationService::touchCacheDir(s2Dir);
-        stems2Engaged.store(true);
-    }
-    else if (durSec > 0.0 && durSec <= 900.0)
-    {
-        if (!stemsPrecompute4.load() && TwoStemEngine::isModelAvailable())
-            stems2ModelOk.store(true);
-        if (StemSeparationService::isModelAvailable())
-            stems4ModelOk.store(true);
-    }
+    stemsModelOk.store(durSec > 0.0 && durSec <= (double) kMaxStemTrackSeconds
+                       && StemSeparationService::isModelAvailable());
 
     // Fase de análisis: worker propio, resultados publicados en el hilo de mensajes.
     startAnalysis(std::move(analysisReader), generation);
 
     return true;
+}
+
+void DeckPlayer::unloadFile()
+{
+    if (analysis != nullptr)
+        analysis->generation.fetch_add(1);
+
+    cancelAndReleaseStems();
+
+    {
+        const juce::ScopedLock sl(lock);
+        playing.store(false);
+        loaded.store(false);
+        resamplingSource.reset();
+        bufferingSource.reset();
+        readerSource.reset();
+        currentFile = juce::File();
+        trackDurationSeconds.store(0.0);
+        playbackPosSamples.store(0);
+        stemsModelOk.store(false);
+    }
 }
 
 void DeckPlayer::startAnalysis(std::shared_ptr<juce::AudioFormatReader> analysisReader, int generation)
@@ -766,7 +775,7 @@ void DeckPlayer::startSectionAnalysis(std::shared_ptr<juce::AudioFormatReader> r
             if (!restored.mixOutManualOverride)
             {
                 int minPct = 45, maxPct = 65;
-                AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+                readMixWindowPctSetting(minPct, maxPct);
                 const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
                     restored, getLengthInSeconds(), bpm, offset, minPct, maxPct);
                 if (winOut > 0.0)
@@ -829,7 +838,7 @@ void DeckPlayer::startSectionAnalysis(std::shared_ptr<juce::AudioFormatReader> r
                 if (!analysedStructure.mixOutManualOverride)
                 {
                     int minPct = 45, maxPct = 65;
-                    AudioEngine::getMixWindowPctSetting(minPct, maxPct);
+                    readMixWindowPctSetting(minPct, maxPct);
                     const double winOut = TrackStructureAnalyzer::computeMixOutForPercentWindow(
                         analysedStructure, getLengthInSeconds(), bpm, offset, minPct, maxPct);
                     if (winOut > 0.0)
@@ -911,7 +920,8 @@ void DeckPlayer::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
         loopScratch.setSize (2, juce::jmax (1, samplesPerBlockExpected), false, true, true);
 
     const double smootherSr = sampleRate > 0.0 ? sampleRate : 44100.0;
-    drumCrossover.prepare(smootherSr, disc::stems::ComplementaryDrumCrossover::kDefaultCutoffHz);
+    drumCrossover.prepare(smootherSr, disc::stems::ComplementaryThreeBandSplitter::kDrumsLowHz,
+                                    disc::stems::ComplementaryThreeBandSplitter::kDrumsHighHz);
     for (int s = 0; s < 4; ++s)
     {
         stemPadSmoother[(size_t)s].reset(smootherSr, 0.018);
@@ -1233,227 +1243,221 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
         resamplingSource->getNextAudioBlock(bufferToFill);
     }
 
-    // P22/P25: modo stems 4-stem en RAM o 2-stem en streaming, con suavizado
-    // de ganancias (~18 ms), división complementaria KICK/HIHAT a 220 Hz y
-    // crossfade anti-clics (~15 ms) entre audio original y stems.
-    const bool want4Stem = stemsActive.load() && stemsInRam.load();
-    const bool want2Stem = !want4Stem && stems2Engaged.load() && stems2Active.load();
-    const bool mixActiveOrFading = want4Stem || want2Stem
-                                || stemsMixSmoother.isSmoothing()
+    // Ruta única RT-safe de Spleeter 4-Stems en RAM (44.1 kHz int16_t):
+    // 0 = vocals, 1 = drums (crossover complementario 3 vías 180 Hz / 3.5 kHz), 2 = bass, 3 = other.
+    const bool stemsAlloc = stemsInRam.load(std::memory_order_acquire);
+    const bool eqStemOn = eqStemUiActive.load(std::memory_order_relaxed);
+    const float vocBalNow = vocalStemBalance.load(std::memory_order_relaxed);
+    const bool wantStemEngage = stemsActive.load(std::memory_order_acquire)
+                             || eqStemOn
+                             || std::abs(vocBalNow) > 0.02f;
+
+    const juce::int64 rpAfter = bufferingSource->getNextReadPosition();
+    const double stemBlockDelta = (double) (rpAfter - rpBefore);
+    bool canFollow = stemBlockDelta > 0.0 && stemBlockDelta < origFileSampleRate * 8.0 && bufferToFill.numSamples > 0;
+
+    float rmsOrig = 0.0f;
+    {
+        auto* outBuf = bufferToFill.buffer;
+        const int outCh = outBuf != nullptr ? juce::jmin(outBuf->getNumChannels(), 2) : 0;
+        const int N = bufferToFill.numSamples;
+        if (outCh > 0 && N > 0)
+        {
+            double acc = 0.0;
+            for (int ch = 0; ch < outCh; ++ch)
+            {
+                const float* rd = outBuf->getReadPointer(ch, bufferToFill.startSample);
+                for (int i = 0; i < N; ++i)
+                    acc += (double) rd[i] * (double) rd[i];
+            }
+            rmsOrig = (float) std::sqrt(acc / (double) (outCh * N));
+        }
+    }
+
+    bool coveredNow = false;
+    bool indexInRange = false;
+    bool splitCovered = false;
+    double stemStartSec = 0.0;
+    double stepSec = 0.0;
+    double b44Diag = 0.0;
+    int splitIdxDiag = -1;
+
+    if (stemsAlloc && !canFollow && !keylock.load() && resamplingSource != nullptr
+        && lastStemStartSec >= 0.0 && bufferToFill.numSamples > 0 && origFileSampleRate > 0.0)
+    {
+        // ResamplingAudioSource puede satisfacer bloques cortos desde su búfer lookahead sin leer de bufferingSource.
+        stemStartSec = lastStemStartSec;
+        stepSec = resamplingSource->getResamplingRatio() / origFileSampleRate;
+        lastStemStartSec = stemStartSec + stepSec * (double) bufferToFill.numSamples;
+        canFollow = true;
+    }
+    else if (canFollow)
+    {
+        const double latencySec = keylock.load() ? stretcher->getLatencySeconds() : 0.0;
+        stemStartSec = ((double) rpBefore - latencySec * origFileSampleRate) / origFileSampleRate;
+        stepSec = (stemBlockDelta / origFileSampleRate) / (double) bufferToFill.numSamples;
+        lastStemStartSec = stemStartSec + stepSec * (double) bufferToFill.numSamples;
+    }
+    else
+    {
+        lastStemStartSec = -1.0;
+    }
+
+    if (stemsAlloc && canFollow && stemSplitDone != nullptr)
+    {
+        const double b44Raw = stemStartSec * 44100.0;
+        const double e44Raw = (stemStartSec + stepSec * (double) (bufferToFill.numSamples - 1)) * 44100.0;
+        b44Diag = b44Raw;
+        const int tot44 = stemTotalSamples44.load(std::memory_order_acquire);
+        const int numSp = stemTotalSplits.load(std::memory_order_acquire);
+        // Permitir pre-roll inicial del stretcher (-0.25s..0s) y cola final del track sin caer en bypass.
+        if (numSp > 0 && tot44 > 1 && e44Raw >= -0.25 * 44100.0 && b44Raw < (double) (tot44 - 1))
+        {
+            indexInRange = true;
+            const double b44 = juce::jlimit(0.0, (double) (tot44 - 1), b44Raw);
+            const double e44 = juce::jlimit(0.0, (double) (tot44 - 1), e44Raw);
+            const int s0 = juce::jlimit(0, numSp - 1, (int) b44 / 524288);
+            const int s1 = juce::jlimit(0, numSp - 1, (int) e44 / 524288);
+            splitIdxDiag = s0;
+            splitCovered = (stemSplitDone[(size_t) s0].load(std::memory_order_acquire) != 0)
+                        && (stemSplitDone[(size_t) s1].load(std::memory_order_acquire) != 0);
+            coveredNow = splitCovered;
+        }
+    }
+    stemCursorCovered.store(coveredNow, std::memory_order_relaxed);
+
+    const bool wantMix = wantStemEngage && coveredNow;
+    const bool mixActiveOrFading = wantMix || stemsMixSmoother.isSmoothing()
                                 || stemsMixSmoother.getCurrentValue() > 0.0001f;
 
     if (mixActiveOrFading)
     {
         for (int s = 0; s < 4; ++s)
-            stemPadSmoother[(size_t)s].setTargetValue(stemGain[(size_t)s].load(std::memory_order_relaxed));
+            stemPadSmoother[(size_t) s].setTargetValue(stemGain[(size_t) s].load(std::memory_order_relaxed));
         for (int k = 0; k < 3; ++k)
-            stemEqSmoother[(size_t)k].setTargetValue(stemEqGain[(size_t)k].load(std::memory_order_relaxed));
-        const auto vb = disc::stems::computeVocalBalance(vocalStemBalance.load(std::memory_order_relaxed));
+            stemEqSmoother[(size_t) k].setTargetValue(stemEqGain[(size_t) k].load(std::memory_order_relaxed));
+        const auto vb = disc::stems::computeVocalBalance(vocBalNow);
         vocalBalVocSmoother.setTargetValue(vb.vocals);
         vocalBalMusSmoother.setTargetValue(vb.music);
     }
 
-    if (stemsInRam.load() && (want4Stem || (!want2Stem && (stemsMixSmoother.isSmoothing() || stemsMixSmoother.getCurrentValue() > 0.0001f))))
+    float mixEndVal = stemsMixSmoother.getCurrentValue();
+    bool appliedStemsBlock = false;
+    if (stemsAlloc && coveredNow && mixActiveOrFading)
     {
         auto* outBuf = bufferToFill.buffer;
         const int outCh = juce::jmin(outBuf->getNumChannels(), 2);
         const int N = bufferToFill.numSamples;
-        const juce::int64 rpAfter = bufferingSource->getNextReadPosition();
-        const double delta = (double)(rpAfter - rpBefore);
 
-        bool canFollow = delta > 0.0 && delta < origFileSampleRate * 8.0 && N > 0;
-        if (canFollow)
+        stemsMixSmoother.setTargetValue(wantMix ? 1.0f : 0.0f);
+
+        const int16_t* stemPtr[4][2] {};
+        int stemLen[4] {};
+        for (int s = 0; s < 4; ++s)
         {
-            const double latencySec = keylock.load() ? stretcher->getLatencySeconds() : 0.0;
-            const double startSec = ((double)rpBefore - latencySec * origFileSampleRate) / origFileSampleRate;
-            const double stepSec = (delta / origFileSampleRate) / (double)N;
-
-            stemsMixSmoother.setTargetValue(want4Stem ? 1.0f : 0.0f);
-
-            const float* stemPtr[4][2] {};
-            int stemLen[4] {};
-            double stemSr[4] {};
-            for (int s = 0; s < 4; ++s)
+            const auto& buf = stemBuffers[(size_t) s];
+            stemLen[s] = buf.numSamples;
+            if (stemLen[s] > 0 && buf.ch[0].size() >= (size_t) stemLen[s])
             {
-                const auto& buf = stemBuffers[(size_t)s];
-                stemLen[s] = buf.getNumSamples();
-                stemSr[s] = stemSampleRate[(size_t)s] > 0.0 ? stemSampleRate[(size_t)s] : origFileSampleRate;
-                if (stemLen[s] > 0)
-                {
-                    const int stemCh = juce::jmin(buf.getNumChannels(), 2);
-                    stemPtr[s][0] = buf.getReadPointer(0);
-                    stemPtr[s][1] = buf.getReadPointer(stemCh > 1 ? 1 : 0);
-                }
+                stemPtr[s][0] = buf.ch[0].data();
+                stemPtr[s][1] = buf.ch[1].size() >= (size_t) stemLen[s] ? buf.ch[1].data() : buf.ch[0].data();
             }
+        }
 
-            float* outPtr[2] {};
+        float* outPtr[2] {};
+        for (int ch = 0; ch < outCh; ++ch)
+            outPtr[ch] = outBuf->getWritePointer(ch, bufferToFill.startSample);
+
+        for (int i = 0; i < N; ++i)
+        {
+            const float gPadVoc = stemPadSmoother[0].getNextValue();
+            const float gPadDrm = stemPadSmoother[1].getNextValue();
+            const float gPadBas = stemPadSmoother[2].getNextValue();
+            const float gPadOth = stemPadSmoother[3].getNextValue();
+            const float gHihat  = stemEqSmoother[0].getNextValue();
+            const float gMelo   = stemEqSmoother[1].getNextValue();
+            const float gKick   = stemEqSmoother[2].getNextValue();
+            const float gBalVoc = vocalBalVocSmoother.getNextValue();
+            const float gBalMus = vocalBalMusSmoother.getNextValue();
+            const float mix     = stemsMixSmoother.getNextValue();
+            const float invMix  = 1.0f - mix;
+            mixEndVal = mix;
+
+            const double p44 = (stemStartSec + stepSec * (double) i) * 44100.0;
+
             for (int ch = 0; ch < outCh; ++ch)
-                outPtr[ch] = outBuf->getWritePointer(ch, bufferToFill.startSample);
-
-            for (int i = 0; i < N; ++i)
             {
-                const float gPadVoc = stemPadSmoother[0].getNextValue();
-                const float gPadDrm = stemPadSmoother[1].getNextValue();
-                const float gPadBas = stemPadSmoother[2].getNextValue();
-                const float gPadOth = stemPadSmoother[3].getNextValue();
-                const float gHihat  = stemEqSmoother[0].getNextValue();
-                const float gMelo   = stemEqSmoother[1].getNextValue();
-                const float gKick   = stemEqSmoother[2].getNextValue();
-                const float gBalVoc = vocalBalVocSmoother.getNextValue();
-                const float gBalMus = vocalBalMusSmoother.getNextValue();
-                const float mix     = stemsMixSmoother.getNextValue();
-                const float invMix  = 1.0f - mix;
+                const float voc = disc::stems::readInt16StemInterp(stemPtr[0][ch], stemLen[0], p44);
+                const float drm = disc::stems::readInt16StemInterp(stemPtr[1][ch], stemLen[1], p44);
+                const float bas = disc::stems::readInt16StemInterp(stemPtr[2][ch], stemLen[2], p44);
+                const float oth = disc::stems::readInt16StemInterp(stemPtr[3][ch], stemLen[3], p44);
 
-                const double sec = startSec + stepSec * (double)i;
-                const double posVoc = sec * stemSr[0];
-                const double posDrm = sec * stemSr[1];
-                const double posBas = sec * stemSr[2];
-                const double posOth = sec * stemSr[3];
+                float drmLow = 0.0f, drmMid = 0.0f, drmHigh = 0.0f;
+                drumCrossover.splitSample(ch, drm, drmLow, drmMid, drmHigh);
 
-                for (int ch = 0; ch < outCh; ++ch)
-                {
-                    const float voc = (stemPtr[0][ch] != nullptr) ? readStemInterp(stemPtr[0][ch], stemLen[0], posVoc) : 0.0f;
-                    const float drm = (stemPtr[1][ch] != nullptr) ? readStemInterp(stemPtr[1][ch], stemLen[1], posDrm) : 0.0f;
-                    const float bas = (stemPtr[2][ch] != nullptr) ? readStemInterp(stemPtr[2][ch], stemLen[2], posBas) : 0.0f;
-                    const float oth = (stemPtr[3][ch] != nullptr) ? readStemInterp(stemPtr[3][ch], stemLen[3], posOth) : 0.0f;
+                const float stemSum = voc * (gPadVoc * gBalVoc)
+                                    + (drmLow * gKick + drmMid * gMelo + drmHigh * gHihat) * (gPadDrm * gBalMus)
+                                    + bas * (gPadBas * gKick * gBalMus)
+                                    + oth * (gPadOth * gMelo * gBalMus);
 
-                    float drmLow = 0.0f;
-                    float drmHigh = 0.0f;
-                    drumCrossover.splitSample(ch, drm, drmLow, drmHigh);
-
-                    const float stemSum = voc * (gPadVoc * gBalVoc)
-                                        + (drmLow * gKick + drmHigh * gHihat) * (gPadDrm * gBalMus)
-                                        + bas * (gPadBas * gKick * gBalMus)
-                                        + oth * (gPadOth * gMelo * gBalMus);
-
-                    outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
-                }
+                outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
             }
         }
-        else
-        {
-            drumCrossover.reset();
-            if (want4Stem)
-            {
-                // Seek/reversa/loop wrap: silencio limpio hasta que el cursor
-                // vuelva a avanzar de forma continua.
-                for (int ch = 0; ch < outCh; ++ch)
-                    outBuf->clear(ch, bufferToFill.startSample, N);
-            }
-            else
-            {
-                stemsMixSmoother.setCurrentAndTargetValue(0.0f);
-            }
-        }
+        appliedStemsBlock = true;
     }
-    else if (stems2Engaged.load() && (stems2Active.load() || stemsMixSmoother.isSmoothing() || stemsMixSmoother.getCurrentValue() > 0.0001f))
+    else
+    {
+        if (!canFollow)
+            drumCrossover.reset();
+        stemsMixSmoother.setCurrentAndTargetValue(0.0f);
+        mixEndVal = 0.0f;
+    }
+
+    float rmsOut = rmsOrig;
+    if (appliedStemsBlock)
     {
         auto* outBuf = bufferToFill.buffer;
-        const int outCh = juce::jmin(outBuf->getNumChannels(), 2);
+        const int outCh = outBuf != nullptr ? juce::jmin(outBuf->getNumChannels(), 2) : 0;
         const int N = bufferToFill.numSamples;
-        const juce::int64 rpAfter = bufferingSource->getNextReadPosition();
-        const double delta = (double)(rpAfter - rpBefore);
-
-        const bool canFollow = delta > 0.0 && delta < origFileSampleRate * 8.0 && N > 0;
-        if (canFollow)
+        if (outCh > 0 && N > 0)
         {
-            const double latencySec = keylock.load() ? stretcher->getLatencySeconds() : 0.0;
-            const double startSec = ((double)rpBefore - latencySec * origFileSampleRate) / origFileSampleRate;
-            const double stepSec = (delta / origFileSampleRate) / (double)N;
-
-            const double begin44 = startSec * 44100.0;
-            const double end44 = (startSec + stepSec * (double)(N - 1)) * 44100.0;
-            const bool cached = stems2Cached.load();
-            const juce::int64 origin = s2Origin44.load();
-            const juce::int64 wEnd = s2WriteEnd44.load();
-            const juce::int64 cStart = juce::jmax(origin, wEnd - (juce::int64)stems2RingSamples);
-            const bool covered = cached
-                ? (end44 <= (double)stems2CacheLen44 - 2.0)
-                : (begin44 >= (double)(cStart + 1) && end44 <= (double)(wEnd - 2));
-            stems2Covered.store(want2Stem && covered);
-
-            if (covered)
+            double acc = 0.0;
+            for (int ch = 0; ch < outCh; ++ch)
             {
-                stemsMixSmoother.setTargetValue(want2Stem ? 1.0f : 0.0f);
-                float* outPtr[2] {};
-                for (int ch = 0; ch < outCh; ++ch)
-                    outPtr[ch] = outBuf->getWritePointer(ch, bufferToFill.startSample);
-
-                if (cached)
-                {
-                    const int cLen = (int)stems2CacheLen44;
-                    const float* vPtr[2] {
-                        stems2CacheBuf[0].getReadPointer(0),
-                        stems2CacheBuf[0].getReadPointer(outCh > 1 ? 1 : 0)
-                    };
-                    const float* iPtr[2] {
-                        stems2CacheBuf[1].getReadPointer(0),
-                        stems2CacheBuf[1].getReadPointer(outCh > 1 ? 1 : 0)
-                    };
-                    for (int i = 0; i < N; ++i)
-                    {
-                        const float gPadVoc = stemPadSmoother[0].getNextValue();
-                        const float gPadIns = stemPadSmoother[1].getNextValue();
-                        (void)stemPadSmoother[2].getNextValue();
-                        (void)stemPadSmoother[3].getNextValue();
-                        for (int k = 0; k < 3; ++k)
-                            (void)stemEqSmoother[(size_t)k].getNextValue();
-                        const float gBalVoc = vocalBalVocSmoother.getNextValue();
-                        const float gBalMus = vocalBalMusSmoother.getNextValue();
-                        const float mix     = stemsMixSmoother.getNextValue();
-                        const float invMix  = 1.0f - mix;
-                        const double p44    = (startSec + stepSec * (double)i) * 44100.0;
-
-                        for (int ch = 0; ch < outCh; ++ch)
-                        {
-                            const float v = readStemInterp(vPtr[ch], cLen, p44);
-                            const float ins = readStemInterp(iPtr[ch], cLen, p44);
-                            const float stemSum = v * (gPadVoc * gBalVoc) + ins * (gPadIns * gBalMus);
-                            outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
-                        }
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < N; ++i)
-                    {
-                        const float gPadVoc = stemPadSmoother[0].getNextValue();
-                        const float gPadIns = stemPadSmoother[1].getNextValue();
-                        (void)stemPadSmoother[2].getNextValue();
-                        (void)stemPadSmoother[3].getNextValue();
-                        for (int k = 0; k < 3; ++k)
-                            (void)stemEqSmoother[(size_t)k].getNextValue();
-                        const float gBalVoc = vocalBalVocSmoother.getNextValue();
-                        const float gBalMus = vocalBalMusSmoother.getNextValue();
-                        const float mix     = stemsMixSmoother.getNextValue();
-                        const float invMix  = 1.0f - mix;
-                        const double p44    = (startSec + stepSec * (double)i) * 44100.0;
-
-                        for (int ch = 0; ch < outCh; ++ch)
-                        {
-                            const float v = readStems2Ring(stems2Ring[0], ch, p44, origin);
-                            const float ins = readStems2Ring(stems2Ring[1], ch, p44, origin);
-                            const float stemSum = v * (gPadVoc * gBalVoc) + ins * (gPadIns * gBalMus);
-                            outPtr[ch][i] = outPtr[ch][i] * invMix + stemSum * mix;
-                        }
-                    }
-                }
+                const float* rd = outBuf->getReadPointer(ch, bufferToFill.startSample);
+                for (int i = 0; i < N; ++i)
+                    acc += (double) rd[i] * (double) rd[i];
             }
-            else
-            {
-                stemsMixSmoother.setCurrentAndTargetValue(0.0f);
-            }
-        }
-        else
-        {
-            stems2Covered.store(false);
-            stemsMixSmoother.setCurrentAndTargetValue(0.0f);
+            rmsOut = (float) std::sqrt(acc / (double) (outCh * N));
         }
     }
-    else if (stemsMixSmoother.isSmoothing() || stemsMixSmoother.getCurrentValue() > 0.0001f)
-    {
-        stemsMixSmoother.setCurrentAndTargetValue(0.0f);
-    }
+
+    StemBypassReason reason = StemBypassReason::NoneStemsApplied;
+    if (!stemRequestedFlag.load(std::memory_order_relaxed) && !stemsAlloc)
+        reason = StemBypassReason::NotRequested;
+    else if (!wantStemEngage)
+        reason = StemBypassReason::KnobsNeutral;
+    else if (!stemsAlloc || stemSplitDone == nullptr)
+        reason = StemBypassReason::BufferNull;
+    else if (!canFollow)
+        reason = StemBypassReason::StretcherBypass;
+    else if (!indexInRange)
+        reason = StemBypassReason::IndexOutOfRange;
+    else if (!splitCovered)
+        reason = StemBypassReason::SplitNotDone;
+    else if (!appliedStemsBlock || mixEndVal <= 0.0001f)
+        reason = StemBypassReason::MixSmootherZero;
+    else
+        reason = StemBypassReason::NoneStemsApplied;
+
+    diagPlaybackSample.store(rpBefore, std::memory_order_relaxed);
+    diagStemSample44.store(b44Diag, std::memory_order_relaxed);
+    diagSplitIdx.store(splitIdxDiag, std::memory_order_relaxed);
+    diagSplitIsDone.store(splitCovered, std::memory_order_relaxed);
+    diagStemsMixValue.store(mixEndVal, std::memory_order_relaxed);
+    diagBypassReason.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);
+    diagRmsOriginal.store(rmsOrig, std::memory_order_relaxed);
+    diagRmsDeckOut.store(rmsOut, std::memory_order_relaxed);
 
     writeScratchRing(bufferToFill); // historial para la reversa del scratch
 
@@ -1647,23 +1651,6 @@ void DeckPlayer::setPosition(double seconds, bool userInitiated)
     }
     seekTargetSec.store(target);
     seekPending.store(true);
-
-    // P25: un salto fuera de la zona ya separada reinicia el motor ahí (el
-    // worker se entera por el par seekGen/target). Dentro de la zona cubierta
-    // el anillo ya tiene el audio: no hace falta.
-    // Con caché 2-stem en RAM toda la pista está cubierta: sin re-sembrado.
-    if (stems2Engaged.load() && !stems2Cached.load())
-    {
-        const juce::int64 target44 = (juce::int64)(target * 44100.0);
-        const juce::int64 wEnd = s2WriteEnd44.load();
-        const juce::int64 cStart = juce::jmax(s2Origin44.load(),
-                                              wEnd - (juce::int64)stems2RingSamples);
-        if (target44 >= wEnd - 2 || target44 < cStart)
-        {
-            s2SeekTarget44.store(target44);
-            s2SeekGen.fetch_add(1);
-        }
-    }
 }
 
 void DeckPlayer::applyPendingSeek(double targetSec)
@@ -1675,6 +1662,7 @@ void DeckPlayer::applyPendingSeek(double targetSec)
     // medir samplesPerOutput (salia ~0.02 y el tramo del loop se estimaba mal,
     // de ahi que el loop siguiera desplazandose).
     seekJustApplied = true;
+    lastStemStartSec = -1.0;
     drumCrossover.reset();
     // P26: el cursor vive en muestras de archivo — la conversión usa file-rate.
     double sr = origFileSampleRate > 0.0 ? origFileSampleRate : currentSampleRate;
@@ -1931,356 +1919,289 @@ void DeckPlayer::publishVocalActivity(std::vector<float>&& activity)
     recomputeAutoCues();
 }
 
-void DeckPlayer::startStemsLoad(const juce::String& dir, int generation)
+void DeckPlayer::cancelAndReleaseStems()
 {
-    auto shared = analysis;
-    analysisPool().addJob([this, shared, dir, generation]()
-    {
-        auto isCurrent = [&shared, generation]()
-        {
-            return shared->alive.load() && shared->generation.load() == generation;
-        };
+    stemJobGeneration.fetch_add(1, std::memory_order_acq_rel);
+    stemsInRam.store(false, std::memory_order_release);
+    stemsFullDone.store(false, std::memory_order_release);
+    stemsActive.store(false, std::memory_order_release);
+    stemCursorCovered.store(false, std::memory_order_release);
+    stemSplitsDoneCount.store(0, std::memory_order_release);
+    stemTotalSplits.store(0, std::memory_order_release);
+    stemTotalSamples44.store(0, std::memory_order_release);
+    stemRequestedFlag.store(false, std::memory_order_relaxed);
+    diagPlaybackSample.store(0, std::memory_order_relaxed);
+    diagStemSample44.store(0.0, std::memory_order_relaxed);
+    diagSplitIdx.store(-1, std::memory_order_relaxed);
+    diagSplitIsDone.store(false, std::memory_order_relaxed);
+    diagStemsMixValue.store(0.0f, std::memory_order_relaxed);
+    diagBypassReason.store(static_cast<uint8_t>(StemBypassReason::NotRequested), std::memory_order_relaxed);
+    diagRmsOriginal.store(0.0f, std::memory_order_relaxed);
+    diagRmsDeckOut.store(0.0f, std::memory_order_relaxed);
+    lastStemStartSec = -1.0;
 
-        static const char* names[] = { "vocals.wav", "drums.wav", "bass.wav", "other.wav" };
-        std::array<juce::AudioBuffer<float>, 4> bufs;
-        std::array<double, 4> srs { 0.0, 0.0, 0.0, 0.0 };
+    if (stemLiveDeckBit >= 0 && stemLiveDeckBit <= 1)
+        StemSeparationService::getInstance().cancelDeckJob(stemLiveDeckBit, true);
 
-        for (int s = 0; s < 4; ++s)
-        {
-            if (!isCurrent())
-                return;
-            auto stemFile = juce::File(dir).getChildFile(names[s]);
-            std::unique_ptr<juce::AudioFormatReader> r(formatManager.createReaderFor(stemFile));
-            if (r == nullptr || r->lengthInSamples <= 0)
-                return;
-            srs[(size_t)s] = r->sampleRate;
-            bufs[(size_t)s].setSize(2, (int)r->lengthInSamples, false, false, true);
-            r->read(&bufs[(size_t)s], 0, (int)r->lengthInSamples, 0, true, true);
-        }
-
-        if (!isCurrent())
-            return;
-
-        // F3: envolvente de voz a partir del stem vocals, calculada en el
-        // worker (no bloquea el hilo de mensajes al publicar).
-        auto vocalEnv = vocalActivityFromBuffer(bufs[0]);
-
-        publishIfCurrent(shared, generation, [this, local = std::move(bufs), srs,
-                                             vocal = std::move(vocalEnv)]() mutable
-        {
-            size_t totalBytes = 0;
-            for (int s = 0; s < 4; ++s)
-            {
-                stemBuffers[s] = std::move(local[(size_t)s]);
-                stemSampleRate[s] = srs[(size_t)s];
-                totalBytes += static_cast<size_t>(stemBuffers[s].getNumChannels())
-                            * static_cast<size_t>(stemBuffers[s].getNumSamples())
-                            * sizeof(float);
-            }
-            stems4RamBytes.store(totalBytes, std::memory_order_relaxed);
-            stemsInRam.store(true);
-            publishVocalActivity(std::move(vocal));
-        });
-    });
+    for (auto& buf : stemBuffers)
+        buf.clear();
+    stemSplitDone.reset();
+    stems4RamBytes.store(0, std::memory_order_relaxed);
 }
 
-bool DeckPlayer::requestFourStemSeparationAndActivate()
+bool DeckPlayer::isStemsCursorCovered() const noexcept
+{
+    if (!stemsInRam.load(std::memory_order_acquire) || stemSplitDone == nullptr)
+        return false;
+    const int numSp = stemTotalSplits.load(std::memory_order_acquire);
+    if (numSp <= 0)
+        return false;
+    const double curSec = seekPending.load() ? seekTargetSec.load() : getPosition();
+    const juce::int64 cur44 = juce::jmax((juce::int64) 0, (juce::int64) std::llround(curSec * 44100.0));
+    const int spIdx = juce::jlimit(0, numSp - 1, (int) (cur44 / SpleeterStemEngine::kSplitSamples));
+    return stemSplitDone[(size_t) spIdx].load(std::memory_order_acquire) != 0;
+}
+
+DeckPlayer::ActiveStemStage DeckPlayer::getActiveStemStage() const noexcept
 {
     if (!loaded.load())
-        return false;
-    const double durSec = trackDurationSeconds.load();
-    if (durSec <= 0.0 || durSec > 900.0)
-        return false;
-    if (stemsReady.load())
-    {
-        setStemsActive(true);
-        return true;
-    }
-    autoActivate4StemOnReady.store(true);
-    if (tryAttachStemsIfReady())
-        return true;
-    if (StemSeparationService::isModelAvailable())
-    {
-        StemSeparationService::getInstance().maybeEnqueue(currentFile);
-        return true;
-    }
-    autoActivate4StemOnReady.store(false);
-    return false;
+        return ActiveStemStage::Off;
+    if (stemsFullDone.load(std::memory_order_acquire))
+        return ActiveStemStage::Ready;
+    if (stemsInRam.load(std::memory_order_acquire)
+        && (stemsActive.load(std::memory_order_acquire) || eqStemUiActive.load(std::memory_order_relaxed)))
+        return ActiveStemStage::Separating;
+    return ActiveStemStage::Off;
 }
 
-bool DeckPlayer::tryAttachStemsIfReady()
+void DeckPlayer::getFourStemStreamProgress(int& doneOut, int& totalOut) const noexcept
 {
-    if (!loaded.load() || stemsReady.load())
-        return false;
-    const double durSec = trackDurationSeconds.load();
-    if (durSec <= 0.0 || durSec > 900.0)
-        return false;
-    const auto stemDir = StemSeparationService::stemsDirFor(currentFile);
-    if (stemDir.isEmpty())
-        return false;
-    StemSeparationService::touchCacheDir(juce::File(stemDir));
-    stemsReady.store(true);
-    if (autoActivate4StemOnReady.exchange(false))
-        setStemsActive(true);
-    // P23f + S3: si el 2-stem estaba sonando, su worker ya no sirve (el callback
-    // prioriza los 4 stems en RAM). Detenerlo libera CPU y los 14 MB del anillo.
-    if (stems2Engaged.load() && !stems2Cached.load())
-        stopStems2Worker();
-    startStemsLoad(stemDir, analysis->generation.load());
-    return true;
+    doneOut = stemSplitsDoneCount.load(std::memory_order_relaxed);
+    totalOut = stemTotalSplits.load(std::memory_order_relaxed);
 }
 
-float DeckPlayer::readStemInterp(const float* data, int length, double pos)
+void DeckPlayer::setEqStemUiActive(bool on) noexcept
 {
-    if (pos < 0.0 || pos >= (double)(length - 1))
-        return 0.0f;
-    const int i0 = (int)pos;
-    const float f = (float)(pos - (double)i0);
-    return data[i0] * (1.0f - f) + data[i0 + 1] * f;
+    eqStemUiActive.store(on, std::memory_order_relaxed);
 }
 
-// ---------------- P25: stems 2-stem en streaming ----------------
-
-float DeckPlayer::readStems2Ring(const juce::AudioBuffer<float>& ring, int ch, double pos44,
-                                 juce::int64 origin44)
+void DeckPlayer::setFilterVocalUiActive(bool on) noexcept
 {
-    const double n = (double)stems2RingSamples;
-    double q = std::fmod(pos44 - (double)origin44, n);
-    if (q < 0.0)
-        q += n;
-    const int i0 = (int)q;
-    const int i1 = (i0 + 1 < stems2RingSamples) ? i0 + 1 : 0;
-    const float f = (float)(q - (double)i0);
-    const float* d = ring.getReadPointer(ch % ring.getNumChannels());
-    return d[i0] * (1.0f - f) + d[i1] * f;
+    filterVocalUiActive.store(on, std::memory_order_relaxed);
 }
 
-bool DeckPlayer::loadStems2Cache(const juce::File& cacheDir)
+const char* DeckPlayer::stemBypassReasonName(StemBypassReason r) noexcept
 {
-    if (cacheDir.getFullPathName().isEmpty())
-        return false;
-    const char* names[2] = { "vocals.wav", "instrumental.wav" };
-    juce::AudioBuffer<float> bufs[2];
-    for (int i = 0; i < 2; ++i)
+    switch (r)
     {
-        auto reader = std::unique_ptr<juce::AudioFormatReader>(
-            formatManager.createReaderFor(cacheDir.getChildFile(names[i])));
-        // El engine emite a 44.1 kHz: la caché escrita por nosotros siempre
-        // está a esa tasa. Cualquier desvío invalida la caché.
-        if (reader == nullptr || std::abs(reader->sampleRate - 44100.0) > 0.5
-            || reader->lengthInSamples < 2 || reader->numChannels < 1)
-            return false;
-        const auto len = (int)reader->lengthInSamples;
-        bufs[i].setSize(2, len, false, false, true);
-        bufs[i].clear();
-        reader->read(&bufs[i], 0, len, 0, true, true);
-        if (reader->numChannels < 2)
-            bufs[i].copyFrom(1, 0, bufs[i], 0, 0, len);
-    }
-    stems2CacheBuf[0] = std::move(bufs[0]);
-    stems2CacheBuf[1] = std::move(bufs[1]);
-    stems2CacheLen44 = stems2CacheBuf[0].getNumSamples();
-
-    // La caché debe cubrir la duración de la pista. Las escritas antes de
-    // corregir el ratio del resampler del worker quedaron ~18 % más largas
-    // (contenido comprimido en el tiempo); su firma path+mtime+size no cambia,
-    // así que se detectan por duración y se borran para que el streaming
-    // corregido las re-escriba.
-    const double durSec = trackDurationSeconds.load();
-    const double cacheSec = (double)stems2CacheLen44 / 44100.0;
-    if (durSec > 1.0 && std::abs(cacheSec - durSec) > 0.5)
-    {
-        cacheDir.getChildFile("vocals.wav").deleteFile();
-        cacheDir.getChildFile("instrumental.wav").deleteFile();
-        stems2CacheBuf[0].setSize(2, 0, false, false, true);
-        stems2CacheBuf[1].setSize(2, 0, false, false, true);
-        stems2CacheLen44 = 0;
-        return false;
-    }
-
-    // F3: la caché 2-stem trae la voz de esta pista; si la biblioteca aún no
-    // tiene la envolvente (caché creada por un build anterior), se calcula
-    // una vez aquí. La lectura de los WAV ya bloqueó el hilo más que esto.
-    if (!vocalActivityReady.load())
-        publishVocalActivity(vocalActivityFromBuffer(stems2CacheBuf[0]));
-
-    stems2Cached.store(true); // publicado al final: el callback ve buffers completos
-    {
-        size_t totalBytes = 0;
-        for (const auto& b : stems2CacheBuf)
-            totalBytes += static_cast<size_t>(b.getNumChannels())
-                        * static_cast<size_t>(b.getNumSamples())
-                        * sizeof(float);
-        stems2RamBytes.store(totalBytes, std::memory_order_relaxed);
-    }
-    return true;
-}
-
-bool DeckPlayer::loadStemsModeDefault()
-{
-    auto file = AudioEngine::getSettingsFile();
-    if (file.existsAsFile())
-    {
-        auto json = juce::JSON::parse(file);
-        if (json.isObject() && json.hasProperty("stemsMode"))
-            return json["stemsMode"].toString().trim().equalsIgnoreCase("full");
-    }
-    return false; // Rápido (2-stem en streaming) es el default
-}
-
-void DeckPlayer::saveStemsModeDefault(bool precompute4)
-{
-    auto file = AudioEngine::getSettingsFile();
-    juce::var json;
-    if (file.existsAsFile())
-        json = juce::JSON::parse(file);
-    if (!json.isObject())
-        json = juce::var(new juce::DynamicObject());
-    if (auto* obj = json.getDynamicObject())
-        obj->setProperty("stemsMode", precompute4 ? juce::String("full") : juce::String("fast"));
-    auto parent = file.getParentDirectory();
-    if (!parent.exists())
-        parent.createDirectory();
-    juce::FileOutputStream out(file);
-    if (out.openedOk())
-    {
-        out.setPosition(0);
-        out.truncate();
-        out.writeString(juce::JSON::toString(json));
-        out.flush();
+        case StemBypassReason::NotRequested:     return "NOT_REQUESTED";
+        case StemBypassReason::KnobsNeutral:     return "KNOBS_NEUTRAL";
+        case StemBypassReason::BufferNull:       return "BUFFER_NULL";
+        case StemBypassReason::SplitNotDone:     return "SPLIT_NOT_DONE";
+        case StemBypassReason::IndexOutOfRange:  return "INDEX_OUT_OF_RANGE";
+        case StemBypassReason::MixSmootherZero:  return "MIX_SMOOTHER_ZERO";
+        case StemBypassReason::StretcherBypass:  return "STRETCHER_BYPASS";
+        case StemBypassReason::NoneStemsApplied: return "NONE_STEMS_APPLIED";
+        default:                                 return "NOT_REQUESTED";
     }
 }
 
-// ---------------- S3 (issue #6): arranque perezoso del worker 2-stem ----------------
-
-bool DeckPlayer::startStems2FromCursor(bool persistCache)
+DeckPlayer::StemDiagSnapshot DeckPlayer::getStemDiagSnapshot() const noexcept
 {
-    if (stems2Engaged.load())
-        return false;
-    const double durSec = trackDurationSeconds.load();
-    const bool allowed = loaded.load() && durSec > 0.0 && durSec <= 900.0
-                      && (stems2Capable() || (!persistCache && TwoStemEngine::isModelAvailable()));
-    if (!allowed)
-        return false;
-
-    // El worker debe nacer en el cursor: si la pista ya suena, separar desde 0
-    // sería trabajo que nunca se escucha.
-    const double origRate = origFileSampleRate > 0.0 ? origFileSampleRate : 44100.0;
-    const juce::int64 start44 = juce::jmax((juce::int64) 0,
-        (juce::int64) (((double) playbackPosSamples.load() / origRate) * 44100.0));
-
-    // Un job viejo (apagado que no drenó, pista anterior) aún pisa los anillos:
-    // se lo señala y se lo espera. FUERA del lock: puede tardar hasta 3 s y con
-    // el lock tomado el callback de audio no procesa → silencio audible.
-    const int epoch = s2AbortSeq.fetch_add(1) + 1;
-    if (stems2Pool.getNumJobs() > 0 && !stems2Pool.removeAllJobs(true, 3000))
-    {
-        juce::Logger::writeToLog("stems2: el worker anterior no liberó el pool");
-        return false;
-    }
-
-    auto sepReader = std::shared_ptr<juce::AudioFormatReader>(
-        formatManager.createReaderFor(currentFile));
-    if (sepReader == nullptr)
-        return false;
-
-    // Los 14 MB del anillo se asignan y limpian sin lock; bajo lock solo se
-    // publican. El RT lee stems2Ring desde getNextAudioBlock (try-lock en :708),
-    // así que asignarlos sueltos sería una carrera real.
-    juce::AudioBuffer<float> fresh[2];
-    for (auto& ring : fresh)
-    {
-        ring.setSize(2, stems2RingSamples, false, false, true);
-        ring.clear();
-    }
-
-    {
-        const juce::ScopedLock sl(lock);
-        for (int i = 0; i < 2; ++i)
-            stems2Ring[i] = std::move(fresh[i]);
-        // Zona vacía publicada: covered exige begin44 >= cStart+1, y con
-        // cStart == wEnd el bloque nunca está cubierto → sigue sonando la mezcla.
-        s2Origin44.store(start44);
-        s2WriteEnd44.store(start44);
-        stems2Covered.store(false);
-        stems2Engaged.store(true);
-        size_t ringBytes = 0;
-        for (const auto& r : stems2Ring)
-            ringBytes += static_cast<size_t>(r.getNumChannels())
-                       * static_cast<size_t>(r.getNumSamples())
-                       * sizeof(float);
-        stems2RamBytes.store(ringBytes, std::memory_order_relaxed);
-    }
-
-    startStems2Stream(std::move(sepReader), currentFile, start44,
-                      analysis != nullptr ? analysis->generation.load() : 0, epoch, persistCache);
-    return true;
+    StemDiagSnapshot s;
+    s.loaded = loaded.load(std::memory_order_relaxed);
+    s.playing = playing.load(std::memory_order_relaxed);
+    s.eqStemMode = eqStemUiActive.load(std::memory_order_relaxed);
+    s.filterVocalMode = filterVocalUiActive.load(std::memory_order_relaxed);
+    s.hihatGain = stemEqGain[0].load(std::memory_order_relaxed);
+    s.meloGain = stemEqGain[1].load(std::memory_order_relaxed);
+    s.kickGain = stemEqGain[2].load(std::memory_order_relaxed);
+    s.vocalsBalance = vocalStemBalance.load(std::memory_order_relaxed);
+    s.stemBufferAllocated = stemsInRam.load(std::memory_order_acquire) && stemSplitDone != nullptr;
+    s.splitsDone = stemSplitsDoneCount.load(std::memory_order_relaxed);
+    s.splitsTotal = stemTotalSplits.load(std::memory_order_relaxed);
+    s.playbackSample = diagPlaybackSample.load(std::memory_order_relaxed);
+    s.stemSample44 = diagStemSample44.load(std::memory_order_relaxed);
+    s.splitIdx = diagSplitIdx.load(std::memory_order_relaxed);
+    s.splitIsDone = diagSplitIsDone.load(std::memory_order_relaxed);
+    s.stemsMixValue = diagStemsMixValue.load(std::memory_order_relaxed);
+    s.bypassReason = static_cast<StemBypassReason>(diagBypassReason.load(std::memory_order_relaxed));
+    s.rmsOriginal = diagRmsOriginal.load(std::memory_order_relaxed);
+    s.rmsDeckOut = diagRmsDeckOut.load(std::memory_order_relaxed);
+    return s;
 }
 
-void DeckPlayer::stopStems2Worker()
+void DeckPlayer::setStemsActive(bool on)
 {
-    if (stems2Cached.load())
-        return; // caché completa en RAM: no hay worker que parar
-    if (!stems2Engaged.load() && stems2Pool.getNumJobs() == 0)
-        return; // ya parado: no hay a quién señalar ni memoria que liberar
-
-    // stems2Quit es de una sola vía (solo lo enciende ~DeckPlayer), así que el
-    // corte limpio de este arranque es la época de abort.
-    s2AbortSeq.fetch_add(1);
-
-    // Esperar la salida fuera del lock, por el mismo motivo del arranque.
-    const bool drained = stems2Pool.removeAllJobs(true, 3000);
-
-    {
-        const juce::ScopedLock sl(lock);
-        // Bajar engaged primero corta la lectura RT del anillo; si el job sigue
-        // vivo (timeout: disco colgado) NO se libera la memoria, porque todavía
-        // la pisa. Queda inerte hasta el próximo startStems2FromCursor.
-        stems2Engaged.store(false);
-        stems2Covered.store(false);
-        if (drained)
-        {
-            for (auto& ring : stems2Ring)
-                ring.setSize(2, 0, false, false, true);
-            stems2RamBytes.store(0, std::memory_order_relaxed);
-        }
-    }
-}
-
-void DeckPlayer::setStems2Active(bool on, bool persistCache)
-{
-    // S3.7: esto crea un AudioFormatReader, una sesión ONNX y 14 MB de anillos.
-    // MidiManager lo llama desde el hilo de MIDI (:808), así que el trabajo se
-    // reencuola al message thread; sin instance no hay a quien encolar.
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm == nullptr)
-        return;
-    if (!mm->isThisTheMessageThread())
-    {
-        juce::MessageManager::callAsync([this, on, persistCache]() { setStems2Active(on, persistCache); });
-        return;
-    }
-
     if (!on)
     {
-        stems2Active.store(false);
-        stopStems2Worker();
+        stemsActive.store(false, std::memory_order_release);
         return;
     }
+    if (stemsInRam.load(std::memory_order_acquire))
+        stemsActive.store(true, std::memory_order_release);
+    else
+        requestStemsSeparation("set_stems_active", true);
+}
 
-    if (stems2Engaged.load())
+bool DeckPlayer::requestStemsSeparation(const juce::String& triggerReason, bool activateMaster)
+{
+    juce::ignoreUnused(triggerReason);
+    if (stemLiveDeckBit < 0 || stemLiveDeckBit > 1 || !loaded.load() || !stemsModelOk.load())
+        return false;
+    stemRequestedFlag.store(true, std::memory_order_relaxed);
+    const double durSec = trackDurationSeconds.load();
+    if (durSec <= 0.0 || durSec > (double) kMaxStemTrackSeconds)
+        return false;
+
+    if (stemsInRam.load(std::memory_order_acquire))
     {
-        stems2Active.store(true); // ya sea worker vivo o caché en RAM
-        return;
+        if (activateMaster)
+            stemsActive.store(true, std::memory_order_release);
+        return true;
     }
-    const bool allowEphemeral = !persistCache && TwoStemEngine::isModelAvailable()
-                             && loaded.load() && trackDurationSeconds.load() > 0.0
-                             && trackDurationSeconds.load() <= 900.0;
-    if (isStemsReady() || (!stems2Capable() && !allowEphemeral))
-        return;
 
-    if (startStems2FromCursor(persistCache))
-        stems2Active.store(true);
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm != nullptr && !mm->isThisTheMessageThread())
+    {
+        juce::MessageManager::callAsync([this, triggerReason, activateMaster]()
+        {
+            requestStemsSeparation(triggerReason, activateMaster);
+        });
+        return true;
+    }
+
+    if (stemsInRam.load(std::memory_order_acquire))
+    {
+        if (activateMaster)
+            stemsActive.store(true, std::memory_order_release);
+        return true;
+    }
+
+    const int bufCap44 = juce::jlimit(1, kMaxStemTrackSeconds * 44100 + 8192,
+                                      (int) std::ceil(durSec * 44100.0) + 8192);
+    const int maxFrames = (SpleeterStemEngine::kPad + bufCap44 + SpleeterStemEngine::kHop - 1)
+                        / SpleeterStemEngine::kHop;
+    const int numSplitSlots = (maxFrames + SpleeterStemEngine::kSplitFrames - 1)
+                            / SpleeterStemEngine::kSplitFrames;
+
+    const juce::uint64 gen = stemJobGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const juce::File fileToSeparate = currentFile;
+    if (!fileToSeparate.existsAsFile())
+        return false;
+
+    size_t ramBytes = 0;
+    for (auto& buf : stemBuffers)
+    {
+        buf.allocate(bufCap44);
+        ramBytes += buf.bytesAllocated();
+    }
+    stemSplitDone = std::make_unique<std::atomic<uint8_t>[]>((size_t) juce::jmax(1, numSplitSlots));
+    for (int i = 0; i < numSplitSlots; ++i)
+        stemSplitDone[(size_t) i].store(0, std::memory_order_relaxed);
+
+    stemTotalSamples44.store(bufCap44, std::memory_order_release);
+    stemTotalSplits.store(numSplitSlots, std::memory_order_release);
+    stemSplitsDoneCount.store(0, std::memory_order_release);
+    stemsFullDone.store(false, std::memory_order_release);
+    stems4RamBytes.store(ramBytes, std::memory_order_relaxed);
+    stemsInRam.store(true, std::memory_order_release);
+    if (activateMaster)
+        stemsActive.store(true, std::memory_order_release);
+
+    const double cursorSec = seekPending.load() ? seekTargetSec.load() : getPosition();
+    auto shared = analysis;
+    const int trackGen = shared != nullptr ? shared->generation.load() : 0;
+
+    StemSeparationService::RamJobRequest req;
+    req.deckIndex = stemLiveDeckBit;
+    req.generation = gen;
+    req.audioFile = fileToSeparate;
+    req.initialCursorSeconds = juce::jmax(0.0, cursorSec);
+    req.isCursorCovered = [this]() -> bool { return isStemsCursorCovered(); };
+    req.isStillRelevant = [this, shared, trackGen, gen]() -> bool
+    {
+        return shared != nullptr && shared->alive.load()
+            && shared->generation.load() == trackGen
+            && stemJobGeneration.load(std::memory_order_acquire) == gen
+            && stemsInRam.load(std::memory_order_acquire);
+    };
+    req.onBlockReady = [this, shared, trackGen, gen, bufCap44, numSplitSlots](
+        int splitIndex, int totalSplits,
+        int startSample, int endSample,
+        const std::array<const float*, 4>& stemL,
+        const std::array<const float*, 4>& stemR,
+        int blockLen, double /*splitMs*/)
+    {
+        juce::ignoreUnused(blockLen);
+        if (shared == nullptr || !shared->alive.load()
+            || shared->generation.load() != trackGen
+            || stemJobGeneration.load(std::memory_order_acquire) != gen
+            || !stemsInRam.load(std::memory_order_acquire))
+            return;
+
+        if (startSample >= bufCap44 || endSample <= 0)
+            return;
+
+        const int clampedStart = juce::jmax(0, startSample);
+        const int clampedEnd = juce::jmin(bufCap44, endSample);
+        const int copyCount = clampedEnd - clampedStart;
+        if (copyCount <= 0)
+            return;
+
+        const int srcOffset = clampedStart - startSample;
+        for (int idx = 0; idx < 4; ++idx)
+            stemBuffers[(size_t) idx].copyFloatChunk(stemL[(size_t) idx] + srcOffset,
+                                                     stemR[(size_t) idx] + srcOffset,
+                                                     clampedStart, copyCount);
+
+        if (startSample == splitIndex * SpleeterStemEngine::kSplitSamples
+            && splitIndex >= 0 && splitIndex < numSplitSlots)
+        {
+            const int validSplits = juce::jlimit(1, numSplitSlots, totalSplits);
+            stemTotalSplits.store(validSplits, std::memory_order_relaxed);
+            if (stemSplitDone[(size_t) splitIndex].exchange(1, std::memory_order_release) == 0)
+            {
+                const int doneNow = stemSplitsDoneCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (doneNow >= validSplits)
+                    stemsFullDone.store(true, std::memory_order_release);
+            }
+        }
+    };
+    req.onFinished = [this, shared, trackGen, gen](bool ok, const juce::String& /*err*/)
+    {
+        if (!ok || shared == nullptr || !shared->alive.load()
+            || shared->generation.load() != trackGen
+            || stemJobGeneration.load(std::memory_order_acquire) != gen)
+            return;
+
+        stemsFullDone.store(true, std::memory_order_release);
+        if (!vocalActivityReady.load() && stemsInRam.load(std::memory_order_acquire))
+        {
+            auto env = vocalActivityFromStem(stemBuffers[0]);
+            if (!env.empty())
+                publishVocalActivity(std::move(env));
+        }
+    };
+
+    StemSeparationService::getInstance().requestDeckSeparation(std::move(req));
+    return true;
+}
+
+void DeckPlayer::ensureStemEqControlActive(const juce::String& triggerReason)
+{
+    if (!loaded.load())
+        return;
+    eqStemUiActive.store(true, std::memory_order_relaxed);
+    requestStemsSeparation(triggerReason, true);
+}
+
+void DeckPlayer::applyVocalKnobControl(float balance)
+{
+    setVocalStemBalance(balance);
+    if (std::abs(balance) <= 0.02f || !loaded.load())
+        return;
+    requestStemsSeparation("vocals_knob", true);
 }
 
 void DeckPlayer::toggleStemsMaster()
@@ -2294,22 +2215,10 @@ void DeckPlayer::toggleStemsMaster()
         return;
     }
 
-    if (isStemsReady())
-    {
-        setStemsActive(!isStemsActive());
-        return;
-    }
-    if (stemsPrecompute4.load())
-    {
-        if (!stems4Capable())
-            return;
-        const bool want = !autoActivate4StemOnReady.load();
-        autoActivate4StemOnReady.store(want);
-        if (want && !tryAttachStemsIfReady())
-            StemSeparationService::getInstance().maybeEnqueue(currentFile);
-        return;
-    }
-    setStems2Active(!isStems2Active(), true);
+    if (stemsInRam.load(std::memory_order_acquire))
+        setStemsActive(!stemsActive.load(std::memory_order_acquire));
+    else
+        requestStemsSeparation("master_toggle", true);
 }
 
 void DeckPlayer::ensureStemsRequestedOnPad()
@@ -2325,325 +2234,7 @@ void DeckPlayer::ensureStemsRequestedOnPad()
 
     if (!loaded.load())
         return;
-    if (isStemsReady())
-    {
-        if (!isStemsActive())
-            setStemsActive(true);
-        return;
-    }
-    if (stemsPrecompute4.load())
-    {
-        if (stems4Capable())
-        {
-            autoActivate4StemOnReady.store(true);
-            if (!tryAttachStemsIfReady())
-                StemSeparationService::getInstance().maybeEnqueue(currentFile);
-        }
-        return;
-    }
-    if (!isStems2Active())
-        setStems2Active(true, true);
-}
-
-void DeckPlayer::startStems2Stream(std::shared_ptr<juce::AudioFormatReader> reader,
-                                   const juce::File& audioFile, juce::int64 startOrigin44,
-                                   int generation, int abortSeq, bool persistCache)
-{
-    auto shared = analysis;
-    stems2Pool.addJob([this, shared, reader, audioFile, startOrigin44, generation, abortSeq, persistCache]() mutable
-    {
-        PERF_SCOPE(PerfMetricId::TwoStemWorker);
-        auto isCurrent = [&shared, generation, abortSeq, this]()
-        {
-            return shared->alive.load() && shared->generation.load() == generation
-                && abortSeq == s2AbortSeq.load();
-        };
-        if (!isCurrent())
-            return;
-
-        // Motor persistente por deck (init ~0.1 s con la conversión CoreML ya
-        // cacheada) y tocado solo por este worker: el pool de 1 hilo serializa.
-        if (stems2Engine == nullptr)
-            stems2Engine = std::make_unique<TwoStemEngine>();
-        juce::String err;
-        if (!stems2Engine->isInitialised() && !stems2Engine->init(&err))
-        {
-            // Sin motor no hay streaming: se baja el modo para que el botón no
-            // quede encendido sobre un anillo que nadie va a llenar.
-            stems2Engaged.store(false);
-            stems2Active.store(false);
-            stems2Covered.store(false);
-            return;
-        }
-        stems2Engine->reset();
-
-        const double origRate = origFileSampleRate > 0.0 ? origFileSampleRate : 44100.0;
-        const juce::int64 totalSrc = reader->lengthInSamples;
-        constexpr int kFeed = 16384;                // muestras 44.1k por pasada
-        constexpr juce::int64 kAhead44 = 44100 * 8; // ventana de adelanto
-        constexpr int kOutCap = kFeed + TwoStemEngine::latencySamples + 4096;
-
-        std::vector<float> inL((size_t)kFeed), inR((size_t)kFeed);
-        std::vector<float> oVL((size_t)kOutCap), oVR((size_t)kOutCap),
-            oIL((size_t)kOutCap), oIR((size_t)kOutCap);
-        juce::AudioBuffer<float> srcBuf(2, kFeed + 8);
-
-        // Lectura del archivo (rate original) con resample lineal a 44.1 kHz
-        // solo si hace falta. rd = posición fraccional próxima, en muestras.
-        // ratio = muestras de archivo consumidas por muestra de salida a
-        // 44.1 kHz (semántica de GenericInterpolator::process): un archivo de
-        // 48 kHz consume 1.088 muestras por salida. Invertirlo comprime el
-        // stream de stems en el tiempo y detunea toda la pista.
-        const bool resample = std::abs(origRate - 44100.0) > 0.5;
-        const double ratio = origRate / 44100.0;
-        double rd = 0.0;
-        juce::int64 winStart = -1;
-        juce::int64 winLen = 0;
-
-        auto cursor44 = [&]() -> juce::int64
-        {
-            return (juce::int64)(((double)playbackPosSamples.load() / origRate) * 44100.0);
-        };
-
-        juce::int64 lastSeekGen = s2SeekGen.load();
-        // El origen lo fija la carga (0), no playbackPosSamples: leerlo aquí
-        // corre una carrera con play() inmediato y siembra en un punto adelantado.
-        juce::int64 origin44 = startOrigin44;
-        juce::int64 writeEnd44 = origin44;
-        rd = (double)origin44 * (origRate / 44100.0);
-        s2Origin44.store(origin44);
-        s2WriteEnd44.store(writeEnd44);
-
-        // P25 Fase D: escritura de la caché 2-stem. Solo si persistCache == true,
-        // el stream arranca en 0 y no hay seek: en modo efímero (Automix IA)
-        // corre 100 % en RAM sin crear carpetas ni escribir WAVs en disco.
-        const auto cacheDir = persistCache ? StemSeparationService::stems2CacheDirFor(audioFile) : juce::File();
-        auto tmpV = persistCache ? cacheDir.getChildFile("vocals.part.wav") : juce::File();
-        auto tmpI = persistCache ? cacheDir.getChildFile("instrumental.part.wav") : juce::File();
-        juce::WavAudioFormat wavFmt;
-        std::unique_ptr<juce::AudioFormatWriter> wV, wI;
-        bool cacheDone = !persistCache || stems2CacheDone.load();
-        auto killCache = [&]()
-        {
-            if (persistCache && !cacheDone)
-            {
-                wV.reset();
-                wI.reset();
-                tmpV.deleteFile();
-                tmpI.deleteFile();
-            }
-        };
-        if (persistCache && origin44 == 0 && !cacheDone && cacheDir.createDirectory().wasOk())
-        {
-            tmpV.deleteFile();
-            tmpI.deleteFile();
-            wV.reset(wavFmt.createWriterFor(new juce::FileOutputStream(tmpV), 44100.0, 2, 16, {}, 0));
-            wI.reset(wavFmt.createWriterFor(new juce::FileOutputStream(tmpI), 44100.0, 2, 16, {}, 0));
-            if (wV == nullptr || wI == nullptr)
-            {
-                wV.reset();
-                wI.reset();
-            }
-        }
-
-        // F3: energía de voz por bucket, acumulada mientras corre el stream.
-        // Una re-siembra (seek) invalida lo acumulado: ya no es la pista entera.
-        const int vocalPoints = vocalActivityPoints;
-        const juce::int64 totalOut44 = (juce::int64)(((double)totalSrc / origRate) * 44100.0);
-        bool vocalValid = origin44 == 0 && totalOut44 > 0;
-        std::vector<double> vocalSums((size_t)vocalPoints, 0.0);
-        std::vector<juce::int64> vocalCounts((size_t)vocalPoints, 0);
-
-        auto fillFeed = [&]() -> int
-        {
-            if (rd >= (double)(totalSrc - 1))
-                return 0;
-            if (!resample)
-            {
-                // jmin con template explícito instanciaría SIMDRegister<int64> en GCC
-                // (overload de juce_SIMDRegister_Impl.h) y no compila en Linux.
-                const auto toRead = juce::jmin((juce::int64) kFeed, totalSrc - (juce::int64) rd);
-                if (toRead <= 0)
-                    return 0;
-                if (winStart != (juce::int64)rd || winLen < toRead)
-                {
-                    winStart = (juce::int64)rd;
-                    winLen = toRead;
-                    srcBuf.setSize(2, (int)toRead, false, false, false);
-                    if (!reader->read(&srcBuf, 0, (int)toRead, winStart, true, true))
-                    {
-                        srcBuf.clear();
-                        return 0;
-                    }
-                }
-                std::memcpy(inL.data(), srcBuf.getReadPointer(0), sizeof(float) * (size_t)toRead);
-                std::memcpy(inR.data(), srcBuf.getReadPointer(1), sizeof(float) * (size_t)toRead);
-                rd += (double)toRead;
-                return (int)toRead;
-            }
-            int n = 0;
-            while (n < kFeed && rd < (double)(totalSrc - 1))
-            {
-                const juce::int64 i0 = (juce::int64)rd;
-                if (i0 < winStart || i0 + 1 >= winStart + winLen)
-                {
-                    winStart = i0;
-                    winLen = juce::jmin((juce::int64) 65536, totalSrc - (juce::int64) i0);
-                    srcBuf.setSize(2, (int)winLen, false, false, false);
-                    if (!reader->read(&srcBuf, 0, (int)winLen, winStart, true, true))
-                    {
-                        srcBuf.clear();
-                        return 0;
-                    }
-                }
-                const float p = (float)(rd - (double)winStart);
-                const int j0 = (int)p;
-                const float f = p - (float)j0;
-                const float* sl = srcBuf.getReadPointer(0);
-                const float* srr = srcBuf.getReadPointer(1);
-                inL[(size_t)n] = sl[j0] * (1.0f - f) + sl[j0 + 1] * f;
-                inR[(size_t)n] = srr[j0] * (1.0f - f) + srr[j0 + 1] * f;
-                rd += ratio;
-                ++n;
-            }
-            return n;
-        };
-
-        bool flushed = false;
-        while (!stems2Quit.load() && isCurrent())
-        {
-            // Seek fuera de cobertura: reinicia el motor en el destino.
-            if (s2SeekGen.load() != lastSeekGen)
-            {
-                lastSeekGen = s2SeekGen.load();
-                killCache(); // writers secuenciales: una re-siembra invalida la caché
-                vocalValid = false; // F3: la acumulación de voz ya no cubre la pista
-                stems2Engine->reset();
-                flushed = false;
-                winStart = -1;
-                winLen = 0;
-                origin44 = s2SeekTarget44.load();
-                writeEnd44 = origin44;
-                rd = (double)origin44 * (origRate / 44100.0);
-                s2Origin44.store(origin44);
-                s2WriteEnd44.store(writeEnd44);
-            }
-
-            const bool allDone = flushed
-                && writeEnd44 >= (juce::int64)(((double)totalSrc / origRate) * 44100.0);
-            // Caché completa: los writers cubren [0, fin) → renombrar y podar LRU.
-            if (persistCache && allDone && (wV != nullptr || wI != nullptr))
-            {
-                wV.reset();
-                wI.reset();
-                tmpV.moveFileTo(cacheDir.getChildFile("vocals.wav"));
-                tmpI.moveFileTo(cacheDir.getChildFile("instrumental.wav"));
-                StemSeparationService::touchCacheDir(cacheDir);
-                StemSeparationService::enforceCacheLimit(StemSeparationService::kDefaultMaxCacheMB);
-                cacheDone = true;
-                stems2CacheDone.store(true);
-                // F3: la pasada cubrió la pista completa → publicar la
-                // envolvente de voz junto con el cierre de la caché.
-                if (vocalValid)
-                {
-                    auto env = finaliseVocalActivity(vocalSums, vocalCounts);
-                    if (!env.empty())
-                        publishIfCurrent(shared, generation, [this, vocal = std::move(env)]() mutable
-                        {
-                            publishVocalActivity(std::move(vocal));
-                        });
-                }
-            }
-            // El flush se drena siempre (el final de pista puede quedar sin
-            // cubrir si el adelanto supera la ventana); el feed respeta la
-            // ventana de adelanto.
-            if (allDone || (!flushed && writeEnd44 - cursor44() >= kAhead44))
-            {
-                juce::Thread::sleep(25);
-                continue;
-            }
-
-            int n = 0;
-            if (!flushed)
-            {
-                n = fillFeed();
-                if (n <= 0)
-                    flushed = true;
-            }
-
-            int emitted = 0;
-            if (n > 0)
-                emitted = stems2Engine->process(inL.data(), inR.data(), n,
-                                                oVL.data(), oVR.data(), oIL.data(), oIR.data(), kOutCap);
-            else if (flushed)
-                emitted = stems2Engine->flush(oVL.data(), oVR.data(), oIL.data(), oIR.data(), kOutCap);
-
-            if (emitted > 0)
-            {
-                const int ringN = stems2RingSamples;
-                const int idx = (int)(((writeEnd44 - origin44) % ringN + ringN) % ringN);
-                const int first = juce::jmin(emitted, ringN - idx);
-                auto* vL = stems2Ring[0].getWritePointer(0);
-                auto* vR = stems2Ring[0].getWritePointer(1);
-                auto* iL = stems2Ring[1].getWritePointer(0);
-                auto* iR = stems2Ring[1].getWritePointer(1);
-                std::memcpy(vL + idx, oVL.data(), sizeof(float) * (size_t)first);
-                std::memcpy(vR + idx, oVR.data(), sizeof(float) * (size_t)first);
-                std::memcpy(iL + idx, oIL.data(), sizeof(float) * (size_t)first);
-                std::memcpy(iR + idx, oIR.data(), sizeof(float) * (size_t)first);
-                if (first < emitted)
-                {
-                    const int rest = emitted - first;
-                    std::memcpy(vL, oVL.data() + first, sizeof(float) * (size_t)rest);
-                    std::memcpy(vR, oVR.data() + first, sizeof(float) * (size_t)rest);
-                    std::memcpy(iL, oIL.data() + first, sizeof(float) * (size_t)rest);
-                    std::memcpy(iR, oIR.data() + first, sizeof(float) * (size_t)rest);
-                }
-                if (wV != nullptr)
-                {
-                    const float* vc[2] = { oVL.data(), oVR.data() };
-                    wV->writeFromFloatArrays(vc, 2, emitted);
-                }
-                if (wI != nullptr)
-                {
-                    const float* ic[2] = { oIL.data(), oIR.data() };
-                    wI->writeFromFloatArrays(ic, 2, emitted);
-                }
-                if (vocalValid)
-                {
-                    int consumed = 0;
-                    while (consumed < emitted)
-                    {
-                        const juce::int64 pos = writeEnd44 + consumed;
-                        const int bucket = juce::jlimit(0, vocalPoints - 1,
-                            (int)((pos * (juce::int64)vocalPoints) / totalOut44));
-                        const juce::int64 bucketEnd = ((juce::int64)(bucket + 1) * totalOut44) / vocalPoints;
-                        int chunk = (int)juce::jmin((juce::int64)(emitted - consumed), bucketEnd - pos);
-                        if (chunk <= 0)
-                            chunk = emitted - consumed;
-                        const float* vl = oVL.data() + consumed;
-                        const float* vr = oVR.data() + consumed;
-                        double sum = 0.0;
-                        for (int i = 0; i < chunk; ++i)
-                            sum += (double)vl[i] * (double)vl[i] + (double)vr[i] * (double)vr[i];
-                        vocalSums[(size_t)bucket] += sum;
-                        vocalCounts[(size_t)bucket] += 2 * (juce::int64)chunk;
-                        consumed += chunk;
-                    }
-                }
-                if (writeEnd44 - cursor44() > 44100 * 2)
-                    juce::Thread::sleep(12);
-                if (!isCurrent())
-                {
-                    killCache();
-                    return;
-                }
-                writeEnd44 += emitted;
-                s2WriteEnd44.store(writeEnd44); // publicar DESPUÉS de escribir
-            }
-        }
-        killCache();
-    });
+    requestStemsSeparation("pad", true);
 }
 
 void DeckPlayer::setHotCue(int index, double positionSeconds)

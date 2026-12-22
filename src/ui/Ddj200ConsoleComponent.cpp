@@ -1620,7 +1620,10 @@ void Ddj200ConsoleComponent::setupMixer()
                     if (band == 0)      strip.eqHigh.store(0.5f);
                     else if (band == 1) strip.eqMid.store(0.5f);
                     else                strip.eqLow.store(0.5f);
-                    audioEngine.getDeck(ch).setStemEqGain(band, disc::stems::stemEqKnobToGain(val));
+                    auto& deck = audioEngine.getDeck(ch);
+                    deck.setStemEqGain(band, disc::stems::stemEqKnobToGain(val));
+                    if (std::abs(val - 0.5f) > 0.02f)
+                        deck.ensureStemEqControlActive("ddj_stem_eq_knob");
                 }
                 else
                 {
@@ -1638,15 +1641,7 @@ void Ddj200ConsoleComponent::setupMixer()
             if (cfxVocalMode[static_cast<size_t>(ch)])
             {
                 strip.filterKnob.store(0.0f);
-                auto& deck = audioEngine.getDeck(ch);
-                deck.setVocalStemBalance(val);
-                if (std::abs(val) > 0.01f && deck.isLoaded())
-                {
-                    if (deck.isStemsReady())
-                        deck.setStemsActive(true);
-                    else if (deck.isStems2Mode() && !deck.isStems2Active())
-                        deck.setStems2Active(true, true);
-                }
+                audioEngine.getDeck(ch).applyVocalKnobControl(val);
             }
             else
             {
@@ -1674,12 +1669,15 @@ void Ddj200ConsoleComponent::setupMixer()
         addAndMakeVisible(cfxBtn);
 
         auto& sepBadge = eqSepBadges[static_cast<size_t>(ch)];
-        sepBadge.setText("SEP...", juce::dontSendNotification);
+        sepBadge.setText("4S", juce::dontSendNotification);
         sepBadge.setFont(juce::FontOptions(7.5f, juce::Font::bold));
         sepBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(251, 191, 36));
         sepBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(40, 28, 12));
         sepBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(180, 110, 18));
         sepBadge.setJustificationType(juce::Justification::centred);
+        sepBadge.setTooltip(LanguageManager::trUtf8(
+            "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
+            "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));
         addChildComponent(sepBadge);
 
         applyEqStemMode(ch, AudioEngine::getMixerEqStemModeSetting(ch), false);
@@ -1826,8 +1824,9 @@ void Ddj200ConsoleComponent::applyEqStemMode(int ch, bool stemMode, bool userAct
             for (int b = 0; b < 3; ++b)
                 eqKnobs[ch][static_cast<size_t>(b)]->setValueFromEngine(0.5f);
         }
-        if (deck.isLoaded())
-            deck.requestFourStemSeparationAndActivate();
+        deck.setEqStemUiActive(true);
+        if (userAction && deck.isLoaded())
+            deck.requestStemsSeparation("ddj_eq_stem_menu", true);
     }
     else
     {
@@ -1842,6 +1841,7 @@ void Ddj200ConsoleComponent::applyEqStemMode(int ch, bool stemMode, bool userAct
                                stemCol,
                                juce::Colour::fromRGB(42, 48, 62));
         eqSepBadges[static_cast<size_t>(ch)].setVisible(false);
+        deck.setEqStemUiActive(false);
         if (userAction)
         {
             deck.resetStemEqControls();
@@ -1861,6 +1861,7 @@ void Ddj200ConsoleComponent::applyCfxVocalMode(int ch, bool vocalMode, bool user
 
     cfxVocalMode[static_cast<size_t>(ch)] = vocalMode;
     auto& deck = audioEngine.getDeck(ch);
+    deck.setFilterVocalUiActive(vocalMode);
     auto& strip = audioEngine.getMixer().getChannel(ch);
     auto& cfxBtn = cfxModeBtns[static_cast<size_t>(ch)];
     const juce::Colour stemCol = UiPalette::accentBright;
@@ -1879,6 +1880,8 @@ void Ddj200ConsoleComponent::applyCfxVocalMode(int ch, bool vocalMode, bool user
         {
             deck.setVocalStemBalance(0.0f);
             cfxKnobs[ch]->setValueFromEngine(0.0f);
+            if (deck.isLoaded())
+                deck.requestStemsSeparation("ddj_vocal_menu", true);
         }
     }
     else
@@ -2276,37 +2279,46 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
             eqLastTrackFile[static_cast<size_t>(d)] = curFile;
             if (eqStemMode[static_cast<size_t>(d)] && loaded)
             {
+                bool anyMoved = false;
                 for (int b = 0; b < 3; ++b)
-                    deck.setStemEqGain(b, disc::stems::stemEqKnobToGain(eqKnobs[d][static_cast<size_t>(b)]->getValue()));
-                deck.requestFourStemSeparationAndActivate();
+                {
+                    const float kv = eqKnobs[d][static_cast<size_t>(b)]->getValue();
+                    deck.setStemEqGain(b, disc::stems::stemEqKnobToGain(kv));
+                    if (std::abs(kv - 0.5f) > 0.02f)
+                        anyMoved = true;
+                }
+                if (anyMoved)
+                    deck.ensureStemEqControlActive("ddj_stem_eq_track_load");
             }
             if (cfxVocalMode[static_cast<size_t>(d)] && loaded)
-                deck.setVocalStemBalance(cfxKnobs[d]->getValue());
+                deck.applyVocalKnobControl(cfxKnobs[d]->getValue());
         }
 
-        if (eqStemMode[static_cast<size_t>(d)] && loaded && !deck.isStemsReady())
-        {
-            if (d == 0 ? (++eqStemsPollTick >= 30) : (eqStemsPollTick == 0))
-            {
-                if (d == 0)
-                    eqStemsPollTick = 0;
-                if (deck.tryAttachStemsIfReady())
-                    deck.setStemsActive(true);
-            }
-        }
-        else if (d == 0 && !(eqStemMode[1] && other.isLoaded() && !other.isStemsReady()))
-        {
-            eqStemsPollTick = 0;
-        }
-
-        const bool showSep = !aiMixMode && eqStemMode[static_cast<size_t>(d)] && loaded && !deck.isStemsReady();
+        const auto stage = (!aiMixMode && eqStemMode[static_cast<size_t>(d)] && loaded)
+            ? deck.getActiveStemStage()
+            : DeckPlayer::ActiveStemStage::Off;
+        const bool showSep = (stage != DeckPlayer::ActiveStemStage::Off);
         auto& badge = eqSepBadges[static_cast<size_t>(d)];
         if (showSep)
         {
-            const float prog = StemSeparationService::getInstance().getProgressForPath(curFile.getFullPathName());
-            const auto txt = (prog > 0.01f)
-                ? ("SEP " + juce::String((int)std::round(prog * 100.0f)) + "%")
-                : juce::String("SEP...");
+            juce::String txt;
+            if (stage == DeckPlayer::ActiveStemStage::Ready)
+            {
+                txt = "4S";
+                badge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
+                badge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(14, 34, 24));
+                badge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(34, 197, 94));
+            }
+            else
+            {
+                int done4 = 0, tot4 = 0;
+                deck.getFourStemStreamProgress(done4, tot4);
+                const int pct = (tot4 > 0) ? juce::jlimit(12, 99, (int)std::round(100.0 * done4 / tot4)) : 12;
+                txt = juce::String(pct) + "%";
+                badge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(245, 158, 11));
+                badge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(36, 26, 12));
+                badge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(146, 64, 14));
+            }
             if (badge.getText() != txt)
                 badge.setText(txt, juce::dontSendNotification);
         }

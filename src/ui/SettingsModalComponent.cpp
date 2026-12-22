@@ -6,7 +6,6 @@
 #include "../services/SecretStore.h"
 #include "../services/FfmpegLocator.h"
 #include "../services/StemSeparationService.h"
-#include "../services/TwoStemEngine.h"
 #include "../services/LibraryCacheManager.h"
 #include "../services/MixxxPresetCatalog.h"
 #include "../services/MixxxMappingImporter.h"
@@ -52,24 +51,19 @@ namespace
 
     juce::String stemsStatusDescription()
     {
-        const bool four = StemSeparationService::isModelAvailable();
-        const bool two = TwoStemEngine::isModelAvailable();
-        if (four && two)
-            return LanguageManager::trUtf8("Modelos 2-stem y 4-stem instalados. Ambos modos funcionan sin internet. Rápido: voz/instrumental en vivo. Completo: voz, batería, bajo y otros disponibles al terminar el precálculo.",
-                                          "2-stem and 4-stem models installed. Both modes work offline. Fast: live voice/instrumental. Full: vocals, drums, bass and other available after precomputation.");
-
-        juce::String missing;
-        if (!two)
-            missing += LanguageManager::trUtf8("2-stem (Rápido)", "2-stem (Fast)");
-        if (!four)
+        const auto files = StemSeparationService::getModelFilesStatus();
+        juce::String statusLine;
+        for (size_t i = 0; i < files.size(); ++i)
         {
-            if (missing.isNotEmpty())
-                missing += LanguageManager::trUtf8(" y ", " and ");
-            missing += LanguageManager::trUtf8("4-stem (Completo)", "4-stem (Full)");
+            if (i > 0)
+                statusLine += " · ";
+            statusLine += juce::String(files[i].stemName) + ": "
+                        + (files[i].present ? "OK" : LanguageManager::trUtf8("Faltante", "Missing"));
         }
-        return LanguageManager::trUtf8("Modelos faltantes: ", "Missing models: ") + missing
-            + LanguageManager::trUtf8(". Los instaladores oficiales incluyen ambos; usá los botones de abajo para recuperarlos.",
-                                      ". Official installers include both; use the buttons below to recover them.");
+        const juce::String noteLine = LanguageManager::trUtf8(
+            "Procesamiento 100 % en RAM · No guarda copias en disco",
+            "100% in-RAM processing · Saves zero audio copies on disk");
+        return statusLine + "\n" + noteLine;
     }
 
     // F6: default global de Magic Cues en settings.json (merge con el resto).
@@ -632,134 +626,24 @@ void SettingsModalComponent::setupGeneralTab()
     stemsSectionLabel.setColour(juce::Label::textColourId, UiPalette::accentBright);
     bodyContent.addChildComponent(stemsSectionLabel);
 
-    {
-        stemsStatusDescLabel.setText(stemsStatusDescription(), juce::dontSendNotification);
-    }
+    stemsStatusDescLabel.setText(stemsStatusDescription(), juce::dontSendNotification);
     stemsStatusDescLabel.setFont(juce::FontOptions(UiType::caption, juce::Font::plain));
     stemsStatusDescLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(150, 155, 170));
     bodyContent.addChildComponent(stemsStatusDescLabel);
 
-    // P77: descarga del modelo 4-stem (htdemucs) si esta build no lo incluye.
-    stemsDownloadBtn.setText(LanguageManager::trUtf8("Descargar modelo 4-stem (171 MB)", "Download 4-stem model (171 MB)"));
+    stemsDownloadBtn.setText(LanguageManager::trUtf8("Descargar modelos 4-stem (79 MB)", "Download 4-stem models (79 MB)"));
+    stemsDownloadBtn.setTooltip(LanguageManager::trUtf8(
+        "Descarga los 4 modelos Spleeter 4-stems (.wide.fp16.onnx, ~79 MB)",
+        "Downloads the 4 Spleeter 4-stems ONNX models (.wide.fp16.onnx, ~79 MB)"));
     stemsDownloadBtn.setFontSize(UiType::caption);
     stemsDownloadBtn.setCornerRadius(3.0f);
     stemsDownloadBtn.setCustomColours(juce::Colour::fromRGB(26, 28, 36),
                                       juce::Colour::fromRGB(140, 145, 160),
                                       juce::Colour::fromRGB(200, 205, 220),
                                       juce::Colour::fromRGB(40, 44, 58));
-    stemsDownloadBtn.onClick = [this]() { startStemsModelDownload(StemsModel::fourStem); };
+    stemsDownloadBtn.onClick = [this]() { startStemsModelDownload(); };
     stemsDownloadBtn.setVisible(!StemSeparationService::isModelAvailable());
     bodyContent.addChildComponent(stemsDownloadBtn);
-
-    stems2DownloadBtn.setText(LanguageManager::trUtf8("Descargar modelo 2-stem (33 MB)", "Download 2-stem model (33 MB)"));
-    stems2DownloadBtn.setFontSize(UiType::caption);
-    stems2DownloadBtn.setCornerRadius(3.0f);
-    stems2DownloadBtn.setCustomColours(juce::Colour::fromRGB(26, 28, 36),
-                                       juce::Colour::fromRGB(140, 145, 160),
-                                       juce::Colour::fromRGB(200, 205, 220),
-                                       juce::Colour::fromRGB(40, 44, 58));
-    stems2DownloadBtn.onClick = [this]() { startStemsModelDownload(StemsModel::twoStem); };
-    stems2DownloadBtn.setVisible(!TwoStemEngine::isModelAvailable());
-    bodyContent.addChildComponent(stems2DownloadBtn);
-
-    // P25 Fase D: selector de modo de stems (Rápido = 2-stem en vivo, default).
-    stemsModeLabel.setText(LanguageManager::trUtf8("Modo de Stems:", "Stems Mode:"), juce::dontSendNotification);
-    stemsModeLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
-    stemsModeLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(160, 165, 180));
-    bodyContent.addChildComponent(stemsModeLabel);
-
-    stemsModeCombo.addItem(LanguageManager::trUtf8("Rápido — 2 stems en vivo (voz/instrumental)", "Fast — 2 live stems (voice/instrumental)"), 1);
-    stemsModeCombo.addItem(LanguageManager::trUtf8("Completo — 4 stems precalculados", "Full — 4 precomputed stems"), 2);
-    stemsModeCombo.setSelectedId(audioEngine.getDeck(0).isStemsPrecompute4() ? 2 : 1,
-                                 juce::dontSendNotification);
-    stemsModeCombo.onChange = [this]() {
-        const bool precompute4 = (stemsModeCombo.getSelectedId() == 2);
-        if (precompute4 && !StemSeparationService::isModelAvailable())
-        {
-            juce::AlertWindow::showOkCancelBox(
-                juce::MessageBoxIconType::QuestionIcon,
-                LanguageManager::trUtf8("Descargar modelo 4-stem", "Download 4-stem model"),
-                LanguageManager::trUtf8("El modo Completo necesita descargar el modelo 4-stem htdemucs (171 MB). ¿Descargar ahora?",
-                                        "Full mode requires downloading the 4-stem htdemucs model (171 MB). Download now?"),
-                LanguageManager::trUtf8("Descargar", "Download"),
-                LanguageManager::trUtf8("Cancelar", "Cancel"),
-                this,
-                juce::ModalCallbackFunction::create(
-                    [safe = juce::Component::SafePointer<SettingsModalComponent>(this)](int result)
-                    {
-                        if (safe == nullptr)
-                            return;
-                        if (result == 1)
-                        {
-                            safe->audioEngine.getDeck(0).setStemsPrecompute4(true);
-                            safe->audioEngine.getDeck(1).setStemsPrecompute4(true);
-                            safe->audioEngine.getPreviewDeck().setStemsPrecompute4(true);
-                            DeckPlayer::saveStemsModeDefault(true);
-                            safe->startStemsModelDownload(StemsModel::fourStem);
-                        }
-                        else
-                        {
-                            safe->stemsModeCombo.setSelectedId(1, juce::dontSendNotification);
-                        }
-                    }));
-            return;
-        }
-        audioEngine.getDeck(0).setStemsPrecompute4(precompute4);
-        audioEngine.getDeck(1).setStemsPrecompute4(precompute4);
-        // El preview deck tiene su propio átomo (lee el default solo en el ctor);
-        // sin esto queda en modo viejo hasta reiniciar la app.
-        audioEngine.getPreviewDeck().setStemsPrecompute4(precompute4);
-        DeckPlayer::saveStemsModeDefault(precompute4);
-    };
-    bodyContent.addChildComponent(stemsModeCombo);
-
-    // P26: precálculo en lote de toda la biblioteca indexada (4 stems).
-    stemsPrecalcBtn.setText(LanguageManager::trUtf8("Precalcular biblioteca (4 stems)", "Precompute library (4 stems)"));
-    stemsPrecalcBtn.setTooltip(LanguageManager::trUtf8("Separa todas las pistas de la biblioteca en 4 stems (demora)", "Split the whole library into 4 stems (takes a while)"));
-    stemsPrecalcBtn.setFontSize(UiType::caption);
-    stemsPrecalcBtn.setCornerRadius(3.0f);
-    stemsPrecalcBtn.setCustomColours(juce::Colour::fromRGB(26, 28, 36),
-                                     juce::Colour::fromRGB(140, 145, 160),
-                                     juce::Colour::fromRGB(200, 205, 220),
-                                     juce::Colour::fromRGB(40, 44, 58));
-    stemsPrecalcBtn.onClick = [this]() {
-        auto tracks = LibraryCacheManager::getInstance().getCachedTracks();
-        stemsPrecalcBtn.setEnabled(false);
-        stemsPrecalcBtn.setText(LanguageManager::trUtf8("Encolando...", "Enqueuing..."));
-        StemSeparationService::getInstance().enqueueBatchAsync(tracks, [this](int enqueued) {
-            stemsPrecalcBtn.setEnabled(true);
-            updateStemsPrecalcButton();
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::InfoIcon,
-                juce::String::fromUTF8("Separación de stems"),
-                enqueued > 0
-                    ? juce::String::fromUTF8("Encoladas para separar 4 stems: ") + juce::String(enqueued)
-                                          + juce::String::fromUTF8("\nLa separación corre en segundo plano (una pista por vez).")
-                    : juce::String::fromUTF8("No hay pistas pendientes: toda la biblioteca ya está separada, en cola o supera el límite de 15 minutos."));
-        });
-    };
-    updateStemsPrecalcButton();
-    bodyContent.addChildComponent(stemsPrecalcBtn);
-
-    stemsClearCacheBtn.setText(LanguageManager::trUtf8("Limpiar caché de Stems", "Clear Stems cache"));
-    stemsClearCacheBtn.setTooltip(LanguageManager::trUtf8(
-        "Elimina los archivos WAV de stems en caché local (límite LRU 1 GB)",
-        "Removes locally cached stem WAV files (1 GB LRU limit)"));
-    stemsClearCacheBtn.setFontSize(UiType::caption);
-    stemsClearCacheBtn.setCornerRadius(3.0f);
-    stemsClearCacheBtn.setCustomColours(juce::Colour::fromRGB(26, 28, 36),
-                                        juce::Colour::fromRGB(140, 145, 160),
-                                        UiPalette::accentBright,
-                                        juce::Colour::fromRGB(40, 44, 58));
-    stemsClearCacheBtn.onClick = [this]() {
-        StemSeparationService::clearAllStemsCache();
-        updateStemsPrecalcButton();
-        juce::AlertWindow::showMessageBoxAsync(
-            juce::MessageBoxIconType::InfoIcon,
-            LanguageManager::trUtf8("Caché de Stems", "Stems Cache"),
-            LanguageManager::trUtf8("Caché local de Stems limpiada.", "Local Stems cache cleared."));
-    };
-    bodyContent.addChildComponent(stemsClearCacheBtn);
 
     // Section 4: Descargas de YouTube y Archivos Locales
     downloadsSectionLabel.setText(juce::String::fromUTF8("Descargas de YouTube y Archivos Locales"), juce::dontSendNotification);
@@ -898,81 +782,58 @@ void SettingsModalComponent::updateRecordingFolderUI()
     recFolderEditor.setCaretPosition(recFolderEditor.getText().length());
 }
 
-void SettingsModalComponent::updateStemsPrecalcButton()
+void SettingsModalComponent::startStemsModelDownload()
 {
-    const int pending = StemSeparationService::getInstance().getQueueCount();
-    if (pending > 0)
-    {
-        stemsPrecalcBtn.setEnabled(false);
-        stemsPrecalcBtn.setText(LanguageManager::trUtf8("En cola: ", "In queue: ")
-                                + juce::String(pending) + " " + LanguageManager::trUtf8("pistas", "tracks"));
-    }
-    else
-    {
-        stemsPrecalcBtn.setEnabled(true);
-        stemsPrecalcBtn.setText(LanguageManager::trUtf8("Precalcular biblioteca (4 stems)", "Precompute library (4 stems)"));
-    }
-}
-
-void SettingsModalComponent::startStemsModelDownload(StemsModel which)
-{
-    const bool four = (which == StemsModel::fourStem);
-    auto& btn = four ? stemsDownloadBtn : stems2DownloadBtn;
-    const juce::String idle = four
-        ? LanguageManager::trUtf8("Descargar modelo 4-stem (171 MB)", "Download 4-stem model (171 MB)")
-        : LanguageManager::trUtf8("Descargar modelo 2-stem (33 MB)", "Download 2-stem model (33 MB)");
-    if (!btn.isEnabled())
+    if (!stemsDownloadBtn.isEnabled())
         return;
 
-    btn.setEnabled(false);
-    btn.setText(LanguageManager::trUtf8("Descargando modelo...", "Downloading model..."));
-    const juce::String busy = four
-        ? LanguageManager::trUtf8("Descargando el modelo 4-stem (171 MB)… puede tardar unos minutos.",
-                                  "Downloading the 4-stem model (171 MB)… this can take a few minutes.")
-        : LanguageManager::trUtf8("Descargando el modelo 2-stem (33 MB)…",
-                                  "Downloading the 2-stem model (33 MB)…");
-    stemsStatusDescLabel.setText(busy, juce::dontSendNotification);
+    const juce::String idle = LanguageManager::trUtf8("Descargar modelos 4-stem (79 MB)", "Download 4-stem models (79 MB)");
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::QuestionIcon,
+        LanguageManager::trUtf8("Descargar modelos Spleeter 4-stems", "Download Spleeter 4-stems models"),
+        LanguageManager::trUtf8("¿Descargar los modelos Spleeter 4-stems faltantes (~79 MB en total)?",
+                                "Download missing Spleeter 4-stems ONNX models (~79 MB total)?"),
+        LanguageManager::trUtf8("Descargar", "Download"),
+        LanguageManager::trUtf8("Cancelar", "Cancel"),
+        this,
+        juce::ModalCallbackFunction::create(
+            [safe = juce::Component::SafePointer<SettingsModalComponent>(this), idle](int result)
+            {
+                if (safe == nullptr || result != 1 || !safe->stemsDownloadBtn.isEnabled())
+                    return;
 
-    const juce::String url = four
-        ? "https://github.com/axel-molina/DiscNativePro/releases/download/models-v1/htdemucs_fp32.onnx"
-        : "https://github.com/axel-molina/DiscNativePro/releases/download/models-v1/uvr_mdxnet_voc_ft_fp16.onnx";
-    const char* const fileName = four ? "htdemucs_fp32.onnx" : "uvr_mdxnet_voc_ft_fp16.onnx";
-    const juce::int64 expectedBytes = four ? 171373582 : 33400054;
+                safe->stemsDownloadBtn.setEnabled(false);
+                safe->stemsDownloadBtn.setText(LanguageManager::trUtf8("Descargando 0 %", "Downloading 0 %"));
 
-    const juce::String progressPrefixEs = four ? "Descargando 4-stem... " : "Descargando 2-stem... ";
-    const juce::String progressPrefixEn = four ? "Downloading 4-stem... " : "Downloading 2-stem... ";
-
-    StemSeparationService::downloadModelIfMissingAsync(url, fileName, expectedBytes,
-        [safe = juce::Component::SafePointer<SettingsModalComponent>(this), four, idle](bool ok, const juce::String& err)
-    {
-        if (safe == nullptr)
-            return;
-        auto& b = four ? safe->stemsDownloadBtn : safe->stems2DownloadBtn;
-        b.setEnabled(true);
-        safe->stemsStatusDescLabel.setText(stemsStatusDescription(), juce::dontSendNotification);
-        if (ok)
-        {
-            b.setVisible(false);
-        }
-        else
-        {
-            b.setText(idle);
-            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                                                   juce::String::fromUTF8("Descarga del modelo"),
-                                                   LanguageManager::trUtf8("No se pudo descargar: ", "Download failed: ") + err);
-        }
-    },
-        [safe = juce::Component::SafePointer<SettingsModalComponent>(this), four, progressPrefixEs, progressPrefixEn](float frac)
-    {
-        if (safe == nullptr)
-            return;
-        const int pct = juce::jlimit(0, 100, (int)std::round(frac * 100.0f));
-        const auto txt = LanguageManager::trUtf8(progressPrefixEs.toRawUTF8(), progressPrefixEn.toRawUTF8())
-                       + juce::String(pct) + " %";
-        auto& b = four ? safe->stemsDownloadBtn : safe->stems2DownloadBtn;
-        b.setText(txt);
-        safe->stemsStatusDescLabel.setText(txt, juce::dontSendNotification);
-    });
+                StemSeparationService::downloadMissingModelsAsync(
+                    [safe, idle](bool ok, const juce::String& err)
+                    {
+                        if (safe == nullptr)
+                            return;
+                        safe->stemsDownloadBtn.setEnabled(true);
+                        safe->stemsStatusDescLabel.setText(stemsStatusDescription(), juce::dontSendNotification);
+                        if (ok)
+                        {
+                            safe->stemsDownloadBtn.setVisible(false);
+                        }
+                        else
+                        {
+                            safe->stemsDownloadBtn.setText(idle);
+                            juce::AlertWindow::showMessageBoxAsync(
+                                juce::MessageBoxIconType::WarningIcon,
+                                LanguageManager::trUtf8("Descarga de modelos Stems", "Stems Model Download"),
+                                LanguageManager::trUtf8("No se pudo descargar: ", "Download failed: ") + err);
+                        }
+                    },
+                    [safe](float frac)
+                    {
+                        if (safe == nullptr)
+                            return;
+                        const int pct = juce::jlimit(0, 100, (int) std::round(frac * 100.0f));
+                        safe->stemsDownloadBtn.setText(
+                            LanguageManager::trUtf8("Descargando modelos... ", "Downloading models... ") + juce::String(pct) + " %");
+                    });
+            }));
 }
 
 void SettingsModalComponent::updateDownloadsFolderUI()
@@ -1091,26 +952,14 @@ void SettingsModalComponent::refreshLanguage()
     downloadsResetBtn.setText(LanguageManager::trUtf8("Por defecto", "Default"));
     clearYoutubeCacheBtn.setText(LanguageManager::trUtf8("Limpiar caché de YouTube", "Clear YouTube cache"));
 
-    // Bloque Stems (P38: faltaba la re-traducción en caliente)
+    // Bloque Stems (Spleeter 4S ONNX en RAM)
     stemsSectionLabel.setText(LanguageManager::trUtf8("Stems (Separación de Pistas)", "Stems (Track Separation)"), juce::dontSendNotification);
     stemsStatusDescLabel.setText(stemsStatusDescription(), juce::dontSendNotification);
-    stemsModeLabel.setText(LanguageManager::trUtf8("Modo de Stems:", "Stems Mode:"), juce::dontSendNotification);
-    stemsDownloadBtn.setText(LanguageManager::trUtf8("Descargar modelo 4-stem (171 MB)", "Download 4-stem model (171 MB)"));
+    stemsDownloadBtn.setText(LanguageManager::trUtf8("Descargar modelos 4-stem (79 MB)", "Download 4-stem models (79 MB)"));
+    stemsDownloadBtn.setTooltip(LanguageManager::trUtf8(
+        "Descarga los 4 modelos Spleeter 4-stems (.wide.fp16.onnx, ~79 MB)",
+        "Downloads the 4 Spleeter 4-stems ONNX models (.wide.fp16.onnx, ~79 MB)"));
     stemsDownloadBtn.setVisible(!StemSeparationService::isModelAvailable());
-    stems2DownloadBtn.setText(LanguageManager::trUtf8("Descargar modelo 2-stem (33 MB)", "Download 2-stem model (33 MB)"));
-    stems2DownloadBtn.setVisible(!TwoStemEngine::isModelAvailable());
-    {
-        const int curStemsMode = stemsModeCombo.getSelectedId();
-        stemsModeCombo.clear(juce::dontSendNotification);
-        stemsModeCombo.addItem(LanguageManager::trUtf8("Rápido — 2 stems en vivo (voz/instrumental)", "Fast — 2 live stems (voice/instrumental)"), 1);
-        stemsModeCombo.addItem(LanguageManager::trUtf8("Completo — 4 stems precalculados", "Full — 4 precomputed stems"), 2);
-        stemsModeCombo.setSelectedId(curStemsMode > 0 ? curStemsMode : 1, juce::dontSendNotification);
-    }
-    updateStemsPrecalcButton();
-    stemsClearCacheBtn.setText(LanguageManager::trUtf8("Limpiar caché de Stems", "Clear Stems cache"));
-    stemsClearCacheBtn.setTooltip(LanguageManager::trUtf8(
-        "Elimina los archivos WAV de stems en caché local (límite LRU 1 GB)",
-        "Removes locally cached stem WAV files (1 GB LRU limit)"));
 
     // La versión nunca se hardcodea: se lee de la fuente runtime única
     // (UpdateService::getCurrentVersion -> JUCEApplication::getApplicationVersion,
@@ -2543,11 +2392,7 @@ void SettingsModalComponent::setupSearchIndex()
     add(0, "Punto de mezcla Auto-DJ (mitad del tema / completo)", "Auto-DJ mix point (mid-track / full)", &automixMixPointCombo);
     add(0, "Tasa de refresco de formas de onda", "Waveform refresh rate", &waveformFpsCombo);
     add(0, "Carpeta de grabaciones de sesión", "Session recordings folder", &recFolderEditor);
-    add(0, "Modo de stems (separación de pistas)", "Stems mode (track separation)", &stemsModeCombo);
-    add(0, "Precalcular biblioteca en stems", "Precompute library stems", &stemsPrecalcBtn);
-    add(0, "Limpiar caché de Stems", "Clear Stems cache", &stemsClearCacheBtn);
-    add(0, "Descargar modelo 4-stem", "Download 4-stem model", &stemsDownloadBtn);
-    add(0, "Descargar modelo 2-stem", "Download 2-stem model", &stems2DownloadBtn);
+    add(0, "Descargar modelos Spleeter 4-stem", "Download Spleeter 4-stem models", &stemsDownloadBtn);
     add(0, "Carpeta de descargas de YouTube", "YouTube downloads folder", &downloadsFolderEditor);
     add(0, "Guardar descargas en disco", "Save downloads to disk", &saveDownloadsToggle);
     add(0, "Limpiar caché de YouTube", "Clear YouTube cache", &clearYoutubeCacheBtn);
@@ -3539,12 +3384,7 @@ void SettingsModalComponent::updateTabVisibility()
 
     stemsSectionLabel.setVisible(isGeneral);
     stemsStatusDescLabel.setVisible(isGeneral);
-    stemsModeLabel.setVisible(isGeneral);
-    stemsModeCombo.setVisible(isGeneral);
-    stemsPrecalcBtn.setVisible(isGeneral);
-    stemsClearCacheBtn.setVisible(isGeneral);
     stemsDownloadBtn.setVisible(isGeneral && !StemSeparationService::isModelAvailable());
-    stems2DownloadBtn.setVisible(isGeneral && !TwoStemEngine::isModelAvailable());
 
     downloadsSectionLabel.setVisible(isGeneral);
     saveDownloadsToggle.setVisible(isGeneral);
@@ -3562,7 +3402,7 @@ void SettingsModalComponent::updateTabVisibility()
     {
         updateRecordingFolderUI();
         updateDownloadsFolderUI();
-        updateStemsPrecalcButton();
+        stemsStatusDescLabel.setText(stemsStatusDescription(), juce::dontSendNotification);
     }
 
     // Devices component (Tab 1)
@@ -4207,28 +4047,15 @@ void SettingsModalComponent::resized()
         recFolderEditor.setBounds(recRow);
         gArea.removeFromTop(12);
 
-        // Section 3b: Stems (estado del motor de separación)
+        // Section 3b: Stems (Spleeter 4-Stems ONNX 100 % en RAM)
         stemsSectionLabel.setBounds(gArea.removeFromTop(18));
         gArea.removeFromTop(4);
-        stemsStatusDescLabel.setBounds(gArea.removeFromTop(46));
-        gArea.removeFromTop(4);
-        auto stemsDlRow = gArea.removeFromTop(24);
-        stemsDownloadBtn.setBounds(stemsDlRow.removeFromLeft(230));
-        stemsDlRow.removeFromLeft(6);
-        stems2DownloadBtn.setBounds(stemsDlRow.removeFromLeft(224));
-        gArea.removeFromTop(6);
-
-        auto stemsModeRow = gArea.removeFromTop(24);
-        stemsModeRow.removeFromRight(8);
-        // 370 px = ancho medido de "Rápido — 2 stems en vivo (voz/instrumental)" con Sora 15 px
-        // (333 px) + flecha. Con 280 px el texto iba comprimido al 0.77.
-        stemsModeCombo.setBounds(stemsModeRow.removeFromRight(370));
-        stemsModeLabel.setBounds(stemsModeRow);
-        gArea.removeFromTop(6);
-        auto stemsBtnsRow = gArea.removeFromTop(24);
-        stemsPrecalcBtn.setBounds(stemsBtnsRow.removeFromLeft(230));
-        stemsBtnsRow.removeFromLeft(8);
-        stemsClearCacheBtn.setBounds(stemsBtnsRow.removeFromLeft(200));
+        stemsStatusDescLabel.setBounds(gArea.removeFromTop(40));
+        if (stemsDownloadBtn.isVisible())
+        {
+            gArea.removeFromTop(4);
+            stemsDownloadBtn.setBounds(gArea.removeFromTop(24).removeFromLeft(260));
+        }
         gArea.removeFromTop(12);
 
         // Section 4: Descargas de YouTube y Archivos Locales

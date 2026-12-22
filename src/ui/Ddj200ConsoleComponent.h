@@ -137,7 +137,6 @@ private:
     std::array<bool, 2> eqStemMode { false, false };
     std::array<bool, 2> cfxVocalMode { false, false };
     std::array<juce::File, 2> eqLastTrackFile;
-    int eqStemsPollTick { 0 };
     std::unique_ptr<KnobWidget> masterVolKnob;
     std::unique_ptr<KnobWidget> phonesVolKnob;
     std::unique_ptr<VerticalFaderWidget> channelFaders[2];

@@ -1,3 +1,38 @@
+## Reescritura del Subsistema de Stems con Spleeter 4-Stems ONNX (CPU Puro, 100 % en RAM / Cero Caché en Disco)
+
+### Arquitectura y cambios implementados
+- **[SpleeterStemEngine.h](file:///d:/Nacho%20DEV/DJ/src/services/SpleeterStemEngine.h)**, **[SpleeterStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/SpleeterStemEngine.cpp)** y **[tools/stems_probe/main.cpp](file:///d:/Nacho%20DEV/DJ/tools/stems_probe/main.cpp)**:
+  - Motor único Spleeter 4-Stems sobre ONNX Runtime en **CPU puro** (`ORT_ENABLE_ALL`, `DisableCpuMemArena()`, 4–6 hilos, cero DirectML, cero escritura en disco) usando los modelos `Best-Practice/spleeter-4stems-onnx` (`{vocals,drums,bass,other}.wide.fp16.onnx`, ~78.7 MB en `models/spleeter4/`).
+  - Pipeline exacto STFT (`N_FFT=4096`, `HOP=1024`, ventana Hann periódica, `PAD=3072`, `T=512` frames por split ≈ `11.89 s`), máscara ratio suave sobre los 4 stems con extensión `average` e iSTFT a `44100 Hz` estéreo.
+- **Eliminación completa del stack heredado**:
+  - Eliminados `TwoStemEngine.{h,cpp}`, `OnnxStemEngine.{h,cpp}`, `StemCacheHelpers.h`, `SharedTwoStemSession`, DirectML/fallback, modos `HYB`/`2S`/`SEP...`, `origin44`/`tail+head`, escritura FLAC/WAV de caché, poda LRU y claves `stems.backend`/`stems.maxCacheMb`/`stemsMode`/`automix.useVocalStems` (ignoradas sin error si ya existen en `settings.json`).
+- **[StemSeparationService.h](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.h)** y **[StemSeparationService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.cpp)**:
+  - Trabajador único que atiende `RamJobRequest` prioritariamente desde el split del cursor del deck activo, libera las 4 sesiones ONNX tras `30 s` de inactividad (`releaseSessions()`), expone `downloadMissingModelsAsync()` y limpia carpetas heredadas obsoletas (`stems/`, `stems2/`, `stems_spleeter/`).
+- **[DeckPlayer.h](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.h)**, **[DeckPlayer.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.cpp)**, **[AudioEngine.h](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.h)**, **[AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp)** y **[AutomixTransitionEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AutomixTransitionEngine.cpp)**:
+  - Almacenamiento efímero `Int16StereoStem[4]` en RAM (`<= 900 s` por pista), nunca auto-iniciado al cargar pista o escanear carpetas (`loadFile()`/`unloadFile()` abortan e inmediatamente liberan memoria).
+  - Ruta RT-safe única en `getNextAudioBlock()` a `44100.0` Hz (compatible con salida `48000 Hz`), con crossover complementario de 3 vías (`disc::stems::ComplementaryDrumCrossover` a `180 Hz`/`3500 Hz`), `LinearSmoothedValue<float>` (`15–20 ms`), mutes MIDI/pads (`VOC/DRM/BAS/OTH`) y crossfade `stemsMixSmoother` (`15 ms`). Automix nunca inicia separaciones en frío.
+- **UI, Telemetría y Empaquetado**:
+  - Selectores `▼` en **[ChannelStripComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ChannelStripComponent.cpp)** y **[Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp)** con badge limpio (`apagado` / `12%..99%` / `4S`), fila unificada en **[DeckComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.cpp)**, fila única `Worker Spleeter 4S` + `RAM Stems 4S` en **[PerfMonitorComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.cpp)**, estado individual de los 4 `.onnx` + nota *"Procesamiento 100 % en RAM · No guarda copias en disco"* en **[SettingsModalComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/SettingsModalComponent.cpp)**, y empaquetado de `models/spleeter4/*.wide.fp16.onnx` (excluyendo `stems_probe`) en **[CMakeLists.txt](file:///d:/Nacho%20DEV/DJ/CMakeLists.txt)**, **[build-windows.yml](file:///d:/Nacho%20DEV/DJ/.github/workflows/build-windows.yml)**, **[release.yml](file:///d:/Nacho%20DEV/DJ/.github/workflows/release.yml)**, **[installer.iss](file:///d:/Nacho%20DEV/DJ/installer/windows/installer.iss)** e **[build-appimage.sh](file:///d:/Nacho%20DEV/DJ/installer/linux/build-appimage.sh)**.
+
+### Métricas reales medidas (`stems_probe.exe` + `DiscNativePro.exe --diag-stems` sobre MP3 real `181.86 s`)
+- **Invariante STFT/iSTFT (`float32`)**: **`-139.313 dB`** (requisito `< -110 dB`).
+
+| Variante (`Best-Practice/spleeter-4stems-onnx`) | Peso total (4 archivos) | `initMs` | Split 1 (`11.89 s`) | Promedio split | Tiempo total (`181.86 s`) | Velocidad | Pico RAM (RSS) | Invariante `sum - mix` | RMS (`vocals / drums / bass / other`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`wide.fp16.onnx` (seleccionada)** | `78.7 MB` | `390.6–390.8 ms` | `749.1–787.8 ms` | `580.8–622.8 ms` | `9.60–10.26 s` | **`17.72–18.95x`** | `580.6–581.4 MB` | `-138.48 dB` | `0.04220 / 0.02595 / 0.02698 / 0.03235` |
+| **`wide.onnx` (FP32)** | `157.3 MB` | `352.2 ms` | `780.9 ms` | `606.1 ms` | `9.98 s` | `18.22x` | `580.2 MB` | `-138.47 dB` | `0.04220 / 0.02594 / 0.02697 / 0.03235` |
+
+- **E2E `DeckPlayer` @ `48000 Hz` (`--diag-stems`, `1` y `2` decks simultáneos)**:
+  - **1 deck activo**: primera respuesta cubierta al cursor en **`1448.0 ms`** (`1.45 s`), contraste `VOCALS=-1.0` (`rms=0.02240`) vs `+1.0` (`rms=0.05350`), RAM de buffers `122.5 MB`, proceso total `RSS_1deck = 452.2 MB`.
+  - **2 decks simultáneos en RAM**: buffers `245.0 MB` (`2 × 122.5 MB`), proceso total **`RSS_2decks = 578.4 MB`**, y `freedBytesRemaining = 0` tras `unloadFile()`.
+  - **Disco**: **0 MB** en caché de stems (`%APPDATA%\DiscNativePro\` solo contiene `bin`, `models`, `Thumbnails`, `WebView2Profile`).
+
+### Verificación
+- **Compilación Release (`DiscNativePro`, `autodj_test`, `stems_probe`)**: **0 errores, 0 warnings** en los archivos tocados.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (incluye invariante `< -110 dB`, `DeckPlayer` @ `48000 Hz`, contraste `VOCALS`/`KICK`, barridos sin clics, liberación `stemRamBytes == 0` y 0 archivos de stems en disco).
+- **Empaquetado Windows**: validada la presencia de `onnxruntime.dll`, `onnxruntime_providers_shared.dll` y los 4 `.wide.fp16.onnx`.
+
+
 ## Ondas de Alta Definición (1 px) + Modo de Color RGB Mezclado (estilo VirtualDJ)
 
 ### Cambios implementados
@@ -172,3 +207,124 @@
 ### Corrección
 - Añadido en [build-windows.yml](file:///d:/Nacho%20DEV/DJ/.github/workflows/build-windows.yml) el paso `Fetch and verify both bundled stem models` (con verificación exacta de tamaño y SHA256), la bandera `-DDISCNATIVEPRO_REQUIRE_STEM_MODELS=ON` en CMake, la copia/validación de `dist\models\*.onnx` y su inclusión en el guard `$required` antes de crear `DiscNativePro-Windows-x64.zip`.
 - Verificados compilación Release (`0` errores), `autodj_test.exe` (`ALL AUTODJ & PORTABLE CACHE TESTS PASSED`) y relanzamiento de `DiscNativePro.exe`.
+
+
+## Diagnóstico Real y Fix End-to-End de Stems (Perilla VOCALS + Eliminación de Picos de 2.45–5.1 GB RAM)
+
+### Causa raíz identificada
+1. **Cuelgue y consumo de 2.45–5.1 GB RAM (`OnnxStemEngine` y `TwoStemEngine`):**
+   - ONNX Runtime mantenía activo por defecto `CpuMemArena`, acumulando hasta **2,661.7 MB** en 2-stem CPU y **5,102.4 MB** en 4-stem (`htdemucs_fp32.onnx`) durante los primeros chunks STFT/Transformer sin devolver memoria al SO.
+   - Con `DisableCpuMemArena()` activado en ambos motores, el consumo en CPU cae ~10×: **267.9 MB** (2-stem) y **451.4 MB** (4-stem).
+   - Además, en `PerfMonitorComponent`, la cola de Stems sumaba doblemente `getQueueCount() + isProcessingAny()` (`Stems=2` para 1 pista), y `ScopedPerfTimer` ignoraba workers iniciados antes de abrir la ventana `PERF` (mostrando `0.00 ms / En espera`).
+2. **Perilla `VOCALS` sin separación en vivo:**
+   - `TwoStemEngine::init()` en Windows omitía `SetSessionExecutionMode(ORT_SEQUENTIAL)` + `DisableMemPattern()` al habilitar DirectML, demorando **10.6 s** en compilar el grafo mientras `startStems2FromCursor()` fijaba el origen detrás del cursor de reproducción (el cursor adelantaba al worker antes de emitir el chunk 0, dejando `covered == false`).
+   - En modo `Completo` (`stemsPrecompute4 == true`), `stems2Capable()` bloqueaba `isStems2Mode()`, impidiendo arrancar el streaming 2-stem desde la perilla `VOCALS`.
+
+### Cambios aplicados
+- **3 etapas de fallback DirectML → CPU + `DisableCpuMemArena()`** ([TwoStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/TwoStemEngine.cpp), [OnnxStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/OnnxStemEngine.cpp)):
+  - Verificación real en `AppendExecutionProvider_DML` → `CreateSession` → primer `Run()` de calentamiento, con log persistente en `%APPDATA%\DiscNativePro\stems_diag.log`.
+  - `htdemucs_fp32.onnx` (4-stem) opera por defecto en **CPU optimizado** (`clamp(hw/2, 2, 6)` hilos + `DisableCpuMemArena`) y libera la sesión tras **30 s** de inactividad ([StemSeparationService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.cpp)).
+- **Activación inmediata de `VOCALS` y sincronía al cursor** ([DeckPlayer.h](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.h), [DeckPlayer.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.cpp), [ChannelStripComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ChannelStripComponent.cpp), [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp)):
+  - `DeckPlayer::applyVocalKnobControl()` activa automáticamente 4-stem (si ya está en RAM) o 2-stem streaming (aunque esté seleccionado modo `Completo`) al mover `VOCALS` (`|v| > 0.02`).
+  - `startStems2Stream()` reancla `origin44` delante del cursor real justo al terminar `init()` y salta hacia adelante si el playback supera a `writeEnd44`.
+  - Contención evitada mediante `StemSeparationService::setTwoStemLiveBusy()`: los chunks offline de 4-stem se pausan mientras haya streaming 2-stem sin cubrir.
+- **Telemetría en vivo + selector en Ajustes** ([PerfMonitorComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.h), [PerfMonitorComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.cpp), [SettingsModalComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/SettingsModalComponent.h), [SettingsModalComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/SettingsModalComponent.cpp), [AudioEngine.h](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.h)/[AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp)):
+  - Corregido el doble conteo de `Queues: Stems`, visible estado en vivo (`DirectML`/`CPU`, chunk `X/N`, `+X.Xs` cubiertos, `lastError`) y bloque `Stems Diagnostics` en **Copiar reporte**.
+  - Selector **`Aceleración IA (Stems)`** (`Automática (DirectML → CPU)` / `Solo CPU`) persistido en `stems.backend`.
+
+### Verificación End-to-End Real (sobre `.onnx` en disco)
+- **Build Release (`cmake --build build --config Release --target DiscNativePro autodj_test`):** 0 errores, 0 warnings.
+- **`autodj_test.exe`:** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+- **DirectML (`--diag-stems`):** `TwoStem` `backend=DirectML`, `initMs=1719.9`, `speed=2.14x` (`vocRMS=0.04032`, `instRMS=0.03723`, `diffRMS=0.05311`, `RAM_peak=926.1 MB`); `DeckE2E covered=1`, `rms(-1_inst)=0.04415` vs `rms(+1_voc)=0.06874`; `FourStem` `backend=CPU (6h)`, `sepOk=1`, `sepMs=9603.6`.
+- **Solo CPU (`DISCNATIVE_FORCE_CPU_STEMS=1`):** `TwoStem` `backend=CPU (8h)`, `initMs=227.1`, `speed=1.46x`, `RAM_peak=272.8 MB`; `DeckE2E covered=1`, `waitMs=4992.6`, `rms(-1_inst)=0.00644` vs `rms(+1_voc)=0.05322`; `FourStem` `sepOk=1`, `sepMs=8025.3`, `RAM_after_4stem_sep=519.4 MB`.
+
+
+## Optimización Integral del Subsistema de Stems (Etapas A + B + C)
+
+### Cambios implementados por etapa
+- **Etapa A — Respuesta inmediata, sesión compartida y calidad DSP** ([TwoStemEngine.h](file:///d:/Nacho%20DEV/DJ/src/services/TwoStemEngine.h), [TwoStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/TwoStemEngine.cpp), [StemDspMath.h](file:///d:/Nacho%20DEV/DJ/src/audio/StemDspMath.h), [DeckPlayer.h](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.h), [DeckPlayer.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/DeckPlayer.cpp), [ChannelStripComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ChannelStripComponent.cpp), [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp), [Main.cpp](file:///d:/Nacho%20DEV/DJ/src/Main.cpp)):
+  - **A1 (Sesión única compartida + warmup silencioso):** `SharedTwoStemSession` comparte una sola instancia de `OrtEnv`/`OrtSession`/`OrtMemoryInfo` entre Deck 1 y Deck 2 (mutex corto únicamente alrededor de `session->Run`), manteniendo 100 % independientes por deck KissFFT, STFT/ISTFT, overlap-add y el anillo circular. Warmup diferido `~2 s` al iniciar y cierre limpio vía `TwoStemEngine::shutdownSharedSession()` antes de salir en `Main.cpp`.
+  - **A2 (Pre-separación automática al cargar):** si el canal ya tiene `mixer.eqStemMode` o `mixer.filterVocalMode` activo, al cargar pista arranca 2-stem streaming desde `origin44 = 0` para respuesta instantánea al mover las perillas y completar caché desde el principio.
+  - **A3 (Modo Híbrido `HYB` + crossfade `50 ms`):** mientras el 4-stem está procesando, `ComplementaryThreeBandSplitter` (`200 Hz / 3000 Hz`) sobre el instrumental 2-stem alimenta `KICK / MELO / HIHAT` de inmediato y hace crossfade de `50 ms` (`stem4Vs2BlendSmoother`) al recibir el 4-stem real; badges bilingües `4S` / `HYB` / `SEP...`.
+  - **A4 (Crossover complementario 3 vías en `drums`):** `ComplementaryDrumCrossover` (`180 Hz` y `3500 Hz`) divide `drumsLow + drumsMid + drumsHigh == drums` de suma unitaria exacta (`KICK` ← graves + bajo, `MELO` ← `other` + cuerpo medio de caja `180 Hz–3.5 kHz`, `HIHAT` ← platillos `> 3.5 kHz`).
+- **Etapa B — 50 % RAM (`int16_t`), caché 2-stem completa, FLAC lossless y poda LRU** ([StemCacheHelpers.h](file:///d:/Nacho%20DEV/DJ/src/services/StemCacheHelpers.h), [StemSeparationService.h](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.h), [StemSeparationService.cpp](file:///d:/Nacho%20DEV/DJ/src/services/StemSeparationService.cpp), [AudioEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/audio/AudioEngine.cpp), [SettingsModalComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/SettingsModalComponent.cpp)):
+  - **B1 (`int16_t` en RAM):** `stemBuffers`, `Progressive4StemTarget::stems` y `stems2CacheBuf` migrados a `disc::stems::Int16StereoStem` reduciendo la RAM de stems en exactamente **50 %**.
+  - **B2 (Dos pasadas `tail + head`):** las sesiones 2-stem iniciadas a mitad de pista (`origin44 > 0`) guardan el tramo final en `tail_*.part.<ext>`, procesan el prefijo `[0 .. origin44)` en segunda pasada silenciosa hacia `head_*.part.<ext>` y los unen atómicamente validando duración (`±0.5 s`).
+  - **B3 (FLAC lossless + LRU configurable):** `JUCE_USE_FLAC == 1` confirmado; las cachés nuevas se graban en **FLAC 16-bit** manteniendo lectura retrocompatible `.wav`. Límite `stems.maxCacheMb` (default `5120` MB = 5 GB; UI `1 GB / 2 GB / 5 GB / 10 GB / Ilimitado`), uso en vivo y botón **Limpiar caché de Stems** con confirmación en Ajustes → General.
+- **Etapa C1 + Telemetría** ([OnnxStemEngine.h](file:///d:/Nacho%20DEV/DJ/src/services/OnnxStemEngine.h), [OnnxStemEngine.cpp](file:///d:/Nacho%20DEV/DJ/src/services/OnnxStemEngine.cpp), [PerfMonitorComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.h), [PerfMonitorComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/PerfMonitorComponent.cpp)):
+  - Streaming progresivo 4-stem desde cursor (`separateStreamFromCursor`, `requestLiveStreamFromCursor`) con chunks de `7.8 s` avanzando desde el cursor actual y promoviendo el deck a `4S` en segundos sin esperar toda la canción, además de guardar `.flac` al finalizar y mostrar sesión compartida 2S (`S:1`), uso en disco (`MB`) y etapa por deck (`OFF / 2S / HYB / 4S <x>/<n>`) en `PerfMonitorComponent`.
+
+### Diagnóstico Técnico C2 — `htdemucs_fp32.onnx` (`MLOperatorAuthorImpl.cpp(2853) 80070057`) y OpenVINO EP
+En prototipo aislado sobre `Intel(R) Core(TM) Ultra 7 255H` + `Intel(R) Graphics` + ORT DirectML `1.24.20260316.9.2d92497` (sin modificar los modelos `.onnx` empaquetados):
+1. **Error `80070057` en línea `2853`:** los **115 nodos `Reshape`** generados por `torch.onnx.export(..., dynamo=True)` incluyen `allowzero=1` junto a formas `[0, 1, -1]`, rechazados por el validador de esquema de DirectML.
+2. **Error secundario en línea `2818`:** tras limpiar `allowzero=1`, los **4 nodos `ConvTranspose` 1D** (`tdecoder.0..3.conv_tr`, pesos `[inC, outC, 8]`) también son rechazados en DML; al promoverlos a `ConvTranspose` 2D (`[inC, outC, 8, 1]`), la sesión DirectML inicializa (`1.38–1.79 s`) y ejecuta (`run1 = 3.75 s`, `run2 = 2.10 s` vs CPU `3.55 s`).
+3. **Bloqueo numérico interno en DirectML (no atribuible a STFT/ISTFT):** mientras el subgrafo STFT (`#7 DFT .. #42 Div`, `cos = 1.000000`) y `#101 Add` (`cos = 1.000000`) coinciden exactamente con CPU, el núcleo neuronal bajo `DmlExecutionProvider` diverge en la activación GLU/Mul del encoder (`#104 Mul (n2_4)`: `cpu_rms = 0.4601`, `dml_rms = 2.0046`, `cos = -0.146310`; al insertar sondas `Identity` el propio split/sigmoid coincide `cos = 1.000000`, evidenciando fallo de fusión en kernel DML) y corrompe la salida final (`dml_rms = 6584.8579`, `cos = -0.000490`) incluso con `enable_mem_reuse=False` y `ep.dml.disable_metacommands=1`.
+4. **Evaluación OpenVINO EP (`onnxruntime-openvino 1.24.1` + `openvino 2026.5.1`):** añadiría **238.5 MB** de DLLs solo-Intel (`onnxruntime=16.7 MB + openvino=221.8 MB`) y presentó mismatch ABI `Error 127` al cargar `onnxruntime_providers_openvino.dll` contra `openvino.dll`, cayendo a CPU (`cos = 0.99979`).
+- **Decisión de arquitectura:** conforme a la regla de adopción, `htdemucs_fp32.onnx` no se altera y permanece sobre **CPU optimizado (6 hilos, sin arena)** combinado con **C1 streaming progresivo desde cursor**, conservando DirectML únicamente en 2-stem (`uvr_mdxnet_voc_ft_fp16.onnx`).
+
+### Tabla Comparativa Antes vs Después (Métricas Reales Medidas)
+
+| Métrica | Antes (Pre-Etapa A) | Después (Gate C Verificado) |
+|---|---|---|
+| Sesiones 2-Stem con 2 decks activos | 2 sesiones (`~1.85 GB` DML teórico) | **`sharedSessions=1`** · **`1040.9 MB`** total dual-deck DML (aislado D1/D2) |
+| Caché 4-stem en RAM (`stemBuffers`) | `float32` (`~338 MB` / 4 min) | **`int16_t` (`50 %` exacto de RAM, error `<= 1 LSB`)** |
+| Formato de caché en disco | WAV 16-bit | **FLAC 16-bit lossless** + lectura `.wav` retrocompatible + **LRU (`5120 MB` default)** |
+| Primera respuesta `VOCALS` / `HIHAT·MELO·KICK` sin caché 4S | `VOCALS` manual · 4S esperaba **`125.8 s`** | **Pre-carga automática + `HYB` instantáneo (<3 s) + 1.er chunk `4S` C1 en `3,098.9 ms` (`~3.10 s`) DML / `2,940.2 ms` (`~2.94 s`) CPU (`chunks=1/47`)** |
+| 2-Stem DirectML (`--diag-stems` `auto`) | 1 deck `926.1 MB`, `initMs=1719.9`, `2.14x` | `initMs=1730.4`, **`2.23x` RT**, `RAM_peak=933.3 MB`, `DualDeck RAM=1040.9 MB`, `FourStem 10s sepMs=8264.7` |
+| 2-Stem Solo CPU (`DISCNATIVE_FORCE_CPU_STEMS=1`) | `initMs=227.1`, `1.46x`, `RAM_peak=272.8 MB` | `initMs=226.3`, **`1.47x` RT**, `RAM_peak=270.6 MB`, `DualDeck RAM=1497.0 MB`, `FourStem 10s sepMs=8435.2` (`521.4 MB`) |
+
+### Verificación Gate C
+- **Build Release (`cmake --build build --config Release --target DiscNativePro autodj_test`):** 0 errores, 0 warnings en archivos modificados.
+- **`autodj_test.exe`:** **`ALL AUTODJ & PORTABLE CACHE TESTS PASSED`** (incluyendo `StemDspMath` 3 vías + `HYB` + crossfade, `StemB1` 50 % RAM `int16_t`, `StemB2/B3` FLAC `head+tail`, lectura `.wav` legado y poda LRU con protección de decks activos).
+- **`--diag-stems` (`E:\Descargas\50_aos_joan_sebastian_RXD3rrfj6Lw.mp3`):** verificado en `auto` (DirectML `2.23x`, `sharedSessions=1`, `FourStemStreamC1 firstChunkMs=3098.9`) y en `cpu` (`CPU (8h) 1.47x`, `FourStemStreamC1 firstChunkMs=2940.2`).
+- **Tooltips UI:** todos los botones y controles nuevos de Stems (`eqModeBtn`, `filterModeBtn`, `stemStatusBadge`, `stemsClearCacheBtn`, `stemsCacheLimitCombo`) verificados con `.setTooltip(...)` bilingüe.
+
+
+## Freno de Proceso 2× Duración + Fix de Separación No Audible en Vivo
+
+### Causas raíz confirmadas en disco y código
+1. **Proceso de ~2× la duración del tema (`A2` + `C1` + `B2`):**
+   - `settings.json` persistía `mixer.eqStemMode1 = True` / `mixer.eqStemMode2 = True`. Al cargar cualquier tema, `DeckPlayer::loadFile` (`A2`) lanzaba `2S` y el timer de `ChannelStripComponent` / `Ddj200ConsoleComponent` disparaba automáticamente `requestFourStemSeparationAndActivate()` (`C1`, `htdemucs_fp32.onnx` CPU 6h), causando ~3 minutos de inferencia CPU simultánea (`stems/fe137027...`: `16:42:05 → 16:45:04`) que al terminar ejecutaba `stopStems2Worker()` destruyendo `stems2/*.part.flac`.
+   - Además, cuando `2S` arrancaba con el transporte reproduciendo, `origin44` se desplazaba +2 s (`midTrackSplit = true`) y al llegar al final lanzaba la 2.ª pasada `B2` `[0 .. origin44)` con `sleep(20)` mientras sonaba música.
+2. **Por qué no había efecto audible:**
+   - Contención de `4S` CPU + salto inicial `+2 s` (`covered == false` los primeros segundos) y reseteo agresivo de `stems2Engine->reset()` antes de emitir el primer chunk o tras cualquier demora de `0.5 s`.
+   - `stopStems2Worker()` ponía `stems2Engaged = false` sin limpiar `stems2Active`, dejando bloqueado `applyVocalKnobControl()`.
+   - `startStems2Stream` ignoraba `seekPending` al calcular `cursor44()`, sobrescribiendo `origin44` con `0` tras un seek previo al primer bloque.
+
+### Corrección mínima y verificación
+- Desactivados auto-arranques ONNX al cargar pista (`DeckPlayer::loadFile`, `ChannelStripComponent::timerCallback`, `Ddj200ConsoleComponent::timerCallback`): `4S`/`C1` solo se dispara por acción explícita (`showEqModeMenu` o pad en modo Completo); `VOCALS` usa únicamente `2S` desde el cursor; mover `HIHAT/MELO/KICK` usa caché `4S` en disco o `2S` híbrido (`ensureHybridOrFastStemsOnControl`), sin lanzar `htdemucs` oculto.
+- Deshabilitada la 2.ª pasada `B2` mientras hay reproducción activa; corregidos `stopStems2Worker()`, `cursor44()` con `seekPending` y `writeEnd44 > origin44` antes del *catchup jump*; logging detallado en `%APPDATA%\DiscNativePro\stems_diag.log` (`2S`/`4S-C1`/`4S-batch`).
+- **Build Release (`DiscNativePro` + `autodj_test`):** `0` errores, `0` warnings en archivos tocados; **`autodj_test.exe`:** `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+- **`--diag-stems` real a `48000 Hz` / `1.0x` (`E:\Descargas\50_aos_joan_sebastian_RXD3rrfj6Lw.mp3`):** `DeckE2E covered=1 waitMs=1327.2 sr=48000 pace=1.0x backend=DirectML hidden4S=0 rms(-1_inst)=0.02831 rms(+1_voc)=0.03647 RAM=983.9 MB`; `DualDeck sharedSessions=1 d1_cov=1 d2_cov=1` (`25.0s`/`60.0s` exactos, sin `catchup_jump`).
+
+
+## Diagnóstico y Fix de Bypass Interno de Stems (Spleeter 4S en RAM + Telemetría RT)
+
+### Hallazgos exactos en el código y en `autodj_test`
+1. **Bypass / snap a 0 en `DeckPlayer::getNextAudioBlock()` (`src/audio/DeckPlayer.cpp`):**
+   - Cuando `stemBlockDelta <= 0` (por ejemplo, si `BufferingAudioSource` sufría un cache miss o si `ResamplingAudioSource` en modo `keylock = false` servía bloques cortos desde su lookahead interno sin avanzar `bufferingSource->getNextReadPosition()`), `canFollow` caía a `false` (`STRETCHER_BYPASS`) y ejecutaba `stemsMixSmoother.setCurrentAndTargetValue(0.0f)`, devolviendo el audio original sin mezclar.
+   - Al inicio de pista (`0..80 ms` con `keylock = true`) o en los últimos samples del track, `b44 < 0` / `e44 >= tot44 - 1` disparaba `INDEX_OUT_OF_RANGE` y reseteaba `stemsMixSmoother` a `0.0f`.
+2. **Colisión de `previewDeck` con Deck 1 (`src/audio/DeckPlayer.cpp` / `src/audio/AudioEngine.cpp`):**
+   - `stemLiveDeckBit(nextStemDeckBit.fetch_add(1) & 1)` asignaba `0` a `deck1`, `1` a `deck2` y `2 & 1 = 0` a `previewDeck`, de modo que cargar/descargar `previewDeck` ejecutaba `cancelDeckJob(0, true)` cancelando la separación activa del Deck 1 (`SPLIT_NOT_DONE`).
+3. **Recarga de pista con modo `Stems` ya activo en UI (`src/ui/ChannelStripComponent.cpp`, `src/ui/Ddj200ConsoleComponent.cpp`):**
+   - Al cargar un nuevo tema con `eqStemMode` activo y perillas fuera de neutral (`HIHAT/MELO/KICK != 0.5`), solo se copiaban las ganancias (`setStemEqGain`) sin llamar a `ensureStemEqControlActive()` (`NOT_REQUESTED`).
+
+### Cambios aplicados
+- **Telemetría RT-safe + volcado cada 500 ms + PerfMonitor:** `StemBypassReason` (`NOT_REQUESTED`, `KNOBS_NEUTRAL`, `BUFFER_NULL`, `SPLIT_NOT_DONE`, `INDEX_OUT_OF_RANGE`, `MIX_SMOOTHER_ZERO`, `STRETCHER_BYPASS`, `NONE_STEMS_APPLIED`), `StemDiagSnapshot` en `DeckPlayer.h/.cpp`, logger cada `500 ms` en `AudioEngine` hacia `%APPDATA%\DiscNativePro\stems_diag.log`, e inclusión en `PerfMonitorComponent::buildClipboardReport()`.
+- **Fix mínimo:** seguimiento continuo con `lastStemStartSec` para `ResamplingAudioSource` (`!keylock`), tolerancia de pre-roll (`>= -0.25 s`) y cola final sin resetear `stemsMixSmoother`, índices explícitos `deck1=0 / deck2=1 / previewDeck=-1` via `setLiveStemDeckIndex`, y auto-enganche al cargar pista si `eqStemMode` tiene alguna perilla movida.
+
+### Verificación real (`48000 Hz`, `pitch != 0%`)
+- **Build Release (`cmake --build build --config Release --target DiscNativePro autodj_test`):** `0` errores y `0` warnings en los archivos modificados.
+- **`autodj_test.exe` (`ALL AUTODJ & PORTABLE CACHE TESTS PASSED`):**
+  - En reproducción sin throttling inicial (cache miss / `stemBlockDelta == 0`): `bypassReason = STRETCHER_BYPASS`, `rmsDeckOut = 0.13440` (vs `rmsOrig = 0.01771`).
+  - Con la corrección y pacing RT (`VOCALS = -1.0`, `HIHAT = MELO = KICK = 0.0`):
+    - `kl=1, pitch=+4.5% @ 2.0s`: `bypass=NONE_STEMS_APPLIED`, `mix=1.000`, `rmsOrig=0.30668` → `rmsOut=0.00000`.
+    - `kl=0, pitch=+4.5% @ 2.0s`: `bypass=NONE_STEMS_APPLIED`, `mix=1.000`, `rmsOrig=0.29873` → `rmsOut=0.00000`.
+    - `kl=0, pitch=-6.0% @ 2.0s`: `bypass=NONE_STEMS_APPLIED`, `mix=1.000`, `rmsOrig=0.26701` → `rmsOut=0.00000`.
+    - `kl=1, pitch=+4.5% @ 0.0s`: `bypass=NONE_STEMS_APPLIED`, `mix=1.000`, `rmsOrig=0.26958` → `rmsOut=0.00000`.
+    - Bloque corto (`2` samples) con `keylock=false`: `bypass=NONE_STEMS_APPLIED`, `rmsOut < 0.01` sin `STRETCHER_BYPASS`.
+    - Contraste `VOCALS=-1` vs `+1` a `48000 Hz` con `pitch=+4.5%` e inmunidad de Deck 1 frente a `previewDeck(-1)` en verde.
+- **Relanzamiento Release:** `DiscNativePro.exe` activo (`PID 14204`, `Responding=True`, `MainWindowTitle=DiscNativePro`).
+
+
+

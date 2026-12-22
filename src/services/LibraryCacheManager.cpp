@@ -1,35 +1,12 @@
 #include "LibraryCacheManager.h"
 #include "../audio/SectionAnalyzer.h"
-#if !defined(DISCNATIVEPRO_HEADLESS_TEST)
-#include "StemSeparationService.h"
-#endif
 #include <limits>
 
 namespace
 {
-// La caché guarda la ruta ABSOLUTA del 4-stem, así que al mover la raíz de stems en
-// Windows/Linux los caminos persistidos apuntan a una carpeta que ya no está. Se
-// reescribe el prefijo solo al leer y solo si la ruta vieja desapareció (si todavía
-// existe algo ahí, no se adivina). No se fuerza una re-serialización: el próximo
-// saveCache() del worker de A3 la persiste corregida.
 juce::String normalizeStemsDir(const juce::String& stored)
 {
-#if defined(DISCNATIVEPRO_HEADLESS_TEST)
     return stored;
-#else
-    if (stored.isEmpty())
-        return stored;
-
-    const auto legacy = StemSeparationService::legacyStemsRoot().getFullPathName();
-    if (!stored.startsWith(legacy))
-        return stored;
-
-    if (juce::File(legacy).exists())
-        return stored;
-
-    return StemSeparationService::stemsRoot().getFullPathName()
-         + stored.substring(legacy.length());
-#endif
 }
 } // namespace
 
@@ -441,51 +418,6 @@ void LibraryCacheManager::updateRating(const juce::File& file, int rating)
     // estrella. Se encola: el worker persiste fuera de la UI con la misma ventana
     // de debounce que el resto de updates.
     requestSave();
-}
-
-void LibraryCacheManager::updateStemsStatus(const juce::File& file, const juce::String& status, const juce::String& dir)
-{
-    auto path = file.getFullPathName();
-    bool updated = false;
-
-    {
-        std::lock_guard<std::mutex> lock(cacheMutex);
-        auto it = cache.find(path);
-        if (it == cache.end())
-        {
-            // Entrada mínima con la misma firma de validez que usa getTrack().
-            CachedTrackMetadata meta;
-            meta.title = file.getFileNameWithoutExtension();
-            meta.lastModifiedTime = file.getLastModificationTime().toMilliseconds();
-            meta.fileSizeBytes = file.getSize();
-            it = cache.emplace(path, std::move(meta)).first;
-        }
-        it->second.stemsStatus = status;
-        it->second.stemsDir = dir;
-        isDirty = true;
-        updated = true;
-    }
-
-    if (updated)
-        requestSave(); // A3
-}
-
-juce::String LibraryCacheManager::getStemsStatus(const juce::File& file)
-{
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    auto it = cache.find(file.getFullPathName());
-    if (it == cache.end())
-        return juce::String();
-    return it->second.stemsStatus;
-}
-
-bool LibraryCacheManager::hasStemsJobInProgress()
-{
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    for (const auto& [path, meta] : cache)
-        if (meta.stemsStatus == "processing")
-            return true;
-    return false;
 }
 
 void LibraryCacheManager::updateSections(const juce::File& file, const std::vector<TrackSection>& sections,

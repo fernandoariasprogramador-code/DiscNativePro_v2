@@ -341,7 +341,6 @@ private:
     std::unordered_set<juce::String> knownTrackPaths;
     bool isFolderSyncing { false };
     bool tableNeedsRepaint { false };
-    bool stemsRepaintLatch { false };
     void updateSyncStatus(int count, bool isScanning, const juce::String& currentFolder = {});
 
     // Carpetas importadas por el usuario: se guardan en settings.json y se

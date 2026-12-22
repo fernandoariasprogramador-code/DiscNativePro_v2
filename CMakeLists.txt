@@ -21,22 +21,32 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(DISCNATIVEPRO_REQUIRE_STEM_MODELS "Require both verified stem models for official packages" OFF)
-set(STEMS_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/assets/models/htdemucs_fp32.onnx")
-set(STEMS2_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/assets/models/uvr_mdxnet_voc_ft_fp16.onnx")
+option(DISCNATIVEPRO_REQUIRE_STEM_MODELS "Require verified Spleeter 4-stems ONNX models for official packages" OFF)
+set(SPLEETER_MODELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/models/spleeter4")
+set(SPLEETER_MODEL_FILES
+    "vocals.wide.fp16.onnx"
+    "drums.wide.fp16.onnx"
+    "bass.wide.fp16.onnx"
+    "other.wide.fp16.onnx"
+)
 if(DISCNATIVEPRO_REQUIRE_STEM_MODELS)
-    set(STEMS_MODEL_SIZE 171373582)
-    set(STEMS_MODEL_SHA256 "afaab4c0171c65f2d15f45db5dd528402862c8daeaf3ccec4a8c48f56a65328a")
-    set(STEMS2_MODEL_SIZE 33400054)
-    set(STEMS2_MODEL_SHA256 "ba78609ca94d5f8aabfd5b95e07840c99d91fb51a217d9599c5da815d90492c2")
-    foreach(MODEL IN ITEMS STEMS_MODEL STEMS2_MODEL)
-        if(NOT EXISTS "${${MODEL}}" OR IS_DIRECTORY "${${MODEL}}")
-            message(FATAL_ERROR "Official packages require ${${MODEL}} before configuring")
+    set(SPLEETER_vocals.wide.fp16.onnx_SIZE 19681064)
+    set(SPLEETER_vocals.wide.fp16.onnx_SHA256 "13c7cd7a17d63ee8121dcb0f890ae7ff883b4e6235723a1e993fa5775924723e")
+    set(SPLEETER_drums.wide.fp16.onnx_SIZE 19681063)
+    set(SPLEETER_drums.wide.fp16.onnx_SHA256 "6249b765acde30520e9a5c0124aa0ffdae5c8615fa91da59b32653a3a5674764")
+    set(SPLEETER_bass.wide.fp16.onnx_SIZE 19681062)
+    set(SPLEETER_bass.wide.fp16.onnx_SHA256 "fa1c4ed68a97167c79908ee574ecf0bf97d667a9904a629a6103e5a63d8d4740")
+    set(SPLEETER_other.wide.fp16.onnx_SIZE 19681063)
+    set(SPLEETER_other.wide.fp16.onnx_SHA256 "3dcf5740d23f1c3c7ea925865dc5f08bc823a107b7b6257d39bbb00b4997f6c4")
+    foreach(MODEL_FILE IN LISTS SPLEETER_MODEL_FILES)
+        set(MODEL_PATH "${SPLEETER_MODELS_DIR}/${MODEL_FILE}")
+        if(NOT EXISTS "${MODEL_PATH}" OR IS_DIRECTORY "${MODEL_PATH}")
+            message(FATAL_ERROR "Official packages require ${MODEL_PATH} before configuring")
         endif()
-        file(SIZE "${${MODEL}}" MODEL_SIZE)
-        file(SHA256 "${${MODEL}}" MODEL_SHA256)
-        if(NOT MODEL_SIZE EQUAL "${${MODEL}_SIZE}" OR NOT MODEL_SHA256 STREQUAL "${${MODEL}_SHA256}")
-            message(FATAL_ERROR "Invalid size or SHA256 for ${${MODEL}}")
+        file(SIZE "${MODEL_PATH}" MODEL_SIZE)
+        file(SHA256 "${MODEL_PATH}" MODEL_SHA256)
+        if(NOT MODEL_SIZE EQUAL "${SPLEETER_${MODEL_FILE}_SIZE}" OR NOT MODEL_SHA256 STREQUAL "${SPLEETER_${MODEL_FILE}_SHA256}")
+            message(FATAL_ERROR "Invalid size or SHA256 for ${MODEL_PATH}")
         endif()
     endforeach()
 endif()
@@ -188,9 +198,8 @@ target_sources(DiscNativePro
         src/services/PlaylistStore.cpp
         src/services/StemSeparationService.h
         src/services/StemSeparationService.cpp
-        src/services/OnnxStemEngine.cpp
-        src/services/TwoStemEngine.h
-        src/services/TwoStemEngine.cpp
+        src/services/SpleeterStemEngine.h
+        src/services/SpleeterStemEngine.cpp
         third_party/kissfft/kiss_fft.c
         third_party/kissfft/kiss_fftr.c
         src/services/AsyncFolderScanner.h
@@ -416,16 +425,18 @@ if(APPLE)
         COMMENT "Setting LSMinimumSystemVersion in Info.plist"
     )
 
-    if (EXISTS "${STEMS_MODEL}")
-        add_custom_command(TARGET DiscNativePro POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_BUNDLE_DIR:DiscNativePro>/Contents/Resources/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${STEMS_MODEL}"
-                "$<TARGET_BUNDLE_DIR:DiscNativePro>/Contents/Resources/models/"
-            COMMENT "Bundling htdemucs model into app resources"
-        )
-    endif()
+    foreach(MODEL_FILE IN LISTS SPLEETER_MODEL_FILES)
+        if (EXISTS "${SPLEETER_MODELS_DIR}/${MODEL_FILE}")
+            add_custom_command(TARGET DiscNativePro POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "$<TARGET_BUNDLE_DIR:DiscNativePro>/Contents/Resources/models/spleeter4"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${SPLEETER_MODELS_DIR}/${MODEL_FILE}"
+                    "$<TARGET_BUNDLE_DIR:DiscNativePro>/Contents/Resources/models/spleeter4/${MODEL_FILE}"
+                COMMENT "Bundling Spleeter ${MODEL_FILE} into app resources"
+            )
+        endif()
+    endforeach()
 elseif(WIN32)
     target_include_directories(DiscNativePro PRIVATE "${ORT_ROOT}/windows/include")
     target_link_libraries(DiscNativePro PRIVATE "${ORT_ROOT}/windows/lib/onnxruntime.lib")
@@ -438,16 +449,18 @@ elseif(WIN32)
             "$<TARGET_FILE_DIR:DiscNativePro>/onnxruntime_providers_shared.dll"
         COMMENT "Bundling ONNX Runtime next to executable"
     )
-    if (EXISTS "${STEMS_MODEL}")
-        add_custom_command(TARGET DiscNativePro POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:DiscNativePro>/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${STEMS_MODEL}"
-                "$<TARGET_FILE_DIR:DiscNativePro>/models/htdemucs_fp32.onnx"
-            COMMENT "Bundling htdemucs model next to executable"
-        )
-    endif()
+    foreach(MODEL_FILE IN LISTS SPLEETER_MODEL_FILES)
+        if (EXISTS "${SPLEETER_MODELS_DIR}/${MODEL_FILE}")
+            add_custom_command(TARGET DiscNativePro POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "$<TARGET_FILE_DIR:DiscNativePro>/models/spleeter4"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${SPLEETER_MODELS_DIR}/${MODEL_FILE}"
+                    "$<TARGET_FILE_DIR:DiscNativePro>/models/spleeter4/${MODEL_FILE}"
+                COMMENT "Bundling Spleeter ${MODEL_FILE} next to executable"
+            )
+        endif()
+    endforeach()
 elseif(UNIX AND NOT APPLE)
     target_include_directories(DiscNativePro PRIVATE "${ORT_ROOT}/linux/include")
     target_link_libraries(DiscNativePro PRIVATE "${ORT_ROOT}/linux/lib/libonnxruntime.so")
@@ -461,52 +474,18 @@ elseif(UNIX AND NOT APPLE)
             "$<TARGET_FILE_DIR:DiscNativePro>/"
         COMMENT "Bundling ONNX Runtime next to executable"
     )
-    if (EXISTS "${STEMS_MODEL}")
-        add_custom_command(TARGET DiscNativePro POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:DiscNativePro>/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${STEMS_MODEL}"
-                "$<TARGET_FILE_DIR:DiscNativePro>/models/"
-            COMMENT "Bundling htdemucs model next to executable"
-        )
-    endif()
-endif()
-
-# El modelo 2-stem se empaqueta junto al de 4 stems.
-if(APPLE)
-    if (EXISTS "${STEMS2_MODEL}")
-        add_custom_command(TARGET DiscNativePro POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_BUNDLE_DIR:DiscNativePro>/Contents/Resources/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${STEMS2_MODEL}"
-                "$<TARGET_BUNDLE_DIR:DiscNativePro>/Contents/Resources/models/"
-            COMMENT "Bundling 2-stem model into app resources"
-        )
-    endif()
-elseif(WIN32)
-    if (EXISTS "${STEMS2_MODEL}")
-        add_custom_command(TARGET DiscNativePro POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:DiscNativePro>/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${STEMS2_MODEL}"
-                "$<TARGET_FILE_DIR:DiscNativePro>/models/"
-            COMMENT "Bundling 2-stem model next to executable"
-        )
-    endif()
-elseif(UNIX AND NOT APPLE)
-    if (EXISTS "${STEMS2_MODEL}")
-        add_custom_command(TARGET DiscNativePro POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:DiscNativePro>/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${STEMS2_MODEL}"
-                "$<TARGET_FILE_DIR:DiscNativePro>/models/"
-            COMMENT "Bundling 2-stem model next to executable"
-        )
-    endif()
+    foreach(MODEL_FILE IN LISTS SPLEETER_MODEL_FILES)
+        if (EXISTS "${SPLEETER_MODELS_DIR}/${MODEL_FILE}")
+            add_custom_command(TARGET DiscNativePro POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "$<TARGET_FILE_DIR:DiscNativePro>/models/spleeter4"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${SPLEETER_MODELS_DIR}/${MODEL_FILE}"
+                    "$<TARGET_FILE_DIR:DiscNativePro>/models/spleeter4/${MODEL_FILE}"
+                COMMENT "Bundling Spleeter ${MODEL_FILE} next to executable"
+            )
+        endif()
+    endforeach()
 endif()
 
 if(APPLE)
@@ -636,9 +615,9 @@ if(UNIX AND NOT APPLE)
         INSTALL_RPATH "$ORIGIN:/usr/lib/DiscNativePro"
     )
     install(TARGETS DiscNativePro RUNTIME DESTINATION bin)
-    foreach(MODEL IN ITEMS "${STEMS_MODEL}" "${STEMS2_MODEL}")
-        if(EXISTS "${MODEL}")
-            install(FILES "${MODEL}" DESTINATION share/DiscNativePro/models)
+    foreach(MODEL_FILE IN LISTS SPLEETER_MODEL_FILES)
+        if(EXISTS "${SPLEETER_MODELS_DIR}/${MODEL_FILE}")
+            install(FILES "${SPLEETER_MODELS_DIR}/${MODEL_FILE}" DESTINATION share/DiscNativePro/models/spleeter4)
         endif()
     endforeach()
     if(EXISTS "${ORT_ROOT}/linux/lib/libonnxruntime.so.1.31.1")
@@ -677,13 +656,21 @@ if(DISCNATIVEPRO_BUILD_TESTS)
         src/audio/SectionAnalyzer.cpp
         src/audio/KeyDetector.cpp
         src/audio/AutomixTransitionPlan.cpp
+        src/audio/DeckPlayer.cpp
+        src/audio/StretchAdapter.cpp
         src/services/LibraryCacheManager.cpp
         src/services/PortableCacheManager.cpp
         src/services/PerfMonitor.h
         src/services/PerfMonitor.cpp
+        src/services/SpleeterStemEngine.h
+        src/services/SpleeterStemEngine.cpp
+        src/services/StemSeparationService.h
+        src/services/StemSeparationService.cpp
+        third_party/kissfft/kiss_fft.c
+        third_party/kissfft/kiss_fftr.c
     )
-    target_include_directories(autodj_test PRIVATE src)
-    target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0 DISCNATIVEPRO_HEADLESS_TEST=1)
+    target_include_directories(autodj_test PRIVATE src third_party/kissfft)
+    target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1 DISCNATIVEPRO_HEADLESS_TEST=1)
     target_link_libraries(autodj_test PRIVATE
         juce::juce_audio_basics
         juce::juce_audio_formats
@@ -693,4 +680,92 @@ if(DISCNATIVEPRO_BUILD_TESTS)
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags
     )
+    if(WIN32)
+        target_include_directories(autodj_test PRIVATE "${ORT_ROOT}/windows/include")
+        target_link_libraries(autodj_test PRIVATE
+            "${ORT_ROOT}/windows/lib/onnxruntime.lib"
+            psapi
+            mfplat
+            mfreadwrite
+            mfuuid
+        )
+        add_custom_command(TARGET autodj_test POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_ROOT}/windows/lib/onnxruntime.dll"
+                "$<TARGET_FILE_DIR:autodj_test>/onnxruntime.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_ROOT}/windows/lib/onnxruntime_providers_shared.dll"
+                "$<TARGET_FILE_DIR:autodj_test>/onnxruntime_providers_shared.dll"
+            COMMENT "Copying ONNX Runtime DLLs next to autodj_test"
+        )
+    elseif(APPLE)
+        target_include_directories(autodj_test PRIVATE "${ORT_ROOT}/macos/include")
+        target_link_libraries(autodj_test PRIVATE "${ORT_ROOT}/macos/lib/libonnxruntime.dylib")
+    elseif(UNIX)
+        target_include_directories(autodj_test PRIVATE "${ORT_ROOT}/linux/include")
+        target_link_libraries(autodj_test PRIVATE "${ORT_ROOT}/linux/lib/libonnxruntime.so")
+        set_target_properties(autodj_test PROPERTIES BUILD_RPATH "${ORT_ROOT}/linux/lib")
+    endif()
+endif()
+
+# -----------------------------------------------------------------------------
+# Fase 1: Spleeter 4-Stems CLI probe (fuera del paquete de usuario)
+# -----------------------------------------------------------------------------
+option(DISCNATIVEPRO_BUILD_STEMS_PROBE "Build Spleeter 4-stems CLI verification probe" ON)
+if(DISCNATIVEPRO_BUILD_STEMS_PROBE)
+    juce_add_console_app(stems_probe PRODUCT_NAME "stems_probe")
+    target_sources(stems_probe PRIVATE
+        tools/stems_probe/main.cpp
+        tools/autodj_test/compilationtime.cpp
+        src/services/SpleeterStemEngine.h
+        src/services/SpleeterStemEngine.cpp
+        src/services/PerfMonitor.h
+        src/services/PerfMonitor.cpp
+        src/audio/ProjectAudioFormats.h
+        third_party/kissfft/kiss_fft.c
+        third_party/kissfft/kiss_fftr.c
+    )
+    target_include_directories(stems_probe PRIVATE
+        src
+        third_party/kissfft
+    )
+    target_compile_definitions(stems_probe PRIVATE
+        JUCE_USE_CURL=0
+        JUCE_USE_MP3AUDIOFORMAT=1
+        DISCNATIVEPRO_HEADLESS_TEST=1
+    )
+    target_link_libraries(stems_probe PRIVATE
+        juce::juce_audio_basics
+        juce::juce_audio_formats
+        juce::juce_core
+        juce::juce_dsp
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+    )
+    if(WIN32)
+        target_include_directories(stems_probe PRIVATE "${ORT_ROOT}/windows/include")
+        target_link_libraries(stems_probe PRIVATE
+            "${ORT_ROOT}/windows/lib/onnxruntime.lib"
+            psapi
+            mfplat
+            mfreadwrite
+            mfuuid
+        )
+        add_custom_command(TARGET stems_probe POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_ROOT}/windows/lib/onnxruntime.dll"
+                "$<TARGET_FILE_DIR:stems_probe>/onnxruntime.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ORT_ROOT}/windows/lib/onnxruntime_providers_shared.dll"
+                "$<TARGET_FILE_DIR:stems_probe>/onnxruntime_providers_shared.dll"
+            COMMENT "Copying ONNX Runtime DLLs next to stems_probe"
+        )
+    elseif(APPLE)
+        target_include_directories(stems_probe PRIVATE "${ORT_ROOT}/macos/include")
+        target_link_libraries(stems_probe PRIVATE "${ORT_ROOT}/macos/lib/libonnxruntime.dylib")
+    elseif(UNIX)
+        target_include_directories(stems_probe PRIVATE "${ORT_ROOT}/linux/include")
+        target_link_libraries(stems_probe PRIVATE "${ORT_ROOT}/linux/lib/libonnxruntime.so")
+        set_target_properties(stems_probe PROPERTIES BUILD_RPATH "${ORT_ROOT}/linux/lib")
+    endif()
 endif()

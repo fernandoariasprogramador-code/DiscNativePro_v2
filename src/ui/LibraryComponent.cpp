@@ -30,37 +30,6 @@
 
 namespace
 {
-    // Texto del badge de stems, compartido por la tabla y la cola de Automix.
-    // Estado: cache en memoria (getStemsStatus) + snapshot atomico del servicio.
-    struct StemsBadge
-    {
-        bool visible { false };
-        bool ready { false };
-        juce::String text;
-    };
-
-    StemsBadge stemsBadgeFor (const TrackItem& track)
-    {
-        StemsBadge b;
-        const auto& svc = StemSeparationService::getInstance();
-        const auto path = track.file.getFullPathName();
-        const auto cachedStatus = LibraryCacheManager::getInstance().getStemsStatus (track.file);
-
-        b.ready = cachedStatus == "ready";
-        const bool working = cachedStatus == "processing" || svc.isProcessingPath (path);
-        if (! b.ready && ! working)
-            return b;
-
-        b.visible = true;
-        b.text = b.ready ? "STEMS" : "SEP";
-        if (working && ! b.ready)
-        {
-            const float pr = svc.getProgressForPath (path);
-            if (pr >= 0.0f)
-                b.text = "SEP " + juce::String ((int) juce::jlimit (0.0f, 100.0f, pr * 100.0f)) + "%";
-        }
-        return b;
-    }
     constexpr const char* folderTreeWidthProperty = "library.folderTreeWidth";
 
     // P83: ancho del árbol de carpetas persistido en settings.json (merge sobre
@@ -570,24 +539,6 @@ public:
             numArea.removeFromRight(20);
             if (saveBtn.isVisible())
                 numArea.removeFromRight(20);
-
-            // P22: badge de stems (verde = ready, ámbar = processing; oculto si no hay)
-            // Estado en vivo del servicio + cache: la cache no se guarda a tiempo
-            // y el badge no aparecia mientras separaba.
-            const auto badge = stemsBadgeFor (track);
-            if (badge.visible)
-            {
-                auto stemsArea = numArea.removeFromRight(34).reduced(1, 6);
-                const bool ready = badge.ready;
-                g.setColour((ready ? juce::Colour::fromRGB(34, 197, 94) : juce::Colour::fromRGB(245, 158, 11)).withAlpha(0.14f));
-                g.fillRoundedRectangle(stemsArea.toFloat(), 3.0f);
-                g.setColour(ready ? juce::Colour::fromRGB(74, 222, 128) : juce::Colour::fromRGB(251, 191, 36));
-                g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
-                juce::String badgeText = badge.text;
-                if (! ready && badgeText.startsWith ("SEP "))
-                    badgeText = badgeText.replace (" ", "");
-                g.drawText (badgeText, stemsArea, juce::Justification::centred, false);
-            }
 
             // BPM badge or status tag
             auto badgeArea = numArea.removeFromRight(36).reduced(1, 6);
@@ -1836,29 +1787,6 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     folderTree.onAnalyzeFolder = [this](const juce::String& folderPath, bool forceReanalyze) {
         analyzeFolderTracks(folderPath, forceReanalyze);
     };
-    // P26: precálculo 4-stem de la carpeta (recursivo vía subtree lógico).
-    // "Todas las Pistas" es la biblioteca entera.
-    folderTree.onPrecalcFolder = [this](const juce::String& folderPath) {
-        std::vector<juce::File> files;
-        for (const auto& t : allTracks)
-        {
-            const bool inFolder = (folderPath == "Todas las Pistas")
-                || t.folder == folderPath || t.folder.startsWith(folderPath + " / ")
-                || t.rootFolderPath == folderPath;
-            if (inFolder)
-                files.push_back(t.file);
-        }
-        StemSeparationService::getInstance().enqueueBatchAsync(files,
-            [](int enqueued) {
-                juce::AlertWindow::showMessageBoxAsync(
-                    juce::MessageBoxIconType::InfoIcon,
-                    LanguageManager::trUtf8("Separación de stems", "Stem separation"),
-                    enqueued > 0
-                        ? juce::String(LanguageManager::trUtf8("Encoladas para separar 4 stems: ", "Queued for 4-stem separation: ")) + juce::String(enqueued)
-                        : LanguageManager::trUtf8("No hay pistas pendientes en esta carpeta (ya separadas, en cola o superan el límite de 15 minutos).",
-                                                  "No pending tracks in this folder (already separated, queued, or over the 15-minute limit)."));
-            });
-    };
     folderTree.onCreatePlaylist = [this]() {
         showPlaylistNameDialog(LanguageManager::trUtf8("Nueva playlist", "New playlist"), {},
             [this](const juce::String& name) {
@@ -2548,11 +2476,7 @@ void LibraryComponent::mouseDown(const juce::MouseEvent& e)
 
 void LibraryComponent::timerCallback()
 {
-    // El badge SEP/STEMS se pinta leyendo el caché en cada paint(); la tabla
-    // solo cambia si alguien la repinta. Mientras haya separaciones en curso
-    // se repinta cada tic, más una pasada final al completarse la última.
-    const bool stemsActive = LibraryCacheManager::getInstance().hasStemsJobInProgress();
-    if (tableNeedsRepaint || stemsActive || stemsRepaintLatch)
+    if (tableNeedsRepaint)
     {
         tableNeedsRepaint = false;
         table.updateContent();
@@ -2560,7 +2484,6 @@ void LibraryComponent::timerCallback()
         if (automixQueueView != nullptr)
             automixQueueView->updateContent();
     }
-    stemsRepaintLatch = stemsActive;
 }
 
 void LibraryComponent::updateSyncStatus(int count, bool isScanning, const juce::String& currentFolder)
@@ -3435,25 +3358,11 @@ void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId,
             break;
         }
 
-        case 3: // Título (+ badge SEP/STEMS reservado a la derecha)
+        case 3: // Título
         {
-            auto titleArea = cellBounds;
-            // Estado en vivo del servicio + cache: la cache no se guarda a tiempo
-            // y el badge no aparecia mientras separaba.
-            const auto badge = stemsBadgeFor (track);
-            if (badge.visible)
-            {
-                const bool ready = badge.ready;
-                auto pill = titleArea.removeFromRight(46).reduced(3, 8).toFloat();
-                g.setColour((ready ? juce::Colour::fromRGB(34, 197, 94) : juce::Colour::fromRGB(245, 158, 11)).withAlpha(0.14f));
-                g.fillRoundedRectangle(pill, 3.0f);
-                g.setColour(ready ? juce::Colour::fromRGB(74, 222, 128) : juce::Colour::fromRGB(251, 191, 36));
-                g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
-                g.drawText(badge.text, pill, juce::Justification::centred, false);
-            }
             g.setColour(juce::Colours::white);
             g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-            g.drawText(track.title, titleArea, juce::Justification::centredLeft, true);
+            g.drawText(track.title, cellBounds, juce::Justification::centredLeft, true);
             break;
         }
 

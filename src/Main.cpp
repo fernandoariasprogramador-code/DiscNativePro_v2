@@ -3,7 +3,9 @@
 #include "ui/AppFonts.h"
 #include "ui/AppLookAndFeel.h"
 #include "services/StemSeparationService.h"
-#include "services/OnnxStemEngine.h"
+#include "services/SpleeterStemEngine.h"
+#include "services/PerfMonitor.h"
+#include "audio/ProjectAudioFormats.h"
 #include "services/UpdateService.h"
 #include "services/YouTubeAudioDownloader.h"
 
@@ -108,6 +110,136 @@ public:
         SparkleBridge::startup();
        #endif
 
+        if (commandLineParameters.contains("--diag-stems"))
+        {
+            auto rest = commandLineParameters.fromFirstOccurrenceOf("--diag-stems", false, false).trim();
+            if (rest.startsWithChar('='))
+                rest = rest.substring(1).trim();
+            rest = rest.unquoted();
+            juce::File audioFile(rest);
+            auto logFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                               .getSiblingFile("stems-diag-run.txt");
+            auto writeLine = [&](const juce::String& line)
+            {
+                logFile.appendText(line + "\n");
+                juce::Logger::writeToLog(line);
+            };
+            logFile.deleteFile();
+
+            writeLine("=== SPLEETER 4-STEMS RAM DIAGNOSTIC ===");
+            writeLine("audioFile=" + audioFile.getFullPathName() + " exists=" + juce::String(audioFile.existsAsFile() ? 1 : 0));
+            writeLine("modelsAvailable=" + juce::String(SpleeterStemEngine::isModelSetAvailable() ? 1 : 0));
+            writeLine("RAM_start=" + juce::String(PerfMonitor::readProcessMemoryMB(), 1) + " MB");
+
+            if (audioFile.existsAsFile() && SpleeterStemEngine::isModelSetAvailable())
+            {
+                juce::AudioFormatManager fm;
+                ProjectAudioFormats::registerAll(fm);
+                juce::TimeSliceThread dt("DiagDiskThread");
+                dt.startThread();
+                DeckPlayer d1(fm, dt);
+                d1.prepareToPlay(512, 48000.0);
+                d1.loadFile(audioFile);
+                d1.setPosition(25.0);
+                d1.play();
+                d1.applyVocalKnobControl(-1.0f);
+
+                juce::AudioBuffer<float> blockBuf(2, 512);
+                juce::AudioSourceChannelInfo info(&blockBuf, 0, 512);
+                bool cov1 = false;
+                const auto wait0 = juce::Time::getMillisecondCounterHiRes();
+                while (juce::Time::getMillisecondCounterHiRes() - wait0 < 20000.0)
+                {
+                    juce::Thread::sleep(20);
+                    d1.getNextAudioBlock(info);
+                    if (d1.isStemsCursorCovered())
+                    {
+                        cov1 = true;
+                        break;
+                    }
+                }
+                const double firstCoverMs = juce::Time::getMillisecondCounterHiRes() - wait0;
+
+                auto measureRms = [&](float bal) -> double
+                {
+                    d1.applyVocalKnobControl(bal);
+                    for (int b = 0; b < 6; ++b)
+                        d1.getNextAudioBlock(info);
+                    double e = 0.0;
+                    int cnt = 0;
+                    for (int b = 0; b < 16; ++b)
+                    {
+                        d1.getNextAudioBlock(info);
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            const float* p = blockBuf.getReadPointer(ch);
+                            for (int i = 0; i < 512; ++i)
+                                e += (double) p[i] * (double) p[i];
+                        }
+                        cnt += 1024;
+                    }
+                    return cnt > 0 ? std::sqrt(e / (double) cnt) : 0.0;
+                };
+                const double instRms = cov1 ? measureRms(-1.0f) : 0.0;
+                const double vocRms = cov1 ? measureRms(+1.0f) : 0.0;
+                const double ram1Deck = (double) d1.getStems4RamBytes() / (1024.0 * 1024.0);
+
+                // Esperar fin completo de D1 (~9s)
+                while (!d1.isStemsReady() && juce::Time::getMillisecondCounterHiRes() - wait0 < 30000.0)
+                    juce::Thread::sleep(50);
+
+                const double rss1 = PerfMonitor::readProcessMemoryMB();
+
+                DeckPlayer d2(fm, dt);
+                d2.prepareToPlay(512, 48000.0);
+                d2.loadFile(audioFile);
+                d2.setPosition(60.0);
+                d2.play();
+                d2.applyVocalKnobControl(+1.0f);
+                juce::AudioBuffer<float> b2(2, 512);
+                juce::AudioSourceChannelInfo i2(&b2, 0, 512);
+                bool cov2 = false;
+                const auto w20 = juce::Time::getMillisecondCounterHiRes();
+                while (juce::Time::getMillisecondCounterHiRes() - w20 < 20000.0)
+                {
+                    juce::Thread::sleep(20);
+                    d2.getNextAudioBlock(i2);
+                    if (d2.isStemsCursorCovered())
+                    {
+                        cov2 = true;
+                        break;
+                    }
+                }
+                while (!d2.isStemsReady() && juce::Time::getMillisecondCounterHiRes() - w20 < 30000.0)
+                    juce::Thread::sleep(50);
+
+                const double ram2Decks = (double) (d1.getStems4RamBytes() + d2.getStems4RamBytes()) / (1024.0 * 1024.0);
+                const double rss2 = PerfMonitor::readProcessMemoryMB();
+
+                d1.unloadFile();
+                d2.unloadFile();
+                const size_t freedRem = d1.getStems4RamBytes() + d2.getStems4RamBytes();
+
+                writeLine("Deck1E2E cov=" + juce::String(cov1 ? 1 : 0)
+                          + " firstCoverMs=" + juce::String(firstCoverMs, 1)
+                          + " rms(-1_inst)=" + juce::String(instRms, 5)
+                          + " rms(+1_voc)=" + juce::String(vocRms, 5)
+                          + " stemRam1MB=" + juce::String(ram1Deck, 1)
+                          + " RSS_1deck=" + juce::String(rss1, 1) + " MB");
+                writeLine("DualDeckE2E cov2=" + juce::String(cov2 ? 1 : 0)
+                          + " stemRam2MB=" + juce::String(ram2Decks, 1)
+                          + " RSS_2decks=" + juce::String(rss2, 1) + " MB"
+                          + " freedBytesRemaining=" + juce::String((int) freedRem));
+
+                d1.releaseResources();
+                d2.releaseResources();
+                dt.stopThread(2000);
+            }
+            StemSeparationService::getInstance().shutdown();
+            quit();
+            return;
+        }
+
         if (commandLineParameters.contains("--bench-stems"))
         {
             auto rest = commandLineParameters.fromFirstOccurrenceOf("--bench-stems", false, false).trim();
@@ -115,32 +247,19 @@ public:
                 rest = rest.substring(1).trim();
             rest = rest.unquoted();
             juce::File audioFile(rest);
-            juce::File outDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                                    .getChildFile("discnative_stems_bench");
-            outDir.deleteRecursively();
-            outDir.createDirectory();
 
-            OnnxStemEngine engine;
-            juce::String err;
-            const auto t0 = juce::Time::getMillisecondCounterHiRes();
-            const bool initOk = engine.init(&err, false);
-            const auto tInit = juce::Time::getMillisecondCounterHiRes();
-            bool sepOk = false;
-            if (initOk)
-                sepOk = engine.separate(audioFile, outDir);
-            const auto tEnd = juce::Time::getMillisecondCounterHiRes();
-            engine.shutdown();
-
-            const auto summary = "BENCH_STEMS initOk=" + juce::String(initOk ? 1 : 0)
-                               + " sepOk=" + juce::String(sepOk ? 1 : 0)
-                               + " initMs=" + juce::String(tInit - t0, 1)
-                               + " totalMs=" + juce::String(tEnd - t0, 1)
-                               + " err=" + err;
+            SpleeterStemEngine engine;
+            const auto stats = engine.separateTrackInMemory(audioFile, 0.0, {}, {});
+            const auto summary = "BENCH_SPLEETER ok=" + juce::String(stats.ok ? 1 : 0)
+                               + " initMs=" + juce::String(stats.initMs, 1)
+                               + " totalMs=" + juce::String(stats.totalMs, 1)
+                               + " xRealtime=" + juce::String(stats.xRealtime, 2)
+                               + " peakRamMB=" + juce::String(stats.peakRamMB, 1)
+                               + " err=" + stats.error;
             juce::Logger::writeToLog(summary);
             juce::File::getSpecialLocation(juce::File::currentExecutableFile)
                 .getSiblingFile("stems-bench.txt")
                 .replaceWithText(summary + "\n");
-            outDir.deleteRecursively();
             quit();
             return;
         }

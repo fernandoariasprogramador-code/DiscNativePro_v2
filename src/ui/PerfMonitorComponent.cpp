@@ -117,7 +117,7 @@ public:
         const int colCallsW = 78;
         const int colAvgW = 84;
         const int colPeakW = 84;
-        const int colStatusW = 122;
+        const int colStatusW = 176;
         const int colNameW = juce::jmax(120, w - (colCallsW + colAvgW + colPeakW + colStatusW + 16));
 
         const int xName = 8;
@@ -417,11 +417,18 @@ void PerfMonitorComponent::refreshTelemetry()
     currentSnapshot = PerfMonitor::getInstance().captureSnapshot();
     currentAudioCpuPct = audioEngine.getAudioCpuPercent();
     currentBufferBudgetUs = audioEngine.getBufferBudgetUs();
-    audioEngine.getStemsRamBreakdownMB(currentStems4MB, currentStems2MB);
+    double unused2S = 0.0;
+    audioEngine.getStemsRamBreakdownMB(currentStems4MB, unused2S);
 
     auto& stemSvc = StemSeparationService::getInstance();
-    currentStemsQueue = stemSvc.getQueueCount() + (stemSvc.isProcessingAny() ? 1 : 0);
     currentScannerQueue = library.getBackgroundQueueCount();
+    currentSpleeterTelemetry = stemSvc.getTelemetry();
+    currentDeck1Stage = audioEngine.getDeck(0).getActiveStemStage();
+    currentDeck2Stage = audioEngine.getDeck(1).getActiveStemStage();
+    audioEngine.getDeck(0).getFourStemStreamProgress(currentDeck1Prog4Done, currentDeck1Prog4Total);
+    audioEngine.getDeck(1).getFourStemStreamProgress(currentDeck2Prog4Done, currentDeck2Prog4Total);
+    currentDeckDiag[0] = audioEngine.getDeck(0).getStemDiagSnapshot();
+    currentDeckDiag[1] = audioEngine.getDeck(1).getStemDiagSnapshot();
 
     rows.clear();
     rows.reserve(PerfMonitor::kMetricCount);
@@ -430,6 +437,31 @@ void PerfMonitorComponent::refreshTelemetry()
         RowDisplayData r;
         r.snapshot = s;
         r.alert = evaluateAlert(s, r.statusText);
+
+        if (s.id == PerfMetricId::SpleeterWorker)
+        {
+            if (currentSpleeterTelemetry.active)
+            {
+                r.statusText = currentSpleeterTelemetry.statusText;
+                r.alert = AlertLevel::Amber;
+            }
+            else if (currentSpleeterTelemetry.lastError.isNotEmpty())
+            {
+                r.statusText = "ERR: " + currentSpleeterTelemetry.lastError.substring(0, 22);
+                r.alert = AlertLevel::Red;
+            }
+            else if (!currentSpleeterTelemetry.modelFound)
+            {
+                r.statusText = LanguageManager::trUtf8("Sin modelo", "No model");
+                r.alert = AlertLevel::Idle;
+            }
+            else
+            {
+                r.statusText = currentSpleeterTelemetry.statusText;
+                r.alert = currentSpleeterTelemetry.sessionLoaded ? AlertLevel::Normal : AlertLevel::Idle;
+            }
+        }
+
         rows.push_back(std::move(r));
     }
 
@@ -449,9 +481,8 @@ juce::String PerfMonitorComponent::buildClipboardReport() const
       << juce::String(audioEngine.getBlockSize()) << " samples (budget "
       << juce::String(currentBufferBudgetUs / 1000.0, 2) << " ms)\n";
     r << "- Process RAM (RSS): " << juce::String(currentSnapshot.processRamMB, 1) << " MB"
-      << " (Stems 4S: " << juce::String(currentStems4MB, 1) << " MB"
-      << ", Stems 2S: " << juce::String(currentStems2MB, 1) << " MB)\n";
-    r << "- Queues: Stems=" << juce::String(currentStemsQueue)
+      << " (RAM Stems 4S: " << juce::String(currentStems4MB, 1) << " MB)\n";
+    r << "- Queues: Stems=" << juce::String(currentSpleeterTelemetry.active ? 1 : 0)
       << ", Scanner=" << juce::String(currentScannerQueue) << "\n\n";
 
     r << "| Category | Module | Calls/s (Hz) | Avg (ms) | Peak (ms) | Status |\n";
@@ -469,6 +500,56 @@ juce::String PerfMonitorComponent::buildClipboardReport() const
           << formatMsValue(s.emaMs) << " | "
           << formatMsValue(s.peakMs) << " | "
           << row.statusText << " |\n";
+    }
+
+    auto stageLabel = [](DeckPlayer::ActiveStemStage st, int d, int tot) -> juce::String
+    {
+        switch (st)
+        {
+            case DeckPlayer::ActiveStemStage::Separating:
+            {
+                const int pct = (tot > 0) ? juce::jlimit(12, 99, (int)std::round(100.0 * d / tot)) : 12;
+                return juce::String(pct) + "% (" + juce::String(d) + "/" + juce::String(tot) + ")";
+            }
+            case DeckPlayer::ActiveStemStage::Ready:
+                return "4S";
+            case DeckPlayer::ActiveStemStage::Off:
+            default:
+                return "OFF";
+        }
+    };
+
+    r << "\n### Stems Diagnostics (Spleeter 4S RAM)\n";
+    r << "- Deck Stages: D1=" << stageLabel(currentDeck1Stage, currentDeck1Prog4Done, currentDeck1Prog4Total)
+      << ", D2=" << stageLabel(currentDeck2Stage, currentDeck2Prog4Done, currentDeck2Prog4Total) << "\n";
+    r << "- Worker Spleeter 4S: modelFound=" << (currentSpleeterTelemetry.modelFound ? "true" : "false")
+      << ", sessionLoaded=" << (currentSpleeterTelemetry.sessionLoaded ? "true" : "false")
+      << ", threads=" << juce::String(currentSpleeterTelemetry.threadCount)
+      << ", active=" << (currentSpleeterTelemetry.active ? "true" : "false")
+      << ", split=" << juce::String(currentSpleeterTelemetry.completedSplits) << "/" << juce::String(currentSpleeterTelemetry.totalSplits)
+      << ", speed=" << juce::String(currentSpleeterTelemetry.xRealtime, 2) << "x"
+      << ", status=" << currentSpleeterTelemetry.statusText;
+    if (currentSpleeterTelemetry.lastError.isNotEmpty())
+        r << ", lastError=" << currentSpleeterTelemetry.lastError;
+    r << "\n";
+    for (int d = 0; d < 2; ++d)
+    {
+        const auto& s = currentDeckDiag[(size_t) d];
+        r << "- Deck " << juce::String(d + 1)
+          << " RT: eqStemMode=" << (s.eqStemMode ? "1" : "0")
+          << ", filterVocalMode=" << (s.filterVocalMode ? "1" : "0")
+          << ", knobs=(" << juce::String(s.hihatGain, 2) << "," << juce::String(s.meloGain, 2)
+          << "," << juce::String(s.kickGain, 2) << "," << juce::String(s.vocalsBalance, 2) << ")"
+          << ", stemBufAlloc=" << (s.stemBufferAllocated ? "1" : "0")
+          << ", splits=" << juce::String(s.splitsDone) << "/" << juce::String(s.splitsTotal)
+          << ", playSample=" << juce::String(s.playbackSample)
+          << ", stemSample44=" << juce::String(s.stemSample44, 1)
+          << ", splitIdx=" << juce::String(s.splitIdx)
+          << ", splitIsDone=" << (s.splitIsDone ? "1" : "0")
+          << ", stemsMix=" << juce::String(s.stemsMixValue, 3)
+          << ", bypassReason=" << DeckPlayer::stemBypassReasonName(s.bypassReason)
+          << ", rmsOrig=" << juce::String(s.rmsOriginal, 5)
+          << ", rmsOut=" << juce::String(s.rmsDeckOut, 5) << "\n";
     }
 
     return r;
@@ -537,15 +618,30 @@ void PerfMonitorComponent::paint(juce::Graphics& g)
     drawCard(2,
              "RAM RSS",
              juce::String(juce::roundToInt(currentSnapshot.processRamMB)) + " MB",
-             "4S: " + juce::String(currentStems4MB, 1)
-                 + " | 2S: " + juce::String(currentStems2MB, 1) + " MB",
+             "RAM Stems 4S: " + juce::String(currentStems4MB, 1) + " MB",
              kTextPrimary);
 
+    auto miniStage = [](DeckPlayer::ActiveStemStage st, int d, int tot) -> juce::String
+    {
+        switch (st)
+        {
+            case DeckPlayer::ActiveStemStage::Separating:
+                return juce::String((tot > 0) ? juce::jlimit(12, 99, (int)std::round(100.0 * d / tot)) : 12) + "%";
+            case DeckPlayer::ActiveStemStage::Ready:
+                return "4S";
+            case DeckPlayer::ActiveStemStage::Off:
+            default:
+                return "OFF";
+        }
+    };
     drawCard(3,
-             LanguageManager::trUtf8("COLAS ACTIVAS", "ACTIVE QUEUES"),
-             LanguageManager::trUtf8("Stems: ", "Stems: ") + juce::String(currentStemsQueue),
-             LanguageManager::trUtf8("Escáner: ", "Scanner: ") + juce::String(currentScannerQueue),
-             (currentStemsQueue + currentScannerQueue) > 0 ? kAmberWarn : kTextSecondary);
+             LanguageManager::trUtf8("STEMS EN RAM", "STEMS IN RAM"),
+             "D1:" + miniStage(currentDeck1Stage, currentDeck1Prog4Done, currentDeck1Prog4Total)
+                 + " D2:" + miniStage(currentDeck2Stage, currentDeck2Prog4Done, currentDeck2Prog4Total),
+             currentSpleeterTelemetry.active
+                 ? currentSpleeterTelemetry.statusText
+                 : (LanguageManager::trUtf8("0 MB en disco | Q:", "0 MB on disk | Q:") + juce::String(currentScannerQueue)),
+             (currentSpleeterTelemetry.active || currentScannerQueue > 0) ? kAmberWarn : kTextSecondary);
 
     area.removeFromTop(10);
 
@@ -558,7 +654,7 @@ void PerfMonitorComponent::paint(juce::Graphics& g)
     const int colCallsW = 78;
     const int colAvgW = 84;
     const int colPeakW = 84;
-    const int colStatusW = 122;
+    const int colStatusW = 176;
     const int colNameW = juce::jmax(120, w - (colCallsW + colAvgW + colPeakW + colStatusW + 16));
     const int xName = colHeader.getX() + 8;
     const int xCalls = xName + colNameW;

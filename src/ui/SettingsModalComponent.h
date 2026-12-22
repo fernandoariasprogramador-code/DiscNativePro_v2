@@ -64,9 +64,7 @@ private:
     void refreshPodcastRecordings();
     void exportPodcastMp3();
     void updateRecordingFolderUI();
-    void updateStemsPrecalcButton();
-    enum class StemsModel { fourStem, twoStem };
-    void startStemsModelDownload(StemsModel which);
+    void startStemsModelDownload();
     void refreshAiModelOptions();
     void refreshQrCodeDjStatus();
 
@@ -113,15 +111,10 @@ private:
     juce::Label recSectionLabel;
     juce::Label recFolderDescLabel;
 
-    // --- Tab 0: Stems (separación automática) — estado del binario demucs ---
+    // --- Tab 0: Stems (Spleeter 4-Stems ONNX 100 % en RAM) ---
     juce::Label stemsSectionLabel;
     juce::Label stemsStatusDescLabel;
-    juce::Label stemsModeLabel;
-    juce::ComboBox stemsModeCombo;
-    DjButton stemsPrecalcBtn;
-    DjButton stemsClearCacheBtn;
-    DjButton stemsDownloadBtn; // P77: descarga del modelo 4-stem si falta
-    DjButton stems2DownloadBtn;
+    DjButton stemsDownloadBtn;
     juce::TextEditor recFolderEditor;
     DjButton recBrowseBtn;
     DjButton recOpenBtn;

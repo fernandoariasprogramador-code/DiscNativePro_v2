@@ -1,106 +1,44 @@
 #include "StemSeparationService.h"
-#include "LibraryCacheManager.h"
-#include "OnnxStemEngine.h"
-#include "../audio/ProjectAudioFormats.h"
-
-#include <juce_audio_formats/juce_audio_formats.h>
+#include "PerfMonitor.h"
 #include <juce_events/juce_events.h>
-
-#include <algorithm>
-#include <mutex>
-#include <vector>
+#include <array>
 
 std::atomic<int> StemSeparationService::modelAvailable { 0 };
 std::atomic<bool> StemSeparationService::audioPlaybackActive { false };
 
 namespace
 {
-std::mutex& cacheOpsMutex()
-{
-    static std::mutex m;
-    return m;
-}
+constexpr double kIdleReleaseMs = 30000.0;
 
-struct StemCacheEntry
+struct ExpectedSpleeterModel
 {
-    juce::File dir;
-    juce::int64 bytes = 0;
-    juce::Time lastUsed;
+    const char* stemName;
+    const char* fileName;
+    const char* url;
+    juce::int64 expectedBytes;
 };
 
-juce::int64 directorySizeBytes(const juce::File& dir)
-{
-    juce::int64 total = 0;
-    juce::Array<juce::File> files;
-    dir.findChildFiles(files, juce::File::findFiles, true);
-    for (const auto& f : files)
-        total += f.getSize();
-    return total;
-}
+constexpr std::array<ExpectedSpleeterModel, 4> kExpectedFp16Models {{
+    { "Vocals", "vocals.wide.fp16.onnx", "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/vocals.wide.fp16.onnx", 19681064 },
+    { "Drums",  "drums.wide.fp16.onnx",  "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/drums.wide.fp16.onnx",  19681063 },
+    { "Bass",   "bass.wide.fp16.onnx",   "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/bass.wide.fp16.onnx",   19681062 },
+    { "Other",  "other.wide.fp16.onnx",  "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/other.wide.fp16.onnx",  19681063 }
+}};
 
-bool isDirActivelyStreaming(const juce::File& dir)
+juce::File userSpleeterModelsDir()
 {
-    return dir.getChildFile("vocals.part.wav").existsAsFile()
-        || dir.getChildFile("instrumental.part.wav").existsAsFile();
-}
-// Las dos raíces se calculan sin efectos secundarios: la migración necesita leer la
-// vieja mientras stemsRoot() se está inicializando, y reentrarla desde ahí sería una
-// inicialización recursiva de su static (UB).
-
-juce::File currentStemsRootPath()
-{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
 #if JUCE_MAC
-    // macOS: ~/Library/Application Support/DiscNativePro/stems — no cambia nada, los
-    // datos ya viven ahí.
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-               .getChildFile("Application Support/DiscNativePro/stems");
+        .getChildFile("Application Support/DiscNativePro/models/spleeter4");
 #else
-    // Windows/Linux: userApplicationDataDirectory ya es %APPDATA% o ~/.config, así que
-    // añadirle "Application Support" (convención de macOS) creaba una ruta duplicada.
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-               .getChildFile("DiscNativePro/stems");
+        .getChildFile("DiscNativePro/models/spleeter4");
 #endif
 }
 
-juce::File legacyStemsRootPath()
+void deleteLegacyStemDirIfPresent(const juce::File& dir)
 {
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-               .getChildFile("Application Support/DiscNativePro/stems");
-}
-
-// Trae los subdirectorios de una raíz a la otra. Solo mueve si el destino no existe
-// (nunca pisa) y nunca borra la carpeta vieja: una migración fallida queda
-// recuperable a mano. moveFileTo es rename()/MoveFile, que mueve el árbol completo.
-void migrateStemsChildren(const juce::File& from, const juce::File& to)
-{
-    if (from == to || !from.isDirectory())
-        return;
-
-    juce::Array<juce::File> dirs;
-    from.findChildFiles(dirs, juce::File::findDirectories, false);
-    if (dirs.isEmpty())
-        return;
-
-    to.createDirectory();
-    for (const auto& d : dirs)
-    {
-        const auto target = to.getChildFile(d.getFileName());
-        if (target.exists())
-            continue;
-        d.moveFileTo(target);
-    }
-}
-
-void migrateLegacyStemsDirs()
-{
-    const auto legacy = legacyStemsRootPath();
-    const auto current = currentStemsRootPath();
-
-    migrateStemsChildren(legacy, current);
-    // stems2 vive como hermano de stems (stemsRoot().getParentDirectory()/stems2),
-    // no adentro, así que tiene su propia carpeta que traer.
-    migrateStemsChildren(legacy.getParentDirectory().getChildFile("stems2"),
-                         current.getParentDirectory().getChildFile("stems2"));
+    if (dir.isDirectory())
+        dir.deleteRecursively();
 }
 } // namespace
 
@@ -111,200 +49,48 @@ StemSeparationService& StemSeparationService::getInstance()
 }
 
 StemSeparationService::StemSeparationService()
-    : juce::Thread("StemSeparation"), engine(std::make_unique<OnnxStemEngine>())
+    : juce::Thread("StemSeparation"), engine(std::make_unique<SpleeterStemEngine>())
 {
+    juce::Thread::launch([]()
+    {
+        cleanupLegacyDiskStemCaches();
+    });
     startThread(juce::Thread::Priority::background);
 }
 
 StemSeparationService::~StemSeparationService()
 {
-    stopThread(3000);
+    shutdown();
 }
 
-juce::File StemSeparationService::stemsRoot()
+void StemSeparationService::cleanupLegacyDiskStemCaches()
 {
-    // Una vez por proceso, antes de createDirectory(): todo lector de caché pasa por
-    // acá, así que la ruta nueva ya existe cuando alguien la consulta.
-    static const bool migrated = []
+    const auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+#if JUCE_MAC
+    const auto base = appData.getChildFile("Application Support/DiscNativePro");
+    deleteLegacyStemDirIfPresent(base.getChildFile("stems"));
+    deleteLegacyStemDirIfPresent(base.getChildFile("stems2"));
+    deleteLegacyStemDirIfPresent(base.getChildFile("stems_spleeter"));
+#else
+    const auto base = appData.getChildFile("DiscNativePro");
+    const auto legacyBase = appData.getChildFile("Application Support/DiscNativePro");
+    for (const auto& b : { base, legacyBase })
     {
-        migrateLegacyStemsDirs();
-        return true;
-    }();
-    juce::ignoreUnused(migrated);
-
-    auto dir = currentStemsRootPath();
-    dir.createDirectory();
-    return dir;
-}
-
-juce::File StemSeparationService::legacyStemsRoot()
-{
-    return legacyStemsRootPath();
-}
-
-juce::String StemSeparationService::signatureFor(const juce::File& audioFile)
-{
-    const auto canonical = audioFile.getFullPathName();
-    const auto modTime = audioFile.getLastModificationTime().toMilliseconds();
-    const auto size = audioFile.getSize();
-    return juce::String::toHexString(canonical.hashCode64()) + "-"
-         + juce::String(modTime) + "-" + juce::String(size);
-}
-
-juce::String StemSeparationService::stemsDirFor(const juce::File& audioFile)
-{
-    if (!audioFile.existsAsFile())
-        return {};
-    auto dir = stemsRoot().getChildFile(signatureFor(audioFile));
-    static const char* names[] = { "vocals.wav", "drums.wav", "bass.wav", "other.wav" };
-    for (auto* n : names)
-        if (!dir.getChildFile(n).existsAsFile())
-            return {};
-    return dir.getFullPathName();
-}
-
-juce::File StemSeparationService::stems2CacheDirFor(const juce::File& audioFile)
-{
-    return stemsRoot().getParentDirectory().getChildFile("stems2")
-               .getChildFile(signatureFor(audioFile));
-}
-
-juce::File StemSeparationService::stems2DirFor(const juce::File& audioFile)
-{
-    if (!audioFile.existsAsFile())
-        return {};
-    auto dir = stems2CacheDirFor(audioFile);
-    if (!dir.getChildFile("vocals.wav").existsAsFile()
-        || !dir.getChildFile("instrumental.wav").existsAsFile())
-        return {};
-    return dir;
-}
-
-juce::File StemSeparationService::stems2Root()
-{
-    auto dir = stemsRoot().getParentDirectory().getChildFile("stems2");
-    dir.createDirectory();
-    return dir;
-}
-
-void StemSeparationService::touchCacheDir(const juce::File& dir)
-{
-    if (!dir.isDirectory())
-        return;
-    const auto now = juce::Time::getCurrentTime();
-    (void) dir.setLastModificationTime(now);
-    auto vocals = dir.getChildFile("vocals.wav");
-    if (vocals.existsAsFile())
-        (void) vocals.setLastModificationTime(now);
-}
-
-void StemSeparationService::enforceCacheLimit(int maxMB)
-{
-    std::lock_guard<std::mutex> lock(cacheOpsMutex());
-
-    const juce::int64 limitBytes = (juce::int64) juce::jmax(0, maxMB) * 1024 * 1024;
-    std::vector<StemCacheEntry> entries;
-    juce::int64 totalBytes = 0;
-
-    auto collectRoot = [&](const juce::File& root)
-    {
-        if (!root.isDirectory())
-            return;
-        juce::Array<juce::File> dirs;
-        root.findChildFiles(dirs, juce::File::findDirectories, false);
-        for (const auto& d : dirs)
-        {
-            if (isDirActivelyStreaming(d))
-                continue;
-            const juce::int64 bytes = directorySizeBytes(d);
-            auto used = d.getLastModificationTime();
-            const auto vocals = d.getChildFile("vocals.wav");
-            if (vocals.existsAsFile())
-            {
-                const auto vTime = vocals.getLastModificationTime();
-                if (vTime > used)
-                    used = vTime;
-            }
-            entries.push_back({ d, bytes, used });
-            totalBytes += bytes;
-        }
-    };
-
-    collectRoot(stemsRoot());
-    collectRoot(stems2Root());
-
-    if (totalBytes <= limitBytes)
-        return;
-
-    std::sort(entries.begin(), entries.end(), [](const StemCacheEntry& a, const StemCacheEntry& b) {
-        return a.lastUsed < b.lastUsed;
-    });
-
-    int removed = 0;
-    for (const auto& e : entries)
-    {
-        if (totalBytes <= limitBytes)
-            break;
-        if (e.dir.deleteRecursively())
-        {
-            totalBytes -= e.bytes;
-            ++removed;
-        }
+        deleteLegacyStemDirIfPresent(b.getChildFile("stems"));
+        deleteLegacyStemDirIfPresent(b.getChildFile("stems2"));
+        deleteLegacyStemDirIfPresent(b.getChildFile("stems_spleeter"));
     }
-
-    if (removed > 0)
-    {
-        juce::Logger::writeToLog("StemSeparationService: caché LRU podada a "
-                                 + juce::String(maxMB) + " MB (" + juce::String(removed)
-                                 + " carpetas eliminadas)");
-    }
-}
-
-void StemSeparationService::clearAllStemsCache()
-{
-    std::lock_guard<std::mutex> lock(cacheOpsMutex());
-
-    int removed = 0;
-    auto wipeRoot = [&](const juce::File& root)
-    {
-        if (!root.isDirectory())
-            return;
-        juce::Array<juce::File> dirs;
-        root.findChildFiles(dirs, juce::File::findDirectories, false);
-        for (const auto& d : dirs)
-        {
-            if (isDirActivelyStreaming(d))
-                continue;
-            if (d.deleteRecursively())
-                ++removed;
-        }
-    };
-
-    wipeRoot(stemsRoot());
-    wipeRoot(stems2Root());
-
-    juce::Logger::writeToLog("StemSeparationService: caché de stems limpiada manualmente ("
-                             + juce::String(removed) + " carpetas eliminadas)");
-}
-
-void StemSeparationService::setAudioPlaybackActive(bool active)
-{
-    audioPlaybackActive.store(active, std::memory_order_relaxed);
-}
-
-bool StemSeparationService::isAudioPlaybackActive()
-{
-    return audioPlaybackActive.load(std::memory_order_relaxed);
+#endif
 }
 
 bool StemSeparationService::isModelAvailable()
 {
     int expected = 0;
     if (modelAvailable.compare_exchange_strong(expected, -1))
-        modelAvailable.store(OnnxStemEngine::isModelAvailable() ? 1 : 2);
+        modelAvailable.store(SpleeterStemEngine::isModelSetAvailable(SpleeterStemEngine::Variant::Auto) ? 1 : 2);
 
     while (modelAvailable.load() == -1)
-        juce::Thread::sleep(10);
+        juce::Thread::sleep(5);
     return modelAvailable.load() == 1;
 }
 
@@ -323,39 +109,55 @@ void StemSeparationService::resetModelAvailabilityCache()
     }
 }
 
-juce::File StemSeparationService::modelFile()
+std::array<StemSeparationService::ModelFileInfo, 4> StemSeparationService::getModelFilesStatus()
 {
-    static const juce::String name = "htdemucs_fp32.onnx";
-    // Misma prioridad que OnnxStemEngine::modelFile(): bundle → exe → app support.
-    return OnnxStemEngine::modelFile();
+    std::array<ModelFileInfo, 4> out;
+    for (size_t i = 0; i < 4; ++i)
+    {
+        const auto& m = kExpectedFp16Models[i];
+        const auto f = SpleeterStemEngine::modelFileForStem((int) i, SpleeterStemEngine::Variant::Auto);
+        out[i] = ModelFileInfo {
+            m.stemName,
+            m.fileName,
+            m.url,
+            m.expectedBytes,
+            f.existsAsFile()
+        };
+    }
+    return out;
 }
 
-void StemSeparationService::downloadModelIfMissingAsync(
-    const juce::String& url,
-    const juce::String& name,
-    juce::int64 expectedBytes,
-    std::function<void(bool, const juce::String&)> onComplete,
-    std::function<void(float)> onProgress)
+void StemSeparationService::downloadMissingModelsAsync(
+    std::function<void(bool ok, const juce::String& error)> onComplete,
+    std::function<void(float progress)> onProgress)
 {
-    if (url.isEmpty())
+    juce::Thread::launch([onComplete, onProgress]()
     {
-        if (onComplete)
-            juce::MessageManager::callAsync([onComplete]() { onComplete(false, "URL de descarga vacía."); });
-        return;
-    }
-
-    juce::Thread::launch([url, name, expectedBytes, onComplete, onProgress]()
-    {
-        const auto destDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-#if JUCE_MAC
-                                 .getChildFile("Application Support/DiscNativePro/models");
-#else
-                                 .getChildFile("DiscNativePro/models");
-#endif
+        const auto destDir = userSpleeterModelsDir();
         destDir.createDirectory();
-        auto target = destDir.getChildFile(name);
 
-        if (target.existsAsFile() && target.getSize() == expectedBytes)
+        struct PendingDl
+        {
+            ExpectedSpleeterModel meta;
+            juce::File target;
+        };
+        std::vector<PendingDl> missing;
+        juce::int64 totalDownloadBytes = 0;
+
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto& m = kExpectedFp16Models[(size_t) i];
+            const auto existing = SpleeterStemEngine::modelFileForStem(i, SpleeterStemEngine::Variant::WideFp16);
+            if (existing.existsAsFile())
+                continue;
+            const auto localTarget = destDir.getChildFile(m.fileName);
+            if (localTarget.existsAsFile() && localTarget.getSize() == m.expectedBytes)
+                continue;
+            missing.push_back({ m, localTarget });
+            totalDownloadBytes += m.expectedBytes;
+        }
+
+        if (missing.empty())
         {
             resetModelAvailabilityCache();
             if (onProgress)
@@ -365,265 +167,319 @@ void StemSeparationService::downloadModelIfMissingAsync(
             return;
         }
 
-        juce::TemporaryFile download(target);
-
-        juce::URL dlUrl(url);
-        std::unique_ptr<juce::InputStream> stream(dlUrl.createInputStream(
-            juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
-                .withConnectionTimeoutMs(20000)
-                .withNumRedirectsToFollow(10)
-                .withExtraHeaders("User-Agent: DiscNativePro-ModelDownloader\r\n"
-                                  "Accept: application/octet-stream\r\n")));
-
-        if (stream == nullptr)
-        {
-            if (onComplete)
-                juce::MessageManager::callAsync([onComplete]() { onComplete(false, "No se pudo conectar al servidor de descargas."); });
-            return;
-        }
-
-        std::unique_ptr<juce::FileOutputStream> out(download.getFile().createOutputStream());
-        if (out == nullptr || !out->openedOk())
-        {
-            if (onComplete)
-                juce::MessageManager::callAsync([onComplete]() { onComplete(false, "No se pudo escribir el modelo en disco."); });
-            return;
-        }
-
-        constexpr juce::int64 bufferSize = 64 * 1024;
-        juce::HeapBlock<char> buffer((size_t)bufferSize);
-        juce::int64 bytesWritten = 0;
-        const juce::int64 totalBytes = expectedBytes > 0 ? expectedBytes : stream->getTotalLength();
+        juce::int64 accumulatedBytes = 0;
         int lastPct = -1;
-        while (!stream->isExhausted())
+        juce::String errorMsg;
+        bool allOk = true;
+
+        for (const auto& item : missing)
         {
-            int read = stream->read(buffer.get(), (int)bufferSize);
-            if (read <= 0)
-                break;
-            if (!out->write(buffer.get(), (size_t)read))
-                break;
-            bytesWritten += read;
-            if (onProgress && totalBytes > 0)
+            juce::TemporaryFile tmp(item.target);
+            juce::URL dlUrl(item.meta.url);
+            std::unique_ptr<juce::InputStream> stream(dlUrl.createInputStream(
+                juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
+                    .withConnectionTimeoutMs(25000)
+                    .withNumRedirectsToFollow(10)
+                    .withExtraHeaders("User-Agent: DiscNativePro-ModelDownloader\r\n"
+                                      "Accept: application/octet-stream\r\n")));
+
+            if (stream == nullptr)
             {
-                const float frac = juce::jlimit(0.0f, 1.0f, (float)((double)bytesWritten / (double)totalBytes));
-                const int pct = (int)(frac * 100.0f);
-                if (pct != lastPct)
+                allOk = false;
+                errorMsg = juce::String("No se pudo conectar para descargar ") + item.meta.fileName;
+                break;
+            }
+
+            std::unique_ptr<juce::FileOutputStream> out(tmp.getFile().createOutputStream());
+            if (out == nullptr || !out->openedOk())
+            {
+                allOk = false;
+                errorMsg = juce::String("No se pudo escribir ") + item.meta.fileName + " en disco.";
+                break;
+            }
+
+            constexpr juce::int64 kBufSize = 64 * 1024;
+            juce::HeapBlock<char> buf((size_t) kBufSize);
+            juce::int64 fileBytes = 0;
+
+            while (!stream->isExhausted())
+            {
+                const int n = stream->read(buf.get(), (int) kBufSize);
+                if (n <= 0)
+                    break;
+                if (!out->write(buf.get(), (size_t) n))
+                    break;
+                fileBytes += n;
+                accumulatedBytes += n;
+
+                if (onProgress && totalDownloadBytes > 0)
                 {
-                    lastPct = pct;
-                    juce::MessageManager::callAsync([onProgress, frac]() { onProgress(frac); });
+                    const float frac = juce::jlimit(0.0f, 1.0f, (float) ((double) accumulatedBytes / (double) totalDownloadBytes));
+                    const int pct = (int) (frac * 100.0f);
+                    if (pct != lastPct)
+                    {
+                        lastPct = pct;
+                        juce::MessageManager::callAsync([onProgress, frac]() { onProgress(frac); });
+                    }
                 }
             }
-        }
-        out->flush();
-        const bool written = out->getStatus().wasOk() && bytesWritten == expectedBytes;
-        out.reset();
 
-        const bool ok = written && download.getFile().getSize() == expectedBytes
-                                && download.overwriteTargetFileWithTemporary();
-        if (ok)
+            out->flush();
+            const bool writeOk = out->getStatus().wasOk() && fileBytes == item.meta.expectedBytes;
+            out.reset();
+
+            if (!writeOk || tmp.getFile().getSize() != item.meta.expectedBytes || !tmp.overwriteTargetFileWithTemporary())
+            {
+                allOk = false;
+                errorMsg = juce::String("Descarga incompleta de ") + item.meta.fileName
+                         + " (" + juce::String(fileBytes / (1024 * 1024)) + " MB).";
+                break;
+            }
+        }
+
+        if (allOk)
             resetModelAvailabilityCache();
 
         if (onComplete)
-        {
-            const juce::String err = ok ? juce::String()
-                                        : juce::String("La descarga no completó: ") + juce::String(bytesWritten / (1024 * 1024)) + " MB.";
-            juce::MessageManager::callAsync([onComplete, ok, err]() { onComplete(ok, err); });
-        }
+            juce::MessageManager::callAsync([onComplete, allOk, errorMsg]() { onComplete(allOk, errorMsg); });
     });
 }
 
-bool StemSeparationService::maybeEnqueue(const juce::File& audioFile)
+void StemSeparationService::setAudioPlaybackActive(bool active)
 {
-    if (!audioFile.existsAsFile())
-        return false;
+    audioPlaybackActive.store(active, std::memory_order_relaxed);
+}
 
-    // Ya separada: solo asegura el estado en el caché.
-    if (stemsDirFor(audioFile).isNotEmpty())
+bool StemSeparationService::isAudioPlaybackActive()
+{
+    return audioPlaybackActive.load(std::memory_order_relaxed);
+}
+
+StemSeparationService::TelemetrySnapshot StemSeparationService::getTelemetry() const
+{
+    std::lock_guard<std::mutex> lk(telemetryMutex);
+    TelemetrySnapshot snap = telemetry;
+    snap.modelFound = isModelAvailable();
+    if (engine != nullptr)
     {
-        LibraryCacheManager::getInstance().updateStemsStatus(audioFile, "ready",
-                                                             stemsDirFor(audioFile));
-        return false;
+        snap.sessionLoaded = engine->isInitialised();
+        snap.threadCount = engine->getThreadCount();
+        if (snap.lastError.isEmpty())
+            snap.lastError = engine->getLastError();
     }
+    return snap;
+}
 
-    // Misma política que DeckPlayer: los stems se cargan a RAM solo para
-    // pistas ≤ 900 s; separar una mezcla larga sería trabajo (y ~50 bytes por
-    // muestra) que nunca se va a usar.
-    {
-        juce::AudioFormatManager fmt;
-        ProjectAudioFormats::registerAll(fmt);
-        std::unique_ptr<juce::AudioFormatReader> r(fmt.createReaderFor(audioFile));
-        if (r == nullptr)
-            return false;
-        const auto durSec = (double)r->lengthInSamples / juce::jmax(1.0, r->sampleRate);
-        if (durSec <= 0.0 || durSec > 900.0)
-            return false;
-    }
-
-    if (!isModelAvailable())
-        return false; // sin modelo embebido: la cola no encola (Settings muestra el hint)
-
-    const auto firma = signatureFor(audioFile);
+void StemSeparationService::requestDeckSeparation(RamJobRequest req)
+{
+    if (req.deckIndex < 0 || req.deckIndex > 1 || !req.audioFile.existsAsFile() || !isModelAvailable())
+        return;
 
     {
-        std::lock_guard<std::mutex> lock(stateMutex);
-        if (inQueue.count(firma) > 0 || firma == processingFirma || failed.count(firma) > 0)
-            return false;
-        queue.push_back(audioFile);
-        inQueue.insert(firma);
+        std::lock_guard<std::mutex> lk(jobMutex);
+        if (shuttingDown)
+            return;
+        if (activeDeckIndex == req.deckIndex && activeGeneration != req.generation)
+            activeCancel.store(true, std::memory_order_release);
+        pendingJobs[(size_t) req.deckIndex] = std::make_unique<RamJobRequest>(std::move(req));
     }
-
-    LibraryCacheManager::getInstance().updateStemsStatus(audioFile, "processing", {});
+    jobCv.notify_all();
     notify();
-    return true;
 }
 
-int StemSeparationService::getQueueCount()
+void StemSeparationService::cancelDeckJob(int deckIndex, bool waitForCompletion)
 {
-    std::lock_guard<std::mutex> lock(stateMutex);
-    return (int)queue.size() + (processingFirma.isNotEmpty() ? 1 : 0);
-}
+    if (deckIndex < 0 || deckIndex > 1)
+        return;
 
-void StemSeparationService::enqueueBatchAsync(const std::vector<juce::File>& files,
-                                              std::function<void(int)> onDone)
-{
-    auto pending = std::make_shared<std::vector<juce::File>>(files);
-    auto callback = std::make_shared<std::function<void(int)>>(std::move(onDone));
-    juce::Thread::launch([this, pending, callback]()
+    std::unique_lock<std::mutex> lk(jobMutex);
+    pendingJobs[(size_t) deckIndex].reset();
+    if (activeDeckIndex == deckIndex)
     {
-        int enqueued = 0;
-        for (const auto& f : *pending)
-            if (maybeEnqueue(f))
-                ++enqueued;
-        juce::MessageManager::callAsync([callback, enqueued]()
-        {
-            if (*callback)
-                (*callback)(enqueued);
-        });
-    });
-}
-
-
-
-bool StemSeparationService::isProcessingPath (const juce::String& fullPath) const
-{
-    const auto h = (juce::uint64) fullPath.hashCode64();
-    return h != 0 && uiProcessingHash.load (std::memory_order_acquire) == h;
-}
-
-float StemSeparationService::getProgressForPath (const juce::String& fullPath) const
-{
-    // Sin mutex ni disco: solo atomics. Si viene vacio, devuelve el avance del
-    // trabajo en curso sea cual sea.
-    if (uiProcessingHash.load (std::memory_order_acquire) == 0)
-        return -1.0f;
-    if (fullPath.isNotEmpty() && ! isProcessingPath (fullPath))
-        return -1.0f;
-    return engine != nullptr ? engine->getProgress() : -1.0f;
-}
-StemSeparationService::Status StemSeparationService::getStatus(const juce::File& audioFile)
-{
-    if (stemsDirFor(audioFile).isNotEmpty())
-        return Status::Ready;
-
-    const auto firma = signatureFor(audioFile);
-    std::lock_guard<std::mutex> lock(stateMutex);
-    if (firma == processingFirma)
-        return Status::Processing;
-    if (inQueue.count(firma) > 0)
-        return Status::Queued;
-    if (failed.count(firma) > 0)
-        return Status::Failed;
-    return Status::None;
-}
-
-void StemSeparationService::run()
-{
-    // Poda LRU inicial en segundo plano sin bloquear el arranque de la UI.
-    enforceCacheLimit(kDefaultMaxCacheMB);
-
-    while (!threadShouldExit())
-    {
-        juce::File next;
-        bool haveNext = false;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            processingFirma = {};
-            if (!queue.empty())
-            {
-                next = queue.front();
-                queue.pop_front();
-                inQueue.erase(signatureFor(next));
-                if (engine != nullptr) engine->resetProgress();   // sin esto se ve el 100% del trabajo anterior
-                processingFirma = signatureFor(next);
-                uiProcessingHash.store ((juce::uint64) next.getFullPathName().hashCode64(),
-                                        std::memory_order_release);
-                haveNext = true;
-            }
-        }
-
-        // Sin trabajo: esperar SIN retener stateMutex (si se durmiera con el
-        // lock tomado, maybeEnqueue del hilo de mensajes se bloquearía antes
-        // de poder hacer notify() → deadlock de carga de deck).
-        if (!haveNext)
-        {
-            wait(-1); // hasta notify() de maybeEnqueue
-            continue;
-        }
-
-        const auto firma = processingFirma;
-
-        const bool ok = separateOne(next, firma);
-
-        {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            processingFirma = {};
-            uiProcessingHash.store (0, std::memory_order_release);
-            if (!ok)
-                failed.insert(firma);
-        }
-
-        // Pequeña pausa entre pistas para no mantener el CPU al 100 % seguido.
-        wait(500);
+        activeCancel.store(true, std::memory_order_release);
+        if (waitForCompletion)
+            jobCv.wait(lk, [&]() { return activeDeckIndex != deckIndex; });
     }
 }
 
 void StemSeparationService::shutdown()
 {
-    stopThread(5000); // la cancelación entre chunks termina en ≤ ~2.5 s
-    engine->shutdown();
+    {
+        std::lock_guard<std::mutex> lk(jobMutex);
+        shuttingDown = true;
+        pendingJobs[0].reset();
+        pendingJobs[1].reset();
+        activeCancel.store(true, std::memory_order_release);
+    }
+    jobCv.notify_all();
+    signalThreadShouldExit();
+    stopThread(5000);
+
+    if (engine != nullptr)
+        engine->shutdown();
 }
 
-bool StemSeparationService::separateOne(const juce::File& audioFile, const juce::String& firma)
+void StemSeparationService::run()
 {
-    if (threadShouldExit())
-        return false;
+    double lastJobDoneMs = juce::Time::getMillisecondCounterHiRes();
 
-    auto finalDir = stemsRoot().getChildFile(firma);
-    finalDir.createDirectory();
-
-    // El motor escribe los 4 WAVs (44.1 kHz PCM16) directo al caché definitivo.
-    if (!engine->separate(audioFile, finalDir,
-                          [this]() { return threadShouldExit(); },
-                          []() { return isAudioPlaybackActive(); }))
+    while (!threadShouldExit())
     {
-        finalDir.deleteRecursively();
-        return false;
-    }
+        std::unique_ptr<RamJobRequest> nextJob;
 
-    static const char* names[] = { "vocals.wav", "drums.wav", "bass.wav", "other.wav" };
-    for (auto* n : names)
-        if (!finalDir.getChildFile(n).existsAsFile())
         {
-            finalDir.deleteRecursively();
-            return false;
+            std::unique_lock<std::mutex> lk(jobMutex);
+            auto hasPending = [&]() { return pendingJobs[0] != nullptr || pendingJobs[1] != nullptr; };
+            if (!hasPending() && !shuttingDown)
+            {
+                jobCv.wait_for(lk, std::chrono::milliseconds(500), [&]()
+                {
+                    return shuttingDown || hasPending() || threadShouldExit();
+                });
+            }
+
+            if (shuttingDown || threadShouldExit())
+                break;
+
+            // Priorizar la bandeja cuyo cursor aún no está cubierto (splitDone[cursorSplit] == false).
+            int chosen = -1;
+            if (pendingJobs[0] != nullptr && pendingJobs[1] != nullptr)
+            {
+                const bool cov0 = pendingJobs[0]->isCursorCovered && pendingJobs[0]->isCursorCovered();
+                const bool cov1 = pendingJobs[1]->isCursorCovered && pendingJobs[1]->isCursorCovered();
+                if (cov0 && !cov1)
+                    chosen = 1;
+                else
+                    chosen = 0;
+            }
+            else if (pendingJobs[0] != nullptr)
+            {
+                chosen = 0;
+            }
+            else if (pendingJobs[1] != nullptr)
+            {
+                chosen = 1;
+            }
+
+            if (chosen >= 0)
+            {
+                nextJob = std::move(pendingJobs[(size_t) chosen]);
+                activeDeckIndex = chosen;
+                activeGeneration = nextJob->generation;
+                activeCancel.store(false, std::memory_order_release);
+            }
         }
 
-    // Marcador de versión (de cara a futuras migraciones de formato).
-    finalDir.getChildFile("stems.json").replaceWithText("{ \"version\": 1 }");
-    touchCacheDir(finalDir);
-    enforceCacheLimit(kDefaultMaxCacheMB);
+        if (nextJob == nullptr)
+        {
+            const double idleElapsedMs = juce::Time::getMillisecondCounterHiRes() - lastJobDoneMs;
+            if (engine != nullptr && engine->isInitialised() && idleElapsedMs >= kIdleReleaseMs)
+            {
+                engine->releaseSessions();
+                std::lock_guard<std::mutex> tlk(telemetryMutex);
+                telemetry.statusText = "En espera (sesiones liberadas)";
+            }
+            continue;
+        }
 
-    LibraryCacheManager::getInstance().updateStemsStatus(audioFile, "ready",
-                                                         finalDir.getFullPathName());
-    return true;
+        runJob(std::move(*nextJob));
+        lastJobDoneMs = juce::Time::getMillisecondCounterHiRes();
+
+        {
+            std::lock_guard<std::mutex> lk(jobMutex);
+            activeDeckIndex = -1;
+            activeGeneration = 0;
+            activeCancel.store(false, std::memory_order_release);
+        }
+        jobCv.notify_all();
+    }
+
+    if (engine != nullptr)
+        engine->shutdown();
+}
+
+bool StemSeparationService::runJob(RamJobRequest req)
+{
+    PERF_SCOPE(PerfMetricId::SpleeterWorker);
+
+    if (req.isStillRelevant && !req.isStillRelevant())
+        return false;
+
+    {
+        std::lock_guard<std::mutex> tlk(telemetryMutex);
+        telemetry.active = true;
+        telemetry.activeDeck = req.deckIndex;
+        telemetry.completedSplits = 0;
+        telemetry.totalSplits = 0;
+        telemetry.xRealtime = 0.0;
+        telemetry.lastSplitMs = 0.0;
+        telemetry.trackName = req.audioFile.getFileName();
+        telemetry.statusText = "D" + juce::String(req.deckIndex + 1) + " · Init/Decode...";
+        telemetry.lastError.clear();
+    }
+
+    auto shouldCancel = [&]() -> bool
+    {
+        if (threadShouldExit() || shuttingDown || activeCancel.load(std::memory_order_acquire))
+            return true;
+        if (req.isStillRelevant && !req.isStillRelevant())
+            return true;
+        return false;
+    };
+
+    int doneCount = 0;
+    const auto stats = engine->separateTrackInMemory(
+        req.audioFile,
+        req.initialCursorSeconds,
+        shouldCancel,
+        [&](int splitIndex, int totalSplits, int startSample, int endSample,
+            const std::array<const float*, 4>& stemL,
+            const std::array<const float*, 4>& stemR,
+            int blockLen, double splitMs)
+        {
+            if (req.onBlockReady)
+                req.onBlockReady(splitIndex, totalSplits, startSample, endSample, stemL, stemR, blockLen, splitMs);
+
+            if (splitMs > 0.0 || startSample == splitIndex * SpleeterStemEngine::kSplitSamples)
+            {
+                ++doneCount;
+                const double splitAudioSec = (double) juce::jmax(1, blockLen) / (double) SpleeterStemEngine::kSampleRate;
+                const double xRt = (splitMs > 0.5) ? (splitAudioSec * 1000.0 / splitMs) : 0.0;
+                std::lock_guard<std::mutex> tlk(telemetryMutex);
+                telemetry.completedSplits = doneCount;
+                telemetry.totalSplits = totalSplits;
+                telemetry.lastSplitMs = splitMs;
+                telemetry.xRealtime = xRt;
+                telemetry.statusText = "D" + juce::String(req.deckIndex + 1)
+                                     + " · " + juce::String(doneCount) + "/" + juce::String(totalSplits)
+                                     + (xRt > 0.0 ? (" (" + juce::String(xRt, 1) + "x)") : juce::String());
+            }
+        });
+
+    {
+        std::lock_guard<std::mutex> tlk(telemetryMutex);
+        telemetry.active = false;
+        telemetry.activeDeck = -1;
+        if (stats.ok)
+        {
+            telemetry.completedSplits = stats.numSplits;
+            telemetry.totalSplits = stats.numSplits;
+            telemetry.xRealtime = stats.xRealtime;
+            telemetry.statusText = "En espera (RAM " + juce::String(stats.xRealtime, 1) + "x)";
+        }
+        else
+        {
+            telemetry.lastError = stats.error;
+            telemetry.statusText = (stats.error == "cancelled") ? "En espera" : ("Error: " + stats.error);
+        }
+    }
+
+    if (req.onFinished && !shuttingDown)
+    {
+        const bool ok = stats.ok;
+        const juce::String err = stats.error;
+        juce::MessageManager::callAsync([cb = req.onFinished, ok, err]() { cb(ok, err); });
+    }
+
+    return stats.ok;
 }

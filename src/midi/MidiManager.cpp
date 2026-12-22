@@ -949,13 +949,6 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
                 const int stem = id.contains("vocals") ? 0
                                : id.contains("drums") ? 1
                                : id.contains("bass") ? 2 : 3;
-                // P25 / S3: en modo 2-stem (VOC/INST) drums mapea a INST y
-                // bass/other no tienen target (el 4-stem no está cargado). Con
-                // arranque perezoso hay que mirar la capacidad, no el engagement:
-                // el pad que enciende los stems puede ser el primero.
-                const bool twoStem = d.isStems2Mode();
-                if (twoStem && stem >= 2)
-                    return true;
                 d.ensureStemsRequestedOnPad();
                 const float g = d.getStemGain(stem);
                 d.setStemGain(stem, g > 0.5f ? 0.0f : 1.0f);

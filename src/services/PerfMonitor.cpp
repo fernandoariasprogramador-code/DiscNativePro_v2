@@ -34,8 +34,7 @@ constexpr std::array<PerfMetricDescriptor, PerfMonitor::kMetricCount> kDescripto
     { PerfMetricId::DeckTimerTick,          PerfCategory::UiGraphics, "Deck Timer (60 Hz)",          "Deck Timer (60 Hz)" },
     { PerfMetricId::LibraryTablePaint,      PerfCategory::UiGraphics, "Tabla Biblioteca (paint)",    "Library Table (paint)" },
 
-    { PerfMetricId::TwoStemWorker,          PerfCategory::WorkersAi,  "Worker 2-Stem Streaming",     "2-Stem Streaming Worker" },
-    { PerfMetricId::FourStemWorker,         PerfCategory::WorkersAi,  "Worker 4-Stem ONNX",          "4-Stem ONNX Worker" },
+    { PerfMetricId::SpleeterWorker,         PerfCategory::WorkersAi,  "Worker Spleeter 4S",          "Spleeter 4S Worker" },
     { PerfMetricId::BeatDetectorAnalyze,    PerfCategory::WorkersAi,  "BeatDetector::analyze",       "BeatDetector::analyze" },
     { PerfMetricId::KeyDetectorAnalyze,     PerfCategory::WorkersAi,  "KeyDetector::analyze",        "KeyDetector::analyze" },
     { PerfMetricId::FolderScanner,          PerfCategory::WorkersAi,  "Escáner de Carpetas",         "Folder Scanner" },

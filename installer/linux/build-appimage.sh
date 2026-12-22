@@ -66,9 +66,9 @@ if [ -n "$ORT_PROVIDERS" ]; then
   cp "$ORT_PROVIDERS" "$APPDIR/usr/bin/"
 fi
 
-# Los paquetes oficiales exigen ambos modelos íntegros; desarrollo permite omitirlos.
+# Los paquetes oficiales exigen los 4 modelos Spleeter íntegros; desarrollo permite omitirlos.
 while read -r model size sha; do
-  MODEL="$EXE_DIR/models/$model"
+  MODEL="$EXE_DIR/models/spleeter4/$model"
   if [ ! -f "$MODEL" ]; then
     if [ "$REQUIRE_STEM_MODELS" = ON ]; then
       echo "ERROR: falta el modelo obligatorio $MODEL" >&2
@@ -84,13 +84,15 @@ while read -r model size sha; do
     fi
     printf '%s  %s\n' "$sha" "$MODEL" | sha256sum -c -
   fi
-  mkdir -p "$APPDIR/usr/share/DiscNativePro/models"
-  cp "$MODEL" "$APPDIR/usr/share/DiscNativePro/models/$model"
-  cmp "$MODEL" "$APPDIR/usr/share/DiscNativePro/models/$model"
+  mkdir -p "$APPDIR/usr/share/DiscNativePro/models/spleeter4"
+  cp "$MODEL" "$APPDIR/usr/share/DiscNativePro/models/spleeter4/$model"
+  cmp "$MODEL" "$APPDIR/usr/share/DiscNativePro/models/spleeter4/$model"
   echo "    Modelo: $model"
 done <<'MODELS'
-uvr_mdxnet_voc_ft_fp16.onnx 33400054 ba78609ca94d5f8aabfd5b95e07840c99d91fb51a217d9599c5da815d90492c2
-htdemucs_fp32.onnx 171373582 afaab4c0171c65f2d15f45db5dd528402862c8daeaf3ccec4a8c48f56a65328a
+vocals.wide.fp16.onnx 19681064 13c7cd7a17d63ee8121dcb0f890ae7ff883b4e6235723a1e993fa5775924723e
+drums.wide.fp16.onnx 19681063 6249b765acde30520e9a5c0124aa0ffdae5c8615fa91da59b32653a3a5674764
+bass.wide.fp16.onnx 19681062 fa1c4ed68a97167c79908ee574ecf0bf97d667a9904a629a6103e5a63d8d4740
+other.wide.fp16.onnx 19681063 3dcf5740d23f1c3c7ea925865dc5f08bc823a107b7b6257d39bbb00b4997f6c4
 MODELS
 
 cp install/linux/discnativepro.desktop "$APPDIR/usr/share/applications/discnativepro.desktop"
@@ -130,8 +132,8 @@ if [ "$REQUIRE_STEM_MODELS" = ON ]; then
   VERIFY_DIR="$(mktemp -d)"
   trap 'rm -rf "$VERIFY_DIR"' EXIT
   (cd "$VERIFY_DIR" && env -u APPIMAGE_EXTRACT_AND_RUN "$OUTPUT" --appimage-extract >/dev/null)
-  for model in uvr_mdxnet_voc_ft_fp16.onnx htdemucs_fp32.onnx; do
-    cmp "$EXE_DIR/models/$model" "$VERIFY_DIR/squashfs-root/usr/share/DiscNativePro/models/$model"
+  for model in vocals.wide.fp16.onnx drums.wide.fp16.onnx bass.wide.fp16.onnx other.wide.fp16.onnx; do
+    cmp "$EXE_DIR/models/spleeter4/$model" "$VERIFY_DIR/squashfs-root/usr/share/DiscNativePro/models/spleeter4/$model"
   done
   rm -rf "$VERIFY_DIR"
   trap - EXIT

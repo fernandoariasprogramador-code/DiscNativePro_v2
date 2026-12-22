@@ -106,8 +106,6 @@ public:
     static void setAutomixCrossfaderCurveSetting(AutomixCrossfaderCurve curve);
     static int getWaveformFpsSetting();            // 30 (default) o 60
     static void setWaveformFpsSetting(int fps);
-    static bool getAutomixVocalStemsSetting();     // default false (solo caché existente)
-    static void setAutomixVocalStemsSetting(bool enabled);
     static bool getMixerEqStemModeSetting(int channelIdx);     // 0=Deck1, 1=Deck2
     static void setMixerEqStemModeSetting(int channelIdx, bool enabled);
     static bool getMixerFilterVocalModeSetting(int channelIdx); // 0=Deck1, 1=Deck2
@@ -167,7 +165,7 @@ public:
     {
         constexpr double kToMB = 1.0 / (1024.0 * 1024.0);
         out4StemMB = static_cast<double>(deck1.getStems4RamBytes() + deck2.getStems4RamBytes()) * kToMB;
-        out2StemMB = static_cast<double>(deck1.getStems2RamBytes() + deck2.getStems2RamBytes()) * kToMB;
+        out2StemMB = 0.0;
     }
 
     // Audio Output Channel Routing (0 = Ch 1-2, 1 = Ch 3-4)
@@ -286,6 +284,15 @@ private:
 
     std::atomic<bool> isShuttingDown { false };
     std::atomic<bool> isRecoveringDevice { false };
+
+    struct StemDiagLogger final : public juce::Timer
+    {
+        explicit StemDiagLogger(AudioEngine& o) : owner(o) {}
+        void timerCallback() override { owner.appendStemDiagLogSnapshot(); }
+        AudioEngine& owner;
+    };
+    StemDiagLogger stemDiagLogger { *this };
+    void appendStemDiagLogSnapshot();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AudioEngine)
 };

@@ -69,7 +69,6 @@ public:
     std::function<void(const juce::String& folderPath)> onSelectFolder;
     std::function<void()> onAddFolder;
     std::function<void(const juce::String& folderPath)> onUnsyncFolder;
-    std::function<void(const juce::String& folderPath)> onPrecalcFolder;
     std::function<void(const juce::String& folderPath, bool forceReanalyze)> onAnalyzeFolder;
     std::function<void()> onCreatePlaylist;
     std::function<void(const juce::String& playlistId)> onRenamePlaylist;

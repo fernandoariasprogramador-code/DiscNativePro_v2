@@ -269,10 +269,6 @@ void AutomixTransitionEngine::restoreNeutralState(int deckIdx)
     deck.setStemGain(1, 1.0f);
     deck.setStemGain(2, 1.0f);
     deck.setStemGain(3, 1.0f);
-    // Detener el worker efímero de TwoStemEngine en ambas bandejas al finalizar
-    // o cancelar la transición para devolver el uso de IA a 0 %.
-    if (!deck.isStems2Cached())
-        deck.setStems2Active(false, false);
     if (deckIdx == outDeck)
         stemActivatedOnOutDeck = false;
 }
@@ -366,22 +362,8 @@ void AutomixTransitionEngine::update()
         // Just-in-Time 2-stem únicamente en RAM (0 MB en disco), 12 s antes del mixOut,
         // solo cuando el análisis/receta indica stems vocales y la mezcla no es SlamCut.
         constexpr double kJitStemPrewarmSec = 12.0;
-        if (!stemActivatedOnOutDeck
-            && activePlan.useVocalStemDuck
-            && activePlan.type != AutomixTransitionType::SlamCut
-            && deckA.isPlaying()
-            && posA >= std::max(0.0, triggerAt - kJitStemPrewarmSec))
-        {
-            if (!deckA.isStemsReady() && !deckA.isStems2Active())
-            {
-                const bool hasDiskStems2 = StemSeparationService::stems2DirFor(deckA.getCurrentFile()).isDirectory();
-                if (hasDiskStems2 || AudioEngine::getAutomixVocalStemsSetting())
-                {
-                    deckA.setStems2Active(true, /*persistCache=*/false);
-                    stemActivatedOnOutDeck = true;
-                }
-            }
-        }
+        // Automix: no lanzar separación en frío ni guardar nada; solo usa stems ya en RAM.
+        (void) kJitStemPrewarmSec;
 
         // Pre-alineado en silencio (1-2 beats antes de mixOutSeconds) solo para transiciones mezcladas
         const bool isBlendedMix = (activePlan.type != AutomixTransitionType::SlamCut && !outEnded);
@@ -434,17 +416,10 @@ void AutomixTransitionEngine::update()
         stripA.eqLow.store(AutomixCrossfadeMath::kLowUnityKnob); // A conserva sus graves al 100 %
         stripA.filterKnob.store(0.0f);
 
-        if (!stemActivatedOnOutDeck && activePlan.useVocalStemDuck)
+        if (activePlan.useVocalStemDuck && deckA.isStemsInRam() && deckA.isStemsCursorCovered() && !deckA.isStemsActive())
         {
-            if (!deckA.isStemsReady() && !deckA.isStems2Active())
-            {
-                const bool hasDiskStems2 = StemSeparationService::stems2DirFor(deckA.getCurrentFile()).isDirectory();
-                if (hasDiskStems2 || AudioEngine::getAutomixVocalStemsSetting())
-                {
-                    deckA.setStems2Active(true, /*persistCache=*/false);
-                    stemActivatedOnOutDeck = true;
-                }
-            }
+            deckA.setStemsActive(true);
+            stemActivatedOnOutDeck = true;
         }
 
         audioEngine.releaseAiBaseLoop(inDeck);
@@ -592,7 +567,7 @@ void AutomixTransitionEngine::update()
         stripA.eqLow.store(lowA);
         stripB.eqLow.store(lowB);
 
-        if (activePlan.useVocalStemDuck && (deckA.isStemsActive() || deckA.isStems2Active()))
+        if (activePlan.useVocalStemDuck && deckA.isStemsActive() && deckA.isStemsInRam())
         {
             const float vocDuck = 1.0f - juce::jlimit(0.0f, 1.0f, (progress - 0.25f) / 0.45f);
             deckA.setStemGain(0, vocDuck);

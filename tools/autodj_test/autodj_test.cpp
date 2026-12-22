@@ -7,10 +7,13 @@
 #include "audio/AutomixPhaseMath.h"
 #include "audio/AutomixCrossfadeMath.h"
 #include "audio/ProjectAudioFormats.h"
+#include "audio/DeckPlayer.h"
 #include "audio/StemDspMath.h"
 #include "services/LibraryCacheManager.h"
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
+#include "services/SpleeterStemEngine.h"
+#include "services/StemSeparationService.h"
 #include "services/PerfMonitor.h"
 #include "services/WaveformTheme.h"
 #include "ui/PhraseBeatMath.h"
@@ -98,6 +101,7 @@ void check(bool cond, const char* name, const juce::String& detail = {})
 
 int main(int argc, char** argv)
 {
+    juce::ScopedJuceInitialiser_GUI juceInit;
     juce::AudioFormatManager fm;
     ProjectAudioFormats::registerAll(fm);
 
@@ -433,9 +437,9 @@ int main(int argc, char** argv)
         check(!p5.forceCut && std::abs(p5.deckBPitchPercent) < 1e-4f,
               "AutomixPlan: Rule 4 half-time normalization (64 vs 128 BPM)");
 
-        // Just-in-Time 2-stem vocal gating en Automix
+        // Just-in-Time vocal gating en Automix
         check(!p1.useVocalStemDuck,
-              "AutomixPlan: instrumental mixOut keeps useVocalStemDuck=false (TwoStemEngine OFF)");
+              "AutomixPlan: instrumental mixOut keeps useVocalStemDuck=false");
 
         AutomixTrackInfo aVocalMix = a;
         aVocalMix.structure.vocalInMixWindow = true;
@@ -1607,82 +1611,388 @@ int main(int argc, char** argv)
               "WaveformTheme RGB: quiet passages preserve minimum readable brightness");
     }
 
-    // --- StemDspMath: complementary crossover, smoothed sweeps & crossfade ---
+    // --- StemDspMath: 3-way complementary crossover (drums & hybrid), smoothed sweeps & HYB->4S crossfade ---
     {
-        disc::stems::ComplementaryDrumCrossover xover;
-        xover.prepare(44100.0, 220.0);
+        disc::stems::ComplementaryThreeBandSplitter drumSplit;
+        drumSplit.prepare(44100.0,
+                          disc::stems::ComplementaryThreeBandSplitter::kDrumsLowHz,
+                          disc::stems::ComplementaryThreeBandSplitter::kDrumsHighHz);
 
-        float maxUnityErr = 0.0f;
-        float lowRmsLowFreq = 0.0f;
-        float highRmsLowFreq = 0.0f;
-        float lowRmsHighFreq = 0.0f;
-        float highRmsHighFreq = 0.0f;
+        auto measureTone = [&](float freqHz, int ch, float& rmsLow, float& rmsMid, float& rmsHigh, float& unityErr)
+        {
+            drumSplit.reset();
+            rmsLow = rmsMid = rmsHigh = unityErr = 0.0f;
+            for (int i = 0; i < 8192; ++i)
+            {
+                const double t = (double) i / 44100.0;
+                const float x = 0.7f * std::sin(2.0f * 3.14159265f * freqHz * (float) t);
+                float lo = 0.0f, mid = 0.0f, hi = 0.0f;
+                drumSplit.splitSample(ch, x, lo, mid, hi);
+                unityErr = std::max(unityErr, std::abs((lo + mid + hi) - x));
+                if (i >= 2048)
+                {
+                    rmsLow += lo * lo;
+                    rmsMid += mid * mid;
+                    rmsHigh += hi * hi;
+                }
+            }
+        };
+
+        float l100 = 0.0f, m100 = 0.0f, h100 = 0.0f, err100 = 0.0f;
+        float l1k  = 0.0f, m1k  = 0.0f, h1k  = 0.0f, err1k  = 0.0f;
+        float l8k  = 0.0f, m8k  = 0.0f, h8k  = 0.0f, err8k  = 0.0f;
+        measureTone(100.0f,  0, l100, m100, h100, err100);
+        measureTone(1000.0f, 1, l1k,  m1k,  h1k,  err1k);
+        measureTone(8000.0f, 0, l8k,  m8k,  h8k,  err8k);
+
+        const float maxUnityErr = std::max({ err100, err1k, err8k });
+        check(maxUnityErr < 1e-6f, "StemDspMath: drumsLow + drumsMid + drumsHigh == drums (3-way unity sum)");
+        check(l100 > m100 * 2.0f && l100 > h100 * 20.0f
+              && m1k > l1k * 10.0f && m1k > h1k * 3.0f
+              && h8k > m8k * 3.0f && h8k > l8k * 50.0f,
+              "StemDspMath: 180Hz/3.5kHz 3-way routes 100Hz->KICK, 1kHz->MELO, 8kHz->HIHAT");
+
+        // Hybrid splitter (200 Hz / 3 kHz) unity check
+        disc::stems::ComplementaryThreeBandSplitter hybSplit;
+        hybSplit.prepare(44100.0,
+                         disc::stems::ComplementaryThreeBandSplitter::kHybLowHz,
+                         disc::stems::ComplementaryThreeBandSplitter::kHybHighHz);
+        float hybUnityErr = 0.0f;
         for (int i = 0; i < 4096; ++i)
         {
-            const double t = (double)i / 44100.0;
-            const float sig60 = 0.7f * std::sin(2.0f * 3.14159265f * 60.0f * (float)t);
-            float lo = 0.0f, hi = 0.0f;
-            xover.splitSample(0, sig60, lo, hi);
-            maxUnityErr = std::max(maxUnityErr, std::abs((lo + hi) - sig60));
-            if (i >= 1024)
-            {
-                lowRmsLowFreq += lo * lo;
-                highRmsLowFreq += hi * hi;
-            }
+            const float x = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * (float) i / 44100.0f)
+                          + 0.3f * std::sin(2.0f * 3.14159265f * 6500.0f * (float) i / 44100.0f);
+            float lo = 0.0f, mid = 0.0f, hi = 0.0f;
+            hybSplit.splitSample(0, x, lo, mid, hi);
+            hybUnityErr = std::max(hybUnityErr, std::abs((lo + mid + hi) - x));
         }
-        xover.reset();
-        for (int i = 0; i < 4096; ++i)
-        {
-            const double t = (double)i / 44100.0;
-            const float sig8k = 0.7f * std::sin(2.0f * 3.14159265f * 8000.0f * (float)t);
-            float lo = 0.0f, hi = 0.0f;
-            xover.splitSample(1, sig8k, lo, hi);
-            maxUnityErr = std::max(maxUnityErr, std::abs((lo + hi) - sig8k));
-            if (i >= 1024)
-            {
-                lowRmsHighFreq += lo * lo;
-                highRmsHighFreq += hi * hi;
-            }
-        }
-        check(maxUnityErr < 1e-6f, "StemDspMath: drumsLow + drumsHigh == drums (unity sum)");
-        check(lowRmsLowFreq > highRmsLowFreq * 5.0f && highRmsHighFreq > lowRmsHighFreq * 100.0f,
-              "StemDspMath: 220 Hz crossover routes kick low and hihat high cleanly");
+        check(hybUnityErr < 1e-6f, "StemDspMath: Hybrid 200Hz/3kHz splitter has exact unity sum");
 
-        // Rapid sweep VOCALS (-1 -> 0 -> +1) and KICK (1 -> 0 -> 1) without clicks
-        juce::LinearSmoothedValue<float> vocSm, musSm, kickSm, mixSm;
+        // Rapid sweep VOCALS (-1 -> 0 -> +1), HIHAT/MELO/KICK (1 -> 0 -> 1.5), and 50ms HYB->4S blend
+        juce::LinearSmoothedValue<float> vocSm, musSm, kickSm, meloSm, hihatSm, mixSm, hyb4Sm;
         vocSm.reset(44100.0, 0.018);
         musSm.reset(44100.0, 0.018);
         kickSm.reset(44100.0, 0.018);
+        meloSm.reset(44100.0, 0.018);
+        hihatSm.reset(44100.0, 0.018);
         mixSm.reset(44100.0, 0.015);
+        hyb4Sm.reset(44100.0, 0.050);
         const auto vbStart = disc::stems::computeVocalBalance(-1.0f);
         vocSm.setCurrentAndTargetValue(vbStart.vocals);
         musSm.setCurrentAndTargetValue(vbStart.music);
         kickSm.setCurrentAndTargetValue(1.0f);
+        meloSm.setCurrentAndTargetValue(1.0f);
+        hihatSm.setCurrentAndTargetValue(1.0f);
         mixSm.setCurrentAndTargetValue(0.0f); // starts on original audio
+        hyb4Sm.setCurrentAndTargetValue(0.0f); // starts on Hybrid 2S, then crossfades to 4S
 
-        float prevOut = 0.5f; // constant orig +0.5 -> crossfading into -0.5 stems
+        float prevOut = 0.5f;
         float maxStep = 0.0f;
-        for (int blk = 0; blk < 20; ++blk)
+        for (int blk = 0; blk < 28; ++blk)
         {
-            const float vBal = (blk < 6) ? -1.0f : (blk < 13 ? 0.0f : 1.0f);
-            const float kGain = (blk >= 4 && blk <= 10) ? 0.0f : 1.0f;
+            const float vBal = (blk < 7) ? -1.0f : (blk < 16 ? 0.0f : 1.0f);
+            const float kGain = (blk >= 5 && blk <= 12) ? 0.0f : 1.3f;
+            const float mGain = (blk >= 9 && blk <= 15) ? 0.2f : 1.0f;
+            const float hGain = (blk >= 14) ? 1.5f : 1.0f;
             const auto vb = disc::stems::computeVocalBalance(vBal);
             vocSm.setTargetValue(vb.vocals);
             musSm.setTargetValue(vb.music);
             kickSm.setTargetValue(kGain);
+            meloSm.setTargetValue(mGain);
+            hihatSm.setTargetValue(hGain);
             mixSm.setTargetValue(1.0f);
+            if (blk >= 10)
+                hyb4Sm.setTargetValue(1.0f);
             for (int i = 0; i < 256; ++i)
             {
                 const float mix = mixSm.getNextValue();
-                const float stemOut = 0.5f * vocSm.getNextValue() - 0.5f * musSm.getNextValue() * kickSm.getNextValue();
+                const float b4  = hyb4Sm.getNextValue();
+                const float gv = vocSm.getNextValue();
+                const float gm = musSm.getNextValue();
+                const float gk = kickSm.getNextValue();
+                const float gml = meloSm.getNextValue();
+                const float gh = hihatSm.getNextValue();
+                const float hybOut = 0.4f * gv - (0.3f * gk + 0.15f * gml + 0.1f * gh) * gm;
+                const float s4Out  = 0.4f * gv - (0.32f * gk + 0.13f * gml + 0.1f * gh) * gm;
+                const float stemOut = hybOut * (1.0f - b4) + s4Out * b4;
                 const float out = 0.5f * (1.0f - mix) + stemOut * mix;
                 maxStep = std::max(maxStep, std::abs(out - prevOut));
                 prevOut = out;
             }
         }
-        check(maxStep < 0.01f, "StemDspMath: rapid VOCALS/KICK sweep and orig->stems crossfade have no click steps");
+        check(maxStep < 0.01f, "StemDspMath: rapid VOCALS/HIHAT/MELO/KICK sweeps & 50ms HYB->4S blend click-free");
     }
 
+    // --- Gate B: int16_t RAM (50%), head+tail merge, FLAC/WAV compat & LRU with protected dirs ---
+    {
+        // B1: fidelity int16_t <= 1 LSB + exact 50% memory footprint
+        constexpr int kNum = 4096;
+        std::vector<float> origL(kNum), origR(kNum);
+        for (int i = 0; i < kNum; ++i)
+        {
+            origL[(size_t)i] = 0.8f * std::sin(2.0f * 3.14159265f * 220.0f * (float)i / 44100.0f);
+            origR[(size_t)i] = 0.6f * std::cos(2.0f * 3.14159265f * 440.0f * (float)i / 44100.0f);
+        }
+        disc::stems::Int16StereoStem stem;
+        stem.allocate(kNum);
+        stem.copyFloatChunk(origL.data(), origR.data(), 0, kNum);
+
+        float maxL = 0.0f, maxR = 0.0f;
+        for (int i = 0; i < kNum - 1; ++i)
+        {
+            const float rl = disc::stems::readInt16StemInterp(stem.ch[0].data(), stem.numSamples, (double)i);
+            const float rr = disc::stems::readInt16StemInterp(stem.ch[1].data(), stem.numSamples, (double)i);
+            maxL = std::max(maxL, std::abs(rl - origL[(size_t)i]));
+            maxR = std::max(maxR, std::abs(rr - origR[(size_t)i]));
+        }
+        const size_t floatBytes = (size_t)kNum * 2 * sizeof(float);
+        check(maxL <= (1.0f / 32768.0f + 1e-6f) && maxR <= (1.0f / 32768.0f + 1e-6f),
+              "StemB1: int16_t conversion error <= 1 LSB");
+        check(stem.bytesAllocated() == floatBytes / 2,
+              "StemB1: int16_t uses exactly 50% of float32 stem RAM");
+    }
+
+    // --- Spleeter 4-Stems ONNX: invariante STFT/iSTFT, E2E 48 kHz sin disco y liberación en RAM ---
+    {
+        // 1. Invariante matemática round-trip STFT -> máscara unitaria -> iSTFT (< -110 dB en float32)
+        constexpr int kRtN = 65536;
+        std::vector<float> rtL(kRtN), rtR(kRtN);
+        for (int i = 0; i < kRtN; ++i)
+        {
+            const double t = (double) i / 44100.0;
+            rtL[(size_t) i] = synthKickPulse(t, 0.5) + synthVocalMid(t, 0.3f);
+            rtR[(size_t) i] = 0.25f * std::sin(juce::MathConstants<float>::twoPi * 220.0f * (float) t) + synthVocalMid(t, 0.25f);
+        }
+        const double invDb = SpleeterStemEngine::measureRoundTripInvariantDb(rtL.data(), rtR.data(), kRtN);
+        check(invDb < -110.0,
+              "Spleeter: STFT/iSTFT round-trip invariant < -110 dB in float32",
+              "(got " + juce::String(invDb, 2) + " dB)");
+
+        // 2. Test end-to-end de DeckPlayer a 48000 Hz (0 archivos de stems en disco + contraste real + liberación RAM)
+        const auto spleeterDir = tempRoot.getChildFile("spleeter_ram_test");
+        spleeterDir.deleteRecursively();
+        spleeterDir.createDirectory();
+        const juce::File wavA = spleeterDir.getChildFile("trackA.wav");
+        const juce::File wavB = spleeterDir.getChildFile("trackB.wav");
+        auto mixComp = [](double t) -> float
+        {
+            const float bass = 0.40f * std::sin(juce::MathConstants<float>::twoPi * 82.0f * (float) t);
+            const float kick = synthKickPulse(t, 0.5);
+            const float voc = synthVocalMid(t, 0.42f);
+            const float hh = 0.08f * std::sin(juce::MathConstants<float>::twoPi * 7200.0f * (float) t);
+            return juce::jlimit(-0.95f, 0.95f, bass + kick + voc + hh);
+        };
+        writeSyntheticWav(wavA, 14.0, mixComp);
+        writeSyntheticWav(wavB, 14.0, mixComp);
+
+        juce::TimeSliceThread diskThread("AutoDjTestDisk");
+        diskThread.startThread();
+        {
+            DeckPlayer deck(fm, diskThread);
+            deck.prepareToPlay(512, 48000.0);
+            check(deck.loadFile(wavA), "SpleeterDeck: loadFile succeeds");
+            check(deck.getStems4RamBytes() == 0 && !StemSeparationService::getInstance().getTelemetry().active,
+                  "SpleeterDeck: loadFile never auto-starts ONNX separation");
+
+            if (SpleeterStemEngine::isModelSetAvailable())
+            {
+                deck.setPosition(2.0);
+                deck.play();
+                deck.applyVocalKnobControl(-1.0f);
+
+                juce::AudioBuffer<float> blk(2, 512);
+                juce::AudioSourceChannelInfo info(&blk, 0, 512);
+                bool covered = false;
+                const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                while (juce::Time::getMillisecondCounterHiRes() - t0 < 20000.0)
+                {
+                    juce::Thread::sleep(20);
+                    deck.getNextAudioBlock(info);
+                    if (deck.isStemsCursorCovered())
+                    {
+                        covered = true;
+                        break;
+                    }
+                }
+                check(covered && deck.getStems4RamBytes() > 0,
+                      "SpleeterDeck@48kHz: cursor split ready in RAM on explicit knob move");
+
+                auto renderBlocks = [&](float vocBal, float kickGain, float& outRms, float& outMaxStep)
+                {
+                    deck.setPosition(2.0);
+                    deck.applyVocalKnobControl(vocBal);
+                    deck.setStemEqGain(2, kickGain);
+                    for (int k = 0; k < 6; ++k)
+                        deck.getNextAudioBlock(info);
+                    double e = 0.0;
+                    int cnt = 0;
+                    float prev = blk.getSample(0, 511);
+                    outMaxStep = 0.0f;
+                    for (int k = 0; k < 18; ++k)
+                    {
+                        deck.getNextAudioBlock(info);
+                        const float* pL = blk.getReadPointer(0);
+                        const float* pR = blk.getReadPointer(1);
+                        for (int s = 0; s < 512; ++s)
+                        {
+                            e += 0.5 * ((double) pL[s] * pL[s] + (double) pR[s] * pR[s]);
+                            outMaxStep = std::max(outMaxStep, std::abs(pL[s] - prev));
+                            prev = pL[s];
+                        }
+                        cnt += 512;
+                    }
+                    outRms = (float) (cnt > 0 ? std::sqrt(e / (double) cnt) : 0.0);
+                };
+
+                float rmsInst = 0.0f, rmsVoc = 0.0f, rmsNeutral = 0.0f, rmsNoKick = 0.0f;
+                float stepA = 0.0f, stepB = 0.0f, stepC = 0.0f, stepD = 0.0f;
+                if (covered)
+                {
+                    renderBlocks(-1.0f, 1.0f, rmsInst, stepA);
+                    renderBlocks(+1.0f, 1.0f, rmsVoc, stepB);
+                    renderBlocks(0.0f, 1.0f, rmsNeutral, stepC);
+                    renderBlocks(-1.0f, 0.0f, rmsNoKick, stepD);
+                }
+                check(covered && std::abs(rmsInst - rmsVoc) > 0.01f && rmsNeutral > rmsNoKick + 0.02f,
+                      "SpleeterDeck@48kHz: VOCALS=-1 vs +1 & KICK=0 produce measurable real contrast",
+                      "(inst=" + juce::String(rmsInst, 4) + " voc=" + juce::String(rmsVoc, 4)
+                          + " neut=" + juce::String(rmsNeutral, 4) + " noKick=" + juce::String(rmsNoKick, 4) + ")");
+                check(std::max({ stepA, stepB, stepC, stepD }) < 0.6f,
+                      "SpleeterDeck@48kHz: stem gain & VOCALS sweeps remain smooth without NaN/clicks");
+
+                // Diagnóstico real @ 48 kHz con pitch != 0 %: KeyLock ON vs KeyLock OFF, y kills totales (VOC=-1 + KICK=MELO=HIHAT=0)
+                auto runPitchDiag = [&](bool kl, float pitchPct, double startSec, const char* label)
+                {
+                    deck.setKeylock(kl);
+                    deck.setPitchPercent(pitchPct);
+                    deck.setPosition(startSec);
+                    deck.applyVocalKnobControl(-1.0f);
+                    deck.setStemEqGain(0, 0.0f);
+                    deck.setStemEqGain(1, 0.0f);
+                    deck.setStemEqGain(2, 0.0f);
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        juce::Thread::sleep(10);
+                        deck.getNextAudioBlock(info);
+                    }
+                    double eOut = 0.0;
+                    int nSamp = 0;
+                    for (int k = 0; k < 18; ++k)
+                    {
+                        juce::Thread::sleep(10);
+                        deck.getNextAudioBlock(info);
+                        const float* pL = blk.getReadPointer(0);
+                        const float* pR = blk.getReadPointer(1);
+                        for (int s = 0; s < 512; ++s)
+                            eOut += 0.5 * ((double) pL[s] * pL[s] + (double) pR[s] * pR[s]);
+                        nSamp += 512;
+                    }
+                    const auto snap = deck.getStemDiagSnapshot();
+                    const float rmsMeasured = (float) std::sqrt(eOut / (double) nSamp);
+                    std::printf("[STEM_DIAG] %s kl=%d pitch=%.1f start=%.2f bypass=%s mix=%.3f rmsOrig=%.5f rmsOut=%.5f stem44=%.1f sp=%d\n",
+                                label, kl ? 1 : 0, (double) pitchPct, startSec,
+                                DeckPlayer::stemBypassReasonName(snap.bypassReason),
+                                (double) snap.stemsMixValue, (double) snap.rmsOriginal,
+                                (double) rmsMeasured, snap.stemSample44, snap.splitIdx);
+                    const juce::String msg = juce::String("SpleeterDeck@48kHz (") + label + "): all kills drive rmsOut ~0 without bypass";
+                    check(snap.bypassReason == DeckPlayer::StemBypassReason::NoneStemsApplied
+                          && rmsMeasured < 0.01f && snap.rmsOriginal > 0.1f,
+                          msg.toRawUTF8(),
+                          "(bypass=" + juce::String(DeckPlayer::stemBypassReasonName(snap.bypassReason))
+                              + " rmsOrig=" + juce::String(snap.rmsOriginal, 4)
+                              + " rmsOut=" + juce::String(rmsMeasured, 4) + ")");
+                    deck.setStemEqGain(0, 1.0f);
+                    deck.setStemEqGain(1, 1.0f);
+                    deck.setStemEqGain(2, 1.0f);
+                    deck.setPitchPercent(0.0f);
+                    deck.setKeylock(true);
+                };
+                if (covered)
+                {
+                    runPitchDiag(true, +4.5f, 2.0, "kl=1,+4.5%@2s");
+                    runPitchDiag(false, +4.5f, 2.0, "kl=0,+4.5%@2s");
+                    runPitchDiag(false, -6.0f, 2.0, "kl=0,-6.0%@2s");
+                    runPitchDiag(true, +4.5f, 0.0, "kl=1,+4.5%@0s");
+
+                    // Probar bloque corto (2 samples) con keylock=false (resamplingSource lookahead -> delta==0 antes daba STRETCHER_BYPASS)
+                    {
+                        deck.setKeylock(false);
+                        deck.setPitchPercent(-6.0f);
+                        deck.setPosition(2.0);
+                        deck.applyVocalKnobControl(-1.0f);
+                        deck.setStemEqGain(0, 0.0f);
+                        deck.setStemEqGain(1, 0.0f);
+                        deck.setStemEqGain(2, 0.0f);
+                        for (int k = 0; k < 10; ++k)
+                        {
+                            juce::Thread::sleep(10);
+                            deck.getNextAudioBlock(info);
+                        }
+                        juce::AudioBuffer<float> tinyBlk(2, 2);
+                        juce::AudioSourceChannelInfo tinyInfo(&tinyBlk, 0, 2);
+                        deck.getNextAudioBlock(tinyInfo);
+                        const auto snapTiny = deck.getStemDiagSnapshot();
+                        check(snapTiny.bypassReason == DeckPlayer::StemBypassReason::NoneStemsApplied
+                              && snapTiny.rmsDeckOut < 0.01f,
+                              "SpleeterDeck@48kHz (kl=0, 2-sample block): no STRETCHER_BYPASS on lookahead reuse",
+                              "(bypass=" + juce::String(DeckPlayer::stemBypassReasonName(snapTiny.bypassReason))
+                                  + " rmsOut=" + juce::String(snapTiny.rmsDeckOut, 5) + ")");
+                        deck.setStemEqGain(0, 1.0f);
+                        deck.setStemEqGain(1, 1.0f);
+                        deck.setStemEqGain(2, 1.0f);
+                        deck.setPitchPercent(0.0f);
+                        deck.setKeylock(true);
+                    }
+
+                    // Verificar contraste real VOCALS=-1 vs +1 con pitch != 0% @ 48 kHz
+                    deck.setKeylock(true);
+                    deck.setPitchPercent(+4.5f);
+                    float rmsInstP = 0.0f, rmsVocP = 0.0f, stA = 0.0f, stB = 0.0f;
+                    renderBlocks(-1.0f, 1.0f, rmsInstP, stA);
+                    renderBlocks(+1.0f, 1.0f, rmsVocP, stB);
+                    check(std::abs(rmsInstP - rmsVocP) > 0.01f,
+                          "SpleeterDeck@48kHz (pitch=+4.5%): VOCALS=-1 vs +1 contrast",
+                          "(inst=" + juce::String(rmsInstP, 4) + " voc=" + juce::String(rmsVocP, 4) + ")");
+                    deck.setPitchPercent(0.0f);
+
+                    // Verificar que previewDeck (liveStemDeckIndex = -1) no cancela Deck 1
+                    DeckPlayer preview(fm, diskThread);
+                    preview.setLiveStemDeckIndex(-1);
+                    preview.prepareToPlay(512, 48000.0);
+                    preview.loadFile(wavB);
+                    preview.unloadFile();
+                    check(deck.isStemsInRam(), "SpleeterDeck: previewDeck (-1) never cancels active deck stems");
+                }
+
+                // Cambio de pista libera memoria inmediatamente
+                check(deck.loadFile(wavB) && deck.getStems4RamBytes() == 0,
+                      "SpleeterDeck: switching track immediately releases RAM stems");
+
+                // Descarga explícita (unloadFile) libera memoria inmediatamente
+                deck.requestStemsSeparation("test_unload", true);
+                deck.unloadFile();
+                check(deck.getStems4RamBytes() == 0 && !deck.isStemsInRam(),
+                      "SpleeterDeck: unloadFile aborts job and sets stemRamBytes == 0");
+
+                // Verificar cero archivos de stems en disco (solo wavA y wavB originales en spleeterDir)
+                juce::Array<juce::File> filesCreated;
+                spleeterDir.findChildFiles(filesCreated, juce::File::findFilesAndDirectories, true);
+                check(filesCreated.size() == 2,
+                      "SpleeterDeck: zero audio stem files created on disk",
+                      "(entries=" + juce::String(filesCreated.size()) + ")");
+            }
+            else
+            {
+                std::printf("[INFO] Skipping live Spleeter DeckPlayer test: *.wide.fp16.onnx not in search paths\n");
+            }
+
+            deck.pause();
+            deck.releaseResources();
+        }
+        diskThread.stopThread(2000);
+    }
+
+    StemSeparationService::getInstance().shutdown();
     tempRoot.deleteRecursively();
 
     if (gFailures > 0)

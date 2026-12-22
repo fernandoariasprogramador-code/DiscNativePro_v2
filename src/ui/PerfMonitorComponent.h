@@ -4,6 +4,8 @@
 #include "DjButton.h"
 #include "../services/LanguageManager.h"
 #include "../services/PerfMonitor.h"
+#include "../services/StemSeparationService.h"
+#include "../audio/DeckPlayer.h"
 
 class AudioEngine;
 class LibraryComponent;
@@ -56,9 +58,13 @@ private:
     double currentAudioCpuPct { 0.0 };
     double currentBufferBudgetUs { 11609.98 };
     double currentStems4MB { 0.0 };
-    double currentStems2MB { 0.0 };
-    int currentStemsQueue { 0 };
+    DeckPlayer::ActiveStemStage currentDeck1Stage { DeckPlayer::ActiveStemStage::Off };
+    DeckPlayer::ActiveStemStage currentDeck2Stage { DeckPlayer::ActiveStemStage::Off };
+    int currentDeck1Prog4Done { 0 }, currentDeck1Prog4Total { 0 };
+    int currentDeck2Prog4Done { 0 }, currentDeck2Prog4Total { 0 };
     int currentScannerQueue { 0 };
+    std::array<DeckPlayer::StemDiagSnapshot, 2> currentDeckDiag {};
+    StemSeparationService::TelemetrySnapshot currentSpleeterTelemetry;
     std::vector<RowDisplayData> rows;
 
     std::unique_ptr<MetricsTableBody> tableBody;

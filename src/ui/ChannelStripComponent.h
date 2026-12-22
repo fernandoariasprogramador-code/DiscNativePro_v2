@@ -49,7 +49,6 @@ private:
     bool eqStemMode { false };
     bool filterVocalMode { false };
     juce::File lastTrackFile;
-    int eqStemsPollTick { 0 };
 
     void applyEqStemMode(bool stemMode, bool userAction);
     void applyFilterVocalMode(bool vocalMode, bool userAction);

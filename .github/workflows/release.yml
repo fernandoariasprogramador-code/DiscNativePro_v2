@@ -14,8 +14,10 @@ permissions:
 
 env:
   STEM_MODELS: |-
-    uvr_mdxnet_voc_ft_fp16.onnx 33400054 ba78609ca94d5f8aabfd5b95e07840c99d91fb51a217d9599c5da815d90492c2
-    htdemucs_fp32.onnx 171373582 afaab4c0171c65f2d15f45db5dd528402862c8daeaf3ccec4a8c48f56a65328a
+    vocals.wide.fp16.onnx 19681064 13c7cd7a17d63ee8121dcb0f890ae7ff883b4e6235723a1e993fa5775924723e
+    drums.wide.fp16.onnx 19681063 6249b765acde30520e9a5c0124aa0ffdae5c8615fa91da59b32653a3a5674764
+    bass.wide.fp16.onnx 19681062 fa1c4ed68a97167c79908ee574ecf0bf97d667a9904a629a6103e5a63d8d4740
+    other.wide.fp16.onnx 19681063 3dcf5740d23f1c3c7ea925865dc5f08bc823a107b7b6257d39bbb00b4997f6c4
 
 jobs:
   build-windows:
@@ -33,15 +35,15 @@ jobs:
         run: |
           nuget install Microsoft.Web.WebView2 -Version 1.0.2903.40 -OutputDirectory packages
 
-      - name: Fetch and verify both bundled stem models
+      - name: Fetch and verify bundled Spleeter 4-stems models
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path assets\models | Out-Null
+          New-Item -ItemType Directory -Force -Path assets\models\spleeter4 | Out-Null
           foreach ($entry in ($env:STEM_MODELS.Trim() -split '\r?\n')) {
             $model, $size, $sha = $entry -split '\s+'
-            $dst = "assets\models\$model"
-            Invoke-WebRequest -Uri "https://github.com/axel-molina/DiscNativePro/releases/download/models-v1/$model" -OutFile "$dst.part"
+            $dst = "assets\models\spleeter4\$model"
+            Invoke-WebRequest -Uri "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/$model" -OutFile "$dst.part"
             if ((Get-Item "$dst.part").Length -ne [long]$size -or
                 (Get-FileHash "$dst.part" -Algorithm SHA256).Hash -ne $sha) {
               throw "Invalid size or SHA256 for $model"
@@ -90,20 +92,23 @@ jobs:
             }
             Copy-Item $ortPath -Destination "dist\$ortDll"
           }
-          New-Item -ItemType Directory -Force -Path "dist\models" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist\models\spleeter4" | Out-Null
           foreach ($entry in ($env:STEM_MODELS.Trim() -split '\r?\n')) {
             $model, $size, $sha = $entry -split '\s+'
-            Copy-Item (Join-Path $exeDir "models\$model") -Destination "dist\models\$model"
-            if ((Get-Item "dist\models\$model").Length -ne [long]$size -or
-                (Get-FileHash "dist\models\$model" -Algorithm SHA256).Hash -ne $sha) {
+            Copy-Item (Join-Path $exeDir "models\spleeter4\$model") -Destination "dist\models\spleeter4\$model"
+            if ((Get-Item "dist\models\spleeter4\$model").Length -ne [long]$size -or
+                (Get-FileHash "dist\models\spleeter4\$model" -Algorithm SHA256).Hash -ne $sha) {
               throw "Invalid bundled model in dist: $model"
             }
           }
           # Guarda de regresión: el instalador se arma desde dist\, así que dist\
           # debe llevar todo lo que el loader necesita para arrancar.
           $required = @("DiscNativePro.exe", "WebView2Loader.dll", "onnxruntime.dll",
-                        "onnxruntime_providers_shared.dll", "models\uvr_mdxnet_voc_ft_fp16.onnx",
-                        "models\htdemucs_fp32.onnx")
+                        "onnxruntime_providers_shared.dll",
+                        "models\spleeter4\vocals.wide.fp16.onnx",
+                        "models\spleeter4\drums.wide.fp16.onnx",
+                        "models\spleeter4\bass.wide.fp16.onnx",
+                        "models\spleeter4\other.wide.fp16.onnx")
           $missing = $required | Where-Object { -not (Test-Path "dist\$_") }
           if ($missing) {
             Write-Error "Missing files in dist: $($missing -join ', ')"
@@ -163,19 +168,22 @@ jobs:
             }
             Copy-Item $ortPath -Destination "msix\$ortDll"
           }
-          New-Item -ItemType Directory -Force -Path "msix\models" | Out-Null
+          New-Item -ItemType Directory -Force -Path "msix\models\spleeter4" | Out-Null
           foreach ($entry in ($env:STEM_MODELS.Trim() -split '\r?\n')) {
             $model, $size, $sha = $entry -split '\s+'
-            Copy-Item (Join-Path $exeDir "models\$model") -Destination "msix\models\$model"
-            if ((Get-Item "msix\models\$model").Length -ne [long]$size -or
-                (Get-FileHash "msix\models\$model" -Algorithm SHA256).Hash -ne $sha) {
+            Copy-Item (Join-Path $exeDir "models\spleeter4\$model") -Destination "msix\models\spleeter4\$model"
+            if ((Get-Item "msix\models\spleeter4\$model").Length -ne [long]$size -or
+                (Get-FileHash "msix\models\spleeter4\$model" -Algorithm SHA256).Hash -ne $sha) {
               throw "Invalid bundled model in msix: $model"
             }
           }
           # Guarda de regresión: makeappx empaqueta lo que hay en msix\.
           $required = @("DiscNativePro.exe", "WebView2Loader.dll", "onnxruntime.dll",
-                        "onnxruntime_providers_shared.dll", "models\uvr_mdxnet_voc_ft_fp16.onnx",
-                        "models\htdemucs_fp32.onnx")
+                        "onnxruntime_providers_shared.dll",
+                        "models\spleeter4\vocals.wide.fp16.onnx",
+                        "models\spleeter4\drums.wide.fp16.onnx",
+                        "models\spleeter4\bass.wide.fp16.onnx",
+                        "models\spleeter4\other.wide.fp16.onnx")
           $missing = $required | Where-Object { -not (Test-Path "msix\$_") }
           if ($missing) {
             Write-Error "Missing files in msix: $($missing -join ', ')"
@@ -268,7 +276,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MakeAppx unpack failed (exit $LASTEXITCODE)" }
           foreach ($entry in ($env:STEM_MODELS.Trim() -split '\r?\n')) {
             $model, $size, $sha = $entry -split '\s+'
-            $packedModel = Join-Path $verifyDir "models\$model"
+            $packedModel = Join-Path $verifyDir "models\spleeter4\$model"
             if ((Get-Item $packedModel).Length -ne [long]$size -or
                 (Get-FileHash $packedModel -Algorithm SHA256).Hash -ne $sha) {
               throw "Invalid model in final MSIX: $model"
@@ -326,14 +334,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgirepository-2.0-dev \
             || sudo apt-get install -y --no-install-recommends libgirepository1.0-dev
 
-      - name: Fetch and verify both bundled stem models
+      - name: Fetch and verify bundled Spleeter 4-stems models
         shell: bash
         run: |
-          mkdir -p assets/models
+          mkdir -p assets/models/spleeter4
           while read -r model size sha; do
-            dst="assets/models/$model"
+            dst="assets/models/spleeter4/$model"
             curl -fL --retry 3 -o "$dst.part" \
-              "https://github.com/axel-molina/DiscNativePro/releases/download/models-v1/$model"
+              "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/$model"
             if [ "$(wc -c < "$dst.part")" -ne "$size" ]; then
               echo "Invalid size for $model" >&2
               exit 1
@@ -367,10 +375,10 @@ jobs:
           if [ -n "$ORT_REAL" ]; then
             ln -sf "$(basename "$ORT_REAL")" dist/libonnxruntime.so.1
           fi
-          mkdir -p dist/models
+          mkdir -p dist/models/spleeter4
           while read -r model size sha; do
-            cp "$BIN_DIR/models/$model" "dist/models/$model"
-            cmp "assets/models/$model" "dist/models/$model"
+            cp "$BIN_DIR/models/spleeter4/$model" "dist/models/spleeter4/$model"
+            cmp "assets/models/spleeter4/$model" "dist/models/spleeter4/$model"
           done <<< "$STEM_MODELS"
           cp assets/icon.png dist/ 2>/dev/null || true
           cat << 'EOF' > dist/run.sh
@@ -381,7 +389,7 @@ jobs:
           chmod +x dist/run.sh dist/DiscNativePro
           tar -czvf DiscNativePro-Linux-x64.tar.gz -C dist .
           while read -r model size sha; do
-            tar -xzOf DiscNativePro-Linux-x64.tar.gz "./models/$model" | cmp - "assets/models/$model"
+            tar -xzOf DiscNativePro-Linux-x64.tar.gz "./models/spleeter4/$model" | cmp - "assets/models/spleeter4/$model"
           done <<< "$STEM_MODELS"
 
       - name: Package Linux (.deb)
@@ -396,7 +404,7 @@ jobs:
             trap 'rm -rf "$VERIFY_DIR"' EXIT
             dpkg-deb -x "$package" "$VERIFY_DIR"
             while read -r model size sha; do
-              cmp "assets/models/$model" "$VERIFY_DIR/usr/share/DiscNativePro/models/$model"
+              cmp "assets/models/spleeter4/$model" "$VERIFY_DIR/usr/share/DiscNativePro/models/spleeter4/$model"
             done <<< "$STEM_MODELS"
             rm -rf "$VERIFY_DIR"
           done
@@ -439,14 +447,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch and verify both bundled stem models
+      - name: Fetch and verify bundled Spleeter 4-stems models
         shell: bash
         run: |
-          mkdir -p assets/models
+          mkdir -p assets/models/spleeter4
           while read -r model size sha; do
-            dst="assets/models/$model"
+            dst="assets/models/spleeter4/$model"
             curl -fL --retry 3 -o "$dst.part" \
-              "https://github.com/axel-molina/DiscNativePro/releases/download/models-v1/$model"
+              "https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/$model"
             if [ "$(wc -c < "$dst.part")" -ne "$size" ]; then
               echo "Invalid size for $model" >&2
               exit 1
@@ -492,7 +500,7 @@ jobs:
           fi
           echo "OK: libonnxruntime.1.dylib bundled in Frameworks"
           while read -r model size sha; do
-            cmp "assets/models/$model" "$APP_PATH/Contents/Resources/models/$model"
+            cmp "assets/models/spleeter4/$model" "$APP_PATH/Contents/Resources/models/spleeter4/$model"
           done <<< "$STEM_MODELS"
 
       - name: Package macOS App (.zip)
@@ -513,7 +521,7 @@ jobs:
           APP_DIR=$(dirname "$APP_PATH")
           (cd "$APP_DIR" && ditto -c -k --sequesterRsrc --keepParent DiscNativePro.app "$GITHUB_WORKSPACE/DiscNativePro-macOS-Universal.zip")
           while read -r model size sha; do
-            unzip -p DiscNativePro-macOS-Universal.zip "DiscNativePro.app/Contents/Resources/models/$model" | cmp - "assets/models/$model"
+            unzip -p DiscNativePro-macOS-Universal.zip "DiscNativePro.app/Contents/Resources/models/spleeter4/$model" | cmp - "assets/models/spleeter4/$model"
           done <<< "$STEM_MODELS"
 
       - name: Sign macOS zip (Sparkle EdDSA)
@@ -552,14 +560,14 @@ jobs:
           fi
           cp -R "$APP_PATH" ./DiscNativePro.app
           while read -r model size sha; do
-            cmp "assets/models/$model" "DiscNativePro.app/Contents/Resources/models/$model"
+            cmp "assets/models/spleeter4/$model" "DiscNativePro.app/Contents/Resources/models/spleeter4/$model"
           done <<< "$STEM_MODELS"
           npx -y appdmg@0.6 installer/macos/dmg.json DiscNativePro-macOS.dmg
           DMG_MOUNT="$(mktemp -d)"
           trap 'hdiutil detach "$DMG_MOUNT"; rmdir "$DMG_MOUNT"' EXIT
           hdiutil attach DiscNativePro-macOS.dmg -readonly -nobrowse -mountpoint "$DMG_MOUNT"
           while read -r model size sha; do
-            cmp "assets/models/$model" "$DMG_MOUNT/DiscNativePro.app/Contents/Resources/models/$model"
+            cmp "assets/models/spleeter4/$model" "$DMG_MOUNT/DiscNativePro.app/Contents/Resources/models/spleeter4/$model"
           done <<< "$STEM_MODELS"
           hdiutil detach "$DMG_MOUNT"
           rmdir "$DMG_MOUNT"
