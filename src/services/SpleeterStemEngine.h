@@ -83,7 +83,7 @@ public:
     SpleeterStemEngine();
     ~SpleeterStemEngine();
 
-    bool init(Variant variant = Variant::Auto, juce::String* errorOut = nullptr);
+    bool init(Variant variant = Variant::Auto, juce::String* errorOut = nullptr, int maxThreadsOverride = 0);
     bool isInitialised() const noexcept;
     void releaseSessions() noexcept;
     void shutdown() noexcept;

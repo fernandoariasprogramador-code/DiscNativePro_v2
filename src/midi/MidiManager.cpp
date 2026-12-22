@@ -836,19 +836,19 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
     }
     else if (id == "eq_high_d1")
     {
-        if (message.isController()) { engine.getMixer().getChannel(0).eqHigh.store(norm); return true; }
+        if (message.isController()) { engine.applyControlEqKnob(0, 0, norm); return true; }
     }
     else if (id == "eq_mid_d1")
     {
-        if (message.isController()) { engine.getMixer().getChannel(0).eqMid.store(norm); return true; }
+        if (message.isController()) { engine.applyControlEqKnob(0, 1, norm); return true; }
     }
     else if (id == "eq_low_d1")
     {
-        if (message.isController()) { engine.getMixer().getChannel(0).eqLow.store(norm); return true; }
+        if (message.isController()) { engine.applyControlEqKnob(0, 2, norm); return true; }
     }
     else if (id == "eq_filter_d1")
     {
-        if (message.isController()) { engine.getMixer().getChannel(0).filterKnob.store((norm * 2.0f) - 1.0f); return true; }
+        if (message.isController()) { engine.applyControlFilterKnob(0, (norm * 2.0f) - 1.0f); return true; }
     }
     else if (id == "eq_gain_d2")
     {
@@ -856,19 +856,19 @@ bool MidiManager::dispatchMappedAction(const MidiActionDefinition& def, const ju
     }
     else if (id == "eq_high_d2")
     {
-        if (message.isController()) { engine.getMixer().getChannel(1).eqHigh.store(norm); return true; }
+        if (message.isController()) { engine.applyControlEqKnob(1, 0, norm); return true; }
     }
     else if (id == "eq_mid_d2")
     {
-        if (message.isController()) { engine.getMixer().getChannel(1).eqMid.store(norm); return true; }
+        if (message.isController()) { engine.applyControlEqKnob(1, 1, norm); return true; }
     }
     else if (id == "eq_low_d2")
     {
-        if (message.isController()) { engine.getMixer().getChannel(1).eqLow.store(norm); return true; }
+        if (message.isController()) { engine.applyControlEqKnob(1, 2, norm); return true; }
     }
     else if (id == "eq_filter_d2")
     {
-        if (message.isController()) { engine.getMixer().getChannel(1).filterKnob.store((norm * 2.0f) - 1.0f); return true; }
+        if (message.isController()) { engine.applyControlFilterKnob(1, (norm * 2.0f) - 1.0f); return true; }
     }
 
     // Pads / Hot Cues
@@ -1272,19 +1272,19 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
                     return;
 
                 case 7:  // Channel 1 High EQ MSB (0x07)
-                    engine.getMixer().getChannel(0).eqHigh.store(norm);
+                    engine.applyControlEqKnob(0, 0, norm);
                     return;
                 case 39: // Channel 1 High EQ LSB (0x27) - consumed to prevent jog wheel conflict
                     return;
 
                 case 11: // Channel 1 Mid EQ MSB (0x0B)
-                    engine.getMixer().getChannel(0).eqMid.store(norm);
+                    engine.applyControlEqKnob(0, 1, norm);
                     return;
                 case 43: // Channel 1 Mid EQ LSB (0x2B)
                     return;
 
                 case 15: // Channel 1 Low EQ MSB (0x0F)
-                    engine.getMixer().getChannel(0).eqLow.store(norm);
+                    engine.applyControlEqKnob(0, 2, norm);
                     return;
                 case 47: // Channel 1 Low EQ LSB (0x2F)
                     return;
@@ -1340,19 +1340,19 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
                     return;
 
                 case 7:  // Channel 2 High EQ MSB (0x07)
-                    engine.getMixer().getChannel(1).eqHigh.store(norm);
+                    engine.applyControlEqKnob(1, 0, norm);
                     return;
                 case 39: // Channel 2 High EQ LSB (0x27) - consumed to prevent jog wheel conflict
                     return;
 
                 case 11: // Channel 2 Mid EQ MSB (0x0B)
-                    engine.getMixer().getChannel(1).eqMid.store(norm);
+                    engine.applyControlEqKnob(1, 1, norm);
                     return;
                 case 43: // Channel 2 Mid EQ LSB (0x2B)
                     return;
 
                 case 15: // Channel 2 Low EQ MSB (0x0F)
-                    engine.getMixer().getChannel(1).eqLow.store(norm);
+                    engine.applyControlEqKnob(1, 2, norm);
                     return;
                 case 47: // Channel 2 Low EQ LSB (0x2F)
                     return;
@@ -1397,10 +1397,10 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
                     engine.getMixer().setCueMix(norm);
                     return;
                 case 23: // Deck 1 Filter Knob (DDJ-SB2 MSB, -1.0 to +1.0)
-                    engine.getMixer().getChannel(0).filterKnob.store((norm * 2.0f) - 1.0f);
+                    engine.applyControlFilterKnob(0, (norm * 2.0f) - 1.0f);
                     return;
                 case 24: // Deck 2 Filter Knob (DDJ-SB2 MSB, -1.0 to +1.0)
-                    engine.getMixer().getChannel(1).filterKnob.store((norm * 2.0f) - 1.0f);
+                    engine.applyControlFilterKnob(1, (norm * 2.0f) - 1.0f);
                     return;
                 case 64: // DDJ-SB2 BROWSE Rotary encoder (1 = CW/down, 127 = CCW/up)
                 {
@@ -1444,32 +1444,32 @@ void MidiManager::handlePioneerMessage(const juce::MidiMessage& message, bool al
                 engine.getMixer().getChannel(0).volumeFader.store(norm);
                 break;
             case 20: // Generic Deck 1 High EQ
-                engine.getMixer().getChannel(0).eqHigh.store(norm);
+                engine.applyControlEqKnob(0, 0, norm);
                 break;
             case 21: // Generic Deck 1 Mid EQ
-                engine.getMixer().getChannel(0).eqMid.store(norm);
+                engine.applyControlEqKnob(0, 1, norm);
                 break;
             case 22: // Generic Deck 1 Low EQ
-                engine.getMixer().getChannel(0).eqLow.store(norm);
+                engine.applyControlEqKnob(0, 2, norm);
                 break;
             case 23: // Generic Deck 1 Filter
-                engine.getMixer().getChannel(0).filterKnob.store((norm * 2.0f) - 1.0f);
+                engine.applyControlFilterKnob(0, (norm * 2.0f) - 1.0f);
                 break;
 
             case 24: // Generic Deck 2 Volume Fader (only if not Ch 7 Filter)
                 engine.getMixer().getChannel(1).volumeFader.store(norm);
                 break;
             case 25: // Generic Deck 2 High EQ
-                engine.getMixer().getChannel(1).eqHigh.store(norm);
+                engine.applyControlEqKnob(1, 0, norm);
                 break;
             case 26: // Generic Deck 2 Mid EQ
-                engine.getMixer().getChannel(1).eqMid.store(norm);
+                engine.applyControlEqKnob(1, 1, norm);
                 break;
             case 27: // Generic Deck 2 Low EQ
-                engine.getMixer().getChannel(1).eqLow.store(norm);
+                engine.applyControlEqKnob(1, 2, norm);
                 break;
             case 28: // Generic Deck 2 Filter
-                engine.getMixer().getChannel(1).filterKnob.store((norm * 2.0f) - 1.0f);
+                engine.applyControlFilterKnob(1, (norm * 2.0f) - 1.0f);
                 break;
 
             case 9:  // Generic Deck 1 Pitch Fader (CC)
@@ -1838,13 +1838,13 @@ void MidiManager::handleDenonMessage(const juce::MidiMessage& message)
                     engine.getMixer().getChannel(0).gain.store(norm * 2.0f);
                     return;
                 case DenonMidi::kHighA:
-                    engine.getMixer().getChannel(0).eqHigh.store(norm);
+                    engine.applyControlEqKnob(0, 0, norm);
                     return;
                 case DenonMidi::kMidA:
-                    engine.getMixer().getChannel(0).eqMid.store(norm);
+                    engine.applyControlEqKnob(0, 1, norm);
                     return;
                 case DenonMidi::kLowA:
-                    engine.getMixer().getChannel(0).eqLow.store(norm);
+                    engine.applyControlEqKnob(0, 2, norm);
                     return;
                 case DenonMidi::kCrossfader:
                     engine.setCrossfader((norm * 2.0f) - 1.0f);
@@ -1875,13 +1875,13 @@ void MidiManager::handleDenonMessage(const juce::MidiMessage& message)
                     engine.getMixer().getChannel(1).gain.store(norm * 2.0f);
                     return;
                 case DenonMidi::kHighB:
-                    engine.getMixer().getChannel(1).eqHigh.store(norm);
+                    engine.applyControlEqKnob(1, 0, norm);
                     return;
                 case DenonMidi::kMidB:
-                    engine.getMixer().getChannel(1).eqMid.store(norm);
+                    engine.applyControlEqKnob(1, 1, norm);
                     return;
                 case DenonMidi::kLowB:
-                    engine.getMixer().getChannel(1).eqLow.store(norm);
+                    engine.applyControlEqKnob(1, 2, norm);
                     return;
                 case DenonMidi::kJog:
                     handleJogWheel(1, 33, val);

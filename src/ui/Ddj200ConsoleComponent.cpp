@@ -2292,9 +2292,16 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
             }
             if (cfxVocalMode[static_cast<size_t>(d)] && loaded)
                 deck.applyVocalKnobControl(cfxKnobs[d]->getValue());
+            if ((eqStemMode[static_cast<size_t>(d)] || cfxVocalMode[static_cast<size_t>(d)])
+                && loaded && !deck.hasRequestedStems())
+            {
+                deck.requestStemsSeparation("ddj_track_load_stem_mode", true);
+            }
         }
 
-        const auto stage = (!aiMixMode && eqStemMode[static_cast<size_t>(d)] && loaded)
+        const auto stage = (!aiMixMode
+                            && (eqStemMode[static_cast<size_t>(d)] || cfxVocalMode[static_cast<size_t>(d)])
+                            && loaded)
             ? deck.getActiveStemStage()
             : DeckPlayer::ActiveStemStage::Off;
         const bool showSep = (stage != DeckPlayer::ActiveStemStage::Off);

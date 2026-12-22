@@ -342,6 +342,52 @@ void AudioEngine::shutdown()
     diskReaderThread.stopThread(2000);
 }
 
+void AudioEngine::applyControlEqKnob(int deckIdx, int bandIdx, float normVal) noexcept
+{
+    if (deckIdx < 0 || deckIdx > 1 || bandIdx < 0 || bandIdx > 2)
+        return;
+
+    auto& deck = getDeck(deckIdx);
+    auto& strip = djMixer.getChannel(deckIdx);
+    const float clamped = juce::jlimit(0.0f, 1.0f, normVal);
+
+    if (deck.isEqStemUiActive())
+    {
+        if (bandIdx == 0)      strip.eqHigh.store(0.5f, std::memory_order_relaxed);
+        else if (bandIdx == 1) strip.eqMid.store(0.5f, std::memory_order_relaxed);
+        else                   strip.eqLow.store(0.5f, std::memory_order_relaxed);
+        deck.setStemEqGain(bandIdx, disc::stems::stemEqKnobToGain(clamped));
+        if (std::abs(clamped - 0.5f) > 0.02f)
+            deck.ensureStemEqControlActive("midi_stem_eq");
+    }
+    else
+    {
+        if (bandIdx == 0)      strip.eqHigh.store(clamped, std::memory_order_relaxed);
+        else if (bandIdx == 1) strip.eqMid.store(clamped, std::memory_order_relaxed);
+        else                   strip.eqLow.store(clamped, std::memory_order_relaxed);
+    }
+}
+
+void AudioEngine::applyControlFilterKnob(int deckIdx, float bipolarVal) noexcept
+{
+    if (deckIdx < 0 || deckIdx > 1)
+        return;
+
+    auto& deck = getDeck(deckIdx);
+    auto& strip = djMixer.getChannel(deckIdx);
+    const float clamped = juce::jlimit(-1.0f, 1.0f, bipolarVal);
+
+    if (deck.isFilterVocalUiActive())
+    {
+        strip.filterKnob.store(0.0f, std::memory_order_relaxed);
+        deck.applyVocalKnobControl(clamped);
+    }
+    else
+    {
+        strip.filterKnob.store(clamped, std::memory_order_relaxed);
+    }
+}
+
 juce::File AudioEngine::getSettingsFile()
 {
     auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)

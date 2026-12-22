@@ -341,16 +341,17 @@ void StemSeparationService::run()
             if (shuttingDown || threadShouldExit())
                 break;
 
-            // Priorizar la bandeja cuyo cursor aún no está cubierto (splitDone[cursorSplit] == false).
+            // Priorizar la bandeja cuyo cursor aún no está cubierto y la que está reproduciendo.
             int chosen = -1;
             if (pendingJobs[0] != nullptr && pendingJobs[1] != nullptr)
             {
-                const bool cov0 = pendingJobs[0]->isCursorCovered && pendingJobs[0]->isCursorCovered();
-                const bool cov1 = pendingJobs[1]->isCursorCovered && pendingJobs[1]->isCursorCovered();
-                if (cov0 && !cov1)
-                    chosen = 1;
-                else
-                    chosen = 0;
+                auto jobScore = [](const std::unique_ptr<RamJobRequest>& r) -> int
+                {
+                    const bool cov = r->isCursorCovered && r->isCursorCovered();
+                    const bool play = r->isDeckPlaying && r->isDeckPlaying();
+                    return (cov ? 0 : 2) + (play ? 1 : 0);
+                };
+                chosen = (jobScore(pendingJobs[1]) > jobScore(pendingJobs[0])) ? 1 : 0;
             }
             else if (pendingJobs[0] != nullptr)
             {
@@ -426,6 +427,24 @@ bool StemSeparationService::runJob(RamJobRequest req)
             return true;
         return false;
     };
+
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int desiredThreads = isAudioPlaybackActive()
+        ? std::clamp(hw > 0 ? hw / 2 : 3, 3, 4)
+        : std::clamp(hw > 0 ? hw / 2 : 4, 4, 6);
+    if (!engine->isInitialised() || engine->getThreadCount() > desiredThreads)
+    {
+        juce::String initErr;
+        if (!engine->init(SpleeterStemEngine::Variant::Auto, &initErr, desiredThreads))
+        {
+            std::lock_guard<std::mutex> tlk(telemetryMutex);
+            telemetry.active = false;
+            telemetry.activeDeck = -1;
+            telemetry.lastError = initErr;
+            telemetry.statusText = "Error: " + initErr;
+            return false;
+        }
+    }
 
     int doneCount = 0;
     const auto stats = engine->separateTrackInMemory(

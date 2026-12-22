@@ -197,9 +197,10 @@ bool SpleeterStemEngine::isModelSetAvailable(Variant variant)
     return false;
 }
 
-bool SpleeterStemEngine::init(Variant variant, juce::String* errorOut)
+bool SpleeterStemEngine::init(Variant variant, juce::String* errorOut, int maxThreadsOverride)
 {
-    if (isInitialised() && (variant == Variant::Auto || variant == impl->activeVariant))
+    if (isInitialised() && (variant == Variant::Auto || variant == impl->activeVariant)
+        && (maxThreadsOverride <= 0 || impl->intraThreads == maxThreadsOverride))
         return true;
 
     releaseSessions();
@@ -262,7 +263,9 @@ bool SpleeterStemEngine::init(Variant variant, juce::String* errorOut)
     SP_ORT_CHECK(api->CreateSessionOptions(&impl->options), errorOut);
 
     const int hw = (int) std::thread::hardware_concurrency();
-    const int threads = std::clamp(hw > 0 ? hw / 2 : 4, 4, 6);
+    const int threads = (maxThreadsOverride > 0)
+        ? std::clamp(maxThreadsOverride, 1, 8)
+        : std::clamp(hw > 0 ? hw / 2 : 4, 4, 6);
     impl->intraThreads = threads;
     (void) api->SetIntraOpNumThreads(impl->options, threads);
     (void) api->SetInterOpNumThreads(impl->options, 1);
@@ -623,19 +626,21 @@ SpleeterStemEngine::SeparationStats SpleeterStemEngine::separateTrackInMemory(
     stats.numSplits = numSplits;
     stats.splitTimesMs.assign((size_t) numSplits, 0.0);
 
-    // Calcular splits ordenados: primero el split del cursor, luego hacia adelante y atrás.
+    // Orden desde t = 0 (0, 1, 2, ...). Si el cursor ya está en split > 0,
+    // procesar ese split primero para cubrir el instante actual y luego completar 0 -> fin.
     const int cursorSample = std::clamp((int) std::llround(std::max(0.0, cursorSeconds) * (double) kSampleRate),
                                         0, std::max(0, numSamples - 1));
     const int cursorSplit = std::clamp(cursorSample / kSplitSamples, 0, std::max(0, numSplits - 1));
     std::vector<int> splitOrder;
     splitOrder.reserve((size_t) numSplits);
-    splitOrder.push_back(cursorSplit);
-    for (int offset = 1; offset < numSplits; ++offset)
+    if (numSplits > 0)
     {
-        if (cursorSplit + offset < numSplits)
-            splitOrder.push_back(cursorSplit + offset);
-        if (cursorSplit - offset >= 0)
-            splitOrder.push_back(cursorSplit - offset);
+        splitOrder.push_back(cursorSplit);
+        for (int s = 0; s < numSplits; ++s)
+        {
+            if (s != cursorSplit)
+                splitOrder.push_back(s);
+        }
     }
 
     const int F = impl->modelBins;

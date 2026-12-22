@@ -162,6 +162,12 @@ public:
     void getFourStemStreamProgress(int& doneOut, int& totalOut) const noexcept;
     void setEqStemUiActive(bool on) noexcept;
     void setFilterVocalUiActive(bool on) noexcept;
+    bool isEqStemUiActive() const noexcept { return eqStemUiActive.load(std::memory_order_relaxed); }
+    bool isFilterVocalUiActive() const noexcept { return filterVocalUiActive.load(std::memory_order_relaxed); }
+    bool hasRequestedStems() const noexcept
+    {
+        return stemRequestedFlag.load(std::memory_order_relaxed) || stemsInRam.load(std::memory_order_acquire);
+    }
     void setLiveStemDeckIndex(int idx) noexcept { stemLiveDeckBit = idx; }
     StemDiagSnapshot getStemDiagSnapshot() const noexcept;
     bool isStemsCapable() const noexcept

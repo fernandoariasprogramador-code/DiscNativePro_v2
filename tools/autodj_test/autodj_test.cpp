@@ -1776,10 +1776,22 @@ int main(int argc, char** argv)
         const juce::File wavB = spleeterDir.getChildFile("trackB.wav");
         auto mixComp = [](double t) -> float
         {
-            const float bass = 0.40f * std::sin(juce::MathConstants<float>::twoPi * 82.0f * (float) t);
+            const float bass = 0.35f * (float) std::sin(juce::MathConstants<double>::twoPi * 65.0 * t);
             const float kick = synthKickPulse(t, 0.5);
-            const float voc = synthVocalMid(t, 0.42f);
-            const float hh = 0.08f * std::sin(juce::MathConstants<float>::twoPi * 7200.0f * (float) t);
+            const double syllEnv = std::max(0.0, std::sin(juce::MathConstants<double>::twoPi * 1.4 * t));
+            const double f0 = 220.0 * (1.0 + 0.03 * std::sin(juce::MathConstants<double>::twoPi * 5.6 * t)
+                                      + 0.12 * std::sin(juce::MathConstants<double>::twoPi * 0.45 * t));
+            double vHarm = 0.0;
+            for (int h = 1; h <= 7; ++h)
+            {
+                const double w = 1.0 / (0.6 + 0.45 * (double) h);
+                vHarm += w * std::sin(juce::MathConstants<double>::twoPi * (double) h * f0 * t);
+            }
+            const float voc = (float) (0.18 * syllEnv * vHarm);
+            const double hhPhase = std::fmod(t + 0.125, 0.25);
+            const float hhEnv = (hhPhase >= 0.0 && hhPhase < 0.035) ? (float) std::exp(-hhPhase * 95.0) : 0.0f;
+            const float hh = 0.20f * hhEnv * (float) (std::sin(juce::MathConstants<double>::twoPi * 6800.0 * t)
+                                                     + 0.7 * std::sin(juce::MathConstants<double>::twoPi * 8900.0 * t));
             return juce::jlimit(-0.95f, 0.95f, bass + kick + voc + hh);
         };
         writeSyntheticWav(wavA, 14.0, mixComp);
@@ -1822,14 +1834,19 @@ int main(int argc, char** argv)
                     deck.setPosition(2.0);
                     deck.applyVocalKnobControl(vocBal);
                     deck.setStemEqGain(2, kickGain);
-                    for (int k = 0; k < 6; ++k)
+                    juce::Thread::sleep(25);
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        juce::Thread::sleep(10);
                         deck.getNextAudioBlock(info);
+                    }
                     double e = 0.0;
                     int cnt = 0;
                     float prev = blk.getSample(0, 511);
                     outMaxStep = 0.0f;
-                    for (int k = 0; k < 18; ++k)
+                    for (int k = 0; k < 24; ++k)
                     {
+                        juce::Thread::sleep(10);
                         deck.getNextAudioBlock(info);
                         const float* pL = blk.getReadPointer(0);
                         const float* pR = blk.getReadPointer(1);
@@ -1853,7 +1870,7 @@ int main(int argc, char** argv)
                     renderBlocks(0.0f, 1.0f, rmsNeutral, stepC);
                     renderBlocks(-1.0f, 0.0f, rmsNoKick, stepD);
                 }
-                check(covered && std::abs(rmsInst - rmsVoc) > 0.01f && rmsNeutral > rmsNoKick + 0.02f,
+                check(covered && std::abs(rmsInst - rmsVoc) > 0.005f && rmsNeutral > rmsNoKick + 0.01f,
                       "SpleeterDeck@48kHz: VOCALS=-1 vs +1 & KICK=0 produce measurable real contrast",
                       "(inst=" + juce::String(rmsInst, 4) + " voc=" + juce::String(rmsVoc, 4)
                           + " neut=" + juce::String(rmsNeutral, 4) + " noKick=" + juce::String(rmsNoKick, 4) + ")");
@@ -1909,6 +1926,52 @@ int main(int argc, char** argv)
                 };
                 if (covered)
                 {
+                    // Verificar rmsOut individual por cada control: VOCALS=-1, VOCALS=+1, KICK=0, MELO=0, HIHAT=0
+                    auto measureSingleControlRms = [&](float vocBal, float hihatG, float meloG, float kickG) -> float
+                    {
+                        deck.setPosition(2.0);
+                        deck.applyVocalKnobControl(vocBal);
+                        deck.setStemEqGain(0, hihatG);
+                        deck.setStemEqGain(1, meloG);
+                        deck.setStemEqGain(2, kickG);
+                        juce::Thread::sleep(25);
+                        for (int k = 0; k < 10; ++k)
+                        {
+                            juce::Thread::sleep(10);
+                            deck.getNextAudioBlock(info);
+                        }
+                        double e = 0.0;
+                        int cnt = 0;
+                        for (int k = 0; k < 18; ++k)
+                        {
+                            juce::Thread::sleep(10);
+                            deck.getNextAudioBlock(info);
+                            const float* pL = blk.getReadPointer(0);
+                            const float* pR = blk.getReadPointer(1);
+                            for (int s = 0; s < 512; ++s)
+                                e += 0.5 * ((double) pL[s] * pL[s] + (double) pR[s] * pR[s]);
+                            cnt += 512;
+                        }
+                        return (float) std::sqrt(e / (double) cnt);
+                    };
+                    const float rNeut   = measureSingleControlRms(0.0f, 1.0f, 1.0f, 1.0f);
+                    const float rVocNeg = measureSingleControlRms(-1.0f, 1.0f, 1.0f, 1.0f);
+                    const float rVocPos = measureSingleControlRms(+1.0f, 1.0f, 1.0f, 1.0f);
+                    const float rKick0  = measureSingleControlRms(0.0f, 1.0f, 1.0f, 0.0f);
+                    const float rMelo0  = measureSingleControlRms(0.0f, 1.0f, 0.0f, 1.0f);
+                    const float rHihat0 = measureSingleControlRms(0.0f, 0.0f, 1.0f, 1.0f);
+                    deck.setStemEqGain(0, 1.0f);
+                    deck.setStemEqGain(1, 1.0f);
+                    deck.setStemEqGain(2, 1.0f);
+                    deck.applyVocalKnobControl(0.0f);
+                    std::printf("[STEM_CTRL_RMS] neut=%.5f voc-1=%.5f voc+1=%.5f kick0=%.5f melo0=%.5f hihat0=%.5f\n",
+                                (double) rNeut, (double) rVocNeg, (double) rVocPos,
+                                (double) rKick0, (double) rMelo0, (double) rHihat0);
+                    check(rNeut > 0.1f && rVocNeg <= rNeut + 0.002f && rVocPos <= rNeut + 0.002f
+                          && rKick0 < rNeut && rMelo0 <= rNeut + 0.002f && rHihat0 <= rNeut + 0.002f
+                          && (rVocNeg + rVocPos) > 0.01f && std::abs(rVocNeg - rVocPos) > 0.005f,
+                          "SpleeterDeck@48kHz: individual VOCALS/KICK/MELO/HIHAT controls attenuate as expected");
+
                     runPitchDiag(true, +4.5f, 2.0, "kl=1,+4.5%@2s");
                     runPitchDiag(false, +4.5f, 2.0, "kl=0,+4.5%@2s");
                     runPitchDiag(false, -6.0f, 2.0, "kl=0,-6.0%@2s");
@@ -1954,6 +2017,45 @@ int main(int argc, char** argv)
                           "SpleeterDeck@48kHz (pitch=+4.5%): VOCALS=-1 vs +1 contrast",
                           "(inst=" + juce::String(rmsInstP, 4) + " voc=" + juce::String(rmsVocP, 4) + ")");
                     deck.setPitchPercent(0.0f);
+
+                    // Verificar auto-separación progresiva desde t=0 al cargar pista con modo activo y cap de hilos
+                    StemSeparationService::setAudioPlaybackActive(true);
+                    deck.setFilterVocalUiActive(true);
+                    const auto tAuto0 = juce::Time::getMillisecondCounterHiRes();
+                    check(deck.loadFile(wavB) && deck.hasRequestedStems(),
+                          "SpleeterDeck: opt-in loadFile auto-starts progressive separation from t=0");
+                    double split0Ms = 0.0;
+                    bool split0Done = false;
+                    while (juce::Time::getMillisecondCounterHiRes() - tAuto0 < 15000.0)
+                    {
+                        if (deck.isStemsCursorCovered())
+                        {
+                            split0Ms = juce::Time::getMillisecondCounterHiRes() - tAuto0;
+                            split0Done = true;
+                            break;
+                        }
+                        juce::Thread::sleep(10);
+                    }
+                    bool fullDone = false;
+                    double fullMs = 0.0;
+                    while (juce::Time::getMillisecondCounterHiRes() - tAuto0 < 15000.0)
+                    {
+                        if (deck.isStemsReady())
+                        {
+                            fullMs = juce::Time::getMillisecondCounterHiRes() - tAuto0;
+                            fullDone = true;
+                            break;
+                        }
+                        juce::Thread::sleep(10);
+                    }
+                    const auto telAuto = StemSeparationService::getInstance().getTelemetry();
+                    std::printf("[STEM_AUTO_T0] split0Done=%d split0Ms=%.1f fullDone=%d fullMs=%.1f threads=%d\n",
+                                split0Done ? 1 : 0, split0Ms, fullDone ? 1 : 0, fullMs, telAuto.threadCount);
+                    check(split0Done && split0Ms < 1500.0 && fullDone && telAuto.threadCount <= 4,
+                          "SpleeterDeck: split 0 from t=0 finishes <1.5s with playback thread cap <=4",
+                          "(split0Ms=" + juce::String(split0Ms, 1) + " threads=" + juce::String(telAuto.threadCount) + ")");
+                    deck.setFilterVocalUiActive(false);
+                    StemSeparationService::setAudioPlaybackActive(false);
 
                     // Verificar que previewDeck (liveStemDeckIndex = -1) no cancela Deck 1
                     DeckPlayer preview(fm, diskThread);

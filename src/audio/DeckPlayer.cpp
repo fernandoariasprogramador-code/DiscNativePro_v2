@@ -481,6 +481,15 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
     // Fase de análisis: worker propio, resultados publicados en el hilo de mensajes.
     startAnalysis(std::move(analysisReader), generation);
 
+    // Auto-separación progresiva desde t=0 (opt-in si el canal ya tiene activo Stems o VOCALS).
+    if ((stemLiveDeckBit == 0 || stemLiveDeckBit == 1)
+        && stemsModelOk.load()
+        && (eqStemUiActive.load(std::memory_order_relaxed)
+            || filterVocalUiActive.load(std::memory_order_relaxed)))
+    {
+        requestStemsSeparation("auto_on_load", true);
+    }
+
     return true;
 }
 
@@ -1969,7 +1978,9 @@ DeckPlayer::ActiveStemStage DeckPlayer::getActiveStemStage() const noexcept
     if (stemsFullDone.load(std::memory_order_acquire))
         return ActiveStemStage::Ready;
     if (stemsInRam.load(std::memory_order_acquire)
-        && (stemsActive.load(std::memory_order_acquire) || eqStemUiActive.load(std::memory_order_relaxed)))
+        && (stemsActive.load(std::memory_order_acquire)
+            || eqStemUiActive.load(std::memory_order_relaxed)
+            || filterVocalUiActive.load(std::memory_order_relaxed)))
         return ActiveStemStage::Separating;
     return ActiveStemStage::Off;
 }
@@ -2119,6 +2130,7 @@ bool DeckPlayer::requestStemsSeparation(const juce::String& triggerReason, bool 
     req.audioFile = fileToSeparate;
     req.initialCursorSeconds = juce::jmax(0.0, cursorSec);
     req.isCursorCovered = [this]() -> bool { return isStemsCursorCovered(); };
+    req.isDeckPlaying = [this]() -> bool { return playing.load(std::memory_order_relaxed); };
     req.isStillRelevant = [this, shared, trackGen, gen]() -> bool
     {
         return shared != nullptr && shared->alive.load()

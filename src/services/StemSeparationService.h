@@ -26,6 +26,7 @@ public:
         juce::File audioFile;
         double initialCursorSeconds { 0.0 };
         std::function<bool()> isCursorCovered;
+        std::function<bool()> isDeckPlaying;
         std::function<bool()> isStillRelevant;
         SpleeterStemEngine::SplitCallback onBlockReady;
         std::function<void(bool ok, const juce::String& error)> onFinished;

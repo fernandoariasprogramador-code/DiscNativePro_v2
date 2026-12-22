@@ -64,6 +64,10 @@ public:
     // Limiter master: techo en dBFS (persistido en settings.json).
     void setMasterCeilingDb(float db);
 
+    // Control EQ / Filter unificado para UI y MIDI: enruta a Stems EQ / VOCALS cuando el canal está en ese modo.
+    void applyControlEqKnob(int deckIdx, int bandIdx, float normVal) noexcept;
+    void applyControlFilterKnob(int deckIdx, float bipolarVal) noexcept;
+
     // Recording convenience methods
     bool toggleRecording(juce::String& outFilePath);
     bool isRecording() const { return audioRecorder.isRecording(); }

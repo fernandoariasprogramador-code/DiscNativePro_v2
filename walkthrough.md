@@ -327,4 +327,28 @@ En prototipo aislado sobre `Intel(R) Core(TM) Ultra 7 255H` + `Intel(R) Graphics
 - **Relanzamiento Release:** `DiscNativePro.exe` activo (`PID 14204`, `Responding=True`, `MainWindowTitle=DiscNativePro`).
 
 
+## Auditoría Real de Separación + Auto-Separación Progresiva desde t=0 (Spleeter 4S)
+
+### Auditoría sobre pista real (`E:\Descargas\50_aos_joan_sebastian_RXD3rrfj6Lw.mp3`, `181.86 s`, `16` splits)
+- **RMS por stem en pista completa (`stems_probe.exe --variant=fp16`):**
+  - `vocals = 0.04220` (`full_rms=0.04089`), `drums = 0.02595` (`0.02521`), `bass = 0.02698` (`0.02674`), `other = 0.03235` (`0.02878`).
+  - Tramo coro con voz + batería (`40s..70s`): `vocals = 0.04786`, `drums = 0.02556`, `bass = 0.02618`, `other = 0.03266`; correlaciones cruzadas `vocals` vs resto en `+0.0211 .. +0.0514` (separación real confirmada).
+  - Tiempos `stems_probe`: `initMs=459.9`, `decodeResampleMs=243.0`, `split 1/16 = 823.8 ms`, `avgSplitMs = 614.1 ms`, `totalMs = 10170.0 ms` (`17.88x` realtime), `RAM_peak = 581.2 MB`, `sumInvariant = -138.48 dB` (`.wav` temporales borrados tras auditar; 0 MB en disco en la app).
+- **Verificación matemática STFT/ONNX/Stretcher:**
+  - Tensor `[2, 1, 512, F]` (`F = 1536`, `.wide.fp16.onnx`) en `SpleeterStemEngine.cpp:642-643`.
+  - `kiss_fftr` ejecuta DFT directa sin normalización (`1.0x`), idéntica en escala a `np.fft.rfft` (`kiss_fftri` escalada por `1 / 4096.0f`, round-trip `-139.313 dB`).
+  - Offset constante `playSample - stemSample44 == 6174` (`0.140 s` a `44100 Hz`): corresponde exactamente a `SignalsmithStretch::presetCheaper(2, sr)` (`0.10 s + 0.04 s = 140 ms`), compensado al restar `latencySec * origFileSampleRate` en `DeckPlayer.cpp:1297`.
+
+### Cambios aplicados (Paso 2 + Enrutamiento MIDI)
+- **Auto-separación progresiva desde `t = 0` (`0, 1, 2, ...`):** opt-in al cargar pista si el canal ya tiene activo `eqStemUiActive` o `filterVocalUiActive` (`DeckPlayer::loadFile`), y si `cursorSplit > 0`, resuelve primero `cursorSplit` y continúa `0 → fin` (`SpleeterStemEngine.cpp`). Publicación atómica split a split (`stemSplitDone[s] = 1`).
+- **Priorización y cap de hilos:** `StemSeparationService` prioriza el deck reproduciendo / sin cubrir (`isDeckPlaying`) y limita hilos ONNX a `3..4` (`clamp(hw/2, 3, 4)`) mientras hay reproducción activa (`setAudioPlaybackActive(true)`).
+- **Cableado MIDI EQ/Filter (`AudioEngine::applyControlEqKnob` / `applyControlFilterKnob`):** `MidiManager.cpp` enruta perillas hardware hacia `Stems EQ` / `VOCALS` cuando el modo está activo en el canal, sin quedar atado solo a `DjMixer`.
+
+### Verificación (`autodj_test.exe` Release @ `48000 Hz`)
+- **`DeckPlayer` RMS por control individual (`mixComp` sintético armónico/transitorios):** `neut = 0.26627`, `voc-1 = 0.26592`, `voc+1 = 0.01287`, `kick0 = 0.08782`, `melo0 = 0.25325`, `hihat0 = 0.26462`.
+- **Todos en kill (`VOCALS=-1` + `HIHAT=MELO=KICK=0` con `pitch != 0%`):** `rmsOut = 0.00000` (`NONE_STEMS_APPLIED`) en KeyLock ON/OFF y arranque en `0.0s`.
+- **Auto-separación opt-in desde `t = 0` con cap de hilos:** `split0Done=1`, `split0Ms = 1290.0 ms` (`< 1.5 s`), `fullMs = 2145.2 ms`, `threads = 4`.
+- **`DiscNativePro` + `autodj_test` Release:** `0` errores, `0` warnings en archivos modificados, `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
+
+
 

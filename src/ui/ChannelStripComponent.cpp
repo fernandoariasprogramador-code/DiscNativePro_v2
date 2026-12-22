@@ -375,9 +375,11 @@ void ChannelStripComponent::timerCallback()
         }
         if (filterVocalMode && deck.isLoaded())
             deck.applyVocalKnobControl((float)filterKnob.getValue());
+        if ((eqStemMode || filterVocalMode) && deck.isLoaded() && !deck.hasRequestedStems())
+            deck.requestStemsSeparation("ui_track_load_stem_mode", true);
     }
 
-    const auto stage = (!aiMixMode && eqStemMode && deck.isLoaded())
+    const auto stage = (!aiMixMode && (eqStemMode || filterVocalMode) && deck.isLoaded())
         ? deck.getActiveStemStage()
         : DeckPlayer::ActiveStemStage::Off;
     const bool showSepBadge = (stage != DeckPlayer::ActiveStemStage::Off);
