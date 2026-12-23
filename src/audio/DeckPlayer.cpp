@@ -180,6 +180,7 @@ DeckPlayer::DeckPlayer(juce::AudioFormatManager& fm, juce::TimeSliceThread& thre
     for (auto& g : stemEqGain)
         g.store(1.0f);
     vocalStemBalance.store(0.0f);
+    automixVocalGain.store(1.0f);
     scratchRing.setSize(2, scratchRingSize);
     scratchRing.clear();
     scratchTail.setSize(2, scratchTailSize);
@@ -453,6 +454,11 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         stemsActive.store(false);
         stemsInRam.store(false);
         stemsFullDone.store(false);
+        stemsFailed.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> elk(stemErrorMutex);
+            stemLastError.clear();
+        }
         stemsModelOk.store(false);
         stemCursorCovered.store(false);
         stemTotalSamples44.store(0);
@@ -469,6 +475,8 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         diagRmsDeckOut.store(0.0f, std::memory_order_relaxed);
         lastStemStartSec = -1.0;
         drumCrossover.reset();
+        automixVocalGain.store(1.0f, std::memory_order_relaxed);
+        automixVocalSmoother.setCurrentAndTargetValue(1.0f);
         stemsMixSmoother.setCurrentAndTargetValue(0.0f);
 
         loaded.store(true);
@@ -511,6 +519,8 @@ void DeckPlayer::unloadFile()
         trackDurationSeconds.store(0.0);
         playbackPosSamples.store(0);
         stemsModelOk.store(false);
+        automixVocalGain.store(1.0f, std::memory_order_relaxed);
+        automixVocalSmoother.setCurrentAndTargetValue(1.0f);
     }
 }
 
@@ -946,6 +956,8 @@ void DeckPlayer::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     vocalBalVocSmoother.setCurrentAndTargetValue(vbInit.vocals);
     vocalBalMusSmoother.reset(smootherSr, 0.018);
     vocalBalMusSmoother.setCurrentAndTargetValue(vbInit.music);
+    automixVocalSmoother.reset(smootherSr, 0.018);
+    automixVocalSmoother.setCurrentAndTargetValue(juce::jlimit(0.0f, 1.0f, automixVocalGain.load(std::memory_order_relaxed)));
     stemsMixSmoother.reset(smootherSr, 0.015);
     stemsMixSmoother.setCurrentAndTargetValue((stemsActive.load() && stemsInRam.load()) ? 1.0f : 0.0f);
 
@@ -1257,9 +1269,11 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
     const bool stemsAlloc = stemsInRam.load(std::memory_order_acquire);
     const bool eqStemOn = eqStemUiActive.load(std::memory_order_relaxed);
     const float vocBalNow = vocalStemBalance.load(std::memory_order_relaxed);
+    const float amVocNow = juce::jlimit(0.0f, 1.0f, automixVocalGain.load(std::memory_order_relaxed));
     const bool wantStemEngage = stemsActive.load(std::memory_order_acquire)
                              || eqStemOn
-                             || std::abs(vocBalNow) > 0.02f;
+                             || std::abs(vocBalNow) > 0.02f
+                             || amVocNow < 0.999f;
 
     const juce::int64 rpAfter = bufferingSource->getNextReadPosition();
     const double stemBlockDelta = (double) (rpAfter - rpBefore);
@@ -1348,6 +1362,7 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
         const auto vb = disc::stems::computeVocalBalance(vocBalNow);
         vocalBalVocSmoother.setTargetValue(vb.vocals);
         vocalBalMusSmoother.setTargetValue(vb.music);
+        automixVocalSmoother.setTargetValue(amVocNow);
     }
 
     float mixEndVal = stemsMixSmoother.getCurrentValue();
@@ -1388,6 +1403,7 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
             const float gKick   = stemEqSmoother[2].getNextValue();
             const float gBalVoc = vocalBalVocSmoother.getNextValue();
             const float gBalMus = vocalBalMusSmoother.getNextValue();
+            const float gAmVoc  = automixVocalSmoother.getNextValue();
             const float mix     = stemsMixSmoother.getNextValue();
             const float invMix  = 1.0f - mix;
             mixEndVal = mix;
@@ -1404,7 +1420,7 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
                 float drmLow = 0.0f, drmMid = 0.0f, drmHigh = 0.0f;
                 drumCrossover.splitSample(ch, drm, drmLow, drmMid, drmHigh);
 
-                const float stemSum = voc * (gPadVoc * gBalVoc)
+                const float stemSum = voc * (gPadVoc * gBalVoc * gAmVoc)
                                     + (drmLow * gKick + drmMid * gMelo + drmHigh * gHihat) * (gPadDrm * gBalMus)
                                     + bas * (gPadBas * gKick * gBalMus)
                                     + oth * (gPadOth * gMelo * gBalMus);
@@ -1933,6 +1949,11 @@ void DeckPlayer::cancelAndReleaseStems()
     stemJobGeneration.fetch_add(1, std::memory_order_acq_rel);
     stemsInRam.store(false, std::memory_order_release);
     stemsFullDone.store(false, std::memory_order_release);
+    stemsFailed.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> elk(stemErrorMutex);
+        stemLastError.clear();
+    }
     stemsActive.store(false, std::memory_order_release);
     stemCursorCovered.store(false, std::memory_order_release);
     stemSplitsDoneCount.store(0, std::memory_order_release);
@@ -1975,6 +1996,8 @@ DeckPlayer::ActiveStemStage DeckPlayer::getActiveStemStage() const noexcept
 {
     if (!loaded.load())
         return ActiveStemStage::Off;
+    if (stemsFailed.load(std::memory_order_acquire))
+        return ActiveStemStage::Error;
     if (stemsFullDone.load(std::memory_order_acquire))
         return ActiveStemStage::Ready;
     if (stemsInRam.load(std::memory_order_acquire)
@@ -1983,6 +2006,12 @@ DeckPlayer::ActiveStemStage DeckPlayer::getActiveStemStage() const noexcept
             || filterVocalUiActive.load(std::memory_order_relaxed)))
         return ActiveStemStage::Separating;
     return ActiveStemStage::Off;
+}
+
+juce::String DeckPlayer::getStemErrorText() const
+{
+    std::lock_guard<std::mutex> elk(stemErrorMutex);
+    return stemLastError;
 }
 
 void DeckPlayer::getFourStemStreamProgress(int& doneOut, int& totalOut) const noexcept
@@ -2028,6 +2057,7 @@ DeckPlayer::StemDiagSnapshot DeckPlayer::getStemDiagSnapshot() const noexcept
     s.meloGain = stemEqGain[1].load(std::memory_order_relaxed);
     s.kickGain = stemEqGain[2].load(std::memory_order_relaxed);
     s.vocalsBalance = vocalStemBalance.load(std::memory_order_relaxed);
+    s.automixVocGain = automixVocalGain.load(std::memory_order_relaxed);
     s.stemBufferAllocated = stemsInRam.load(std::memory_order_acquire) && stemSplitDone != nullptr;
     s.splitsDone = stemSplitsDoneCount.load(std::memory_order_relaxed);
     s.splitsTotal = stemTotalSplits.load(std::memory_order_relaxed);
@@ -2097,9 +2127,21 @@ bool DeckPlayer::requestStemsSeparation(const juce::String& triggerReason, bool 
                             / SpleeterStemEngine::kSplitFrames;
 
     const juce::uint64 gen = stemJobGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    stemsFailed.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> elk(stemErrorMutex);
+        stemLastError.clear();
+    }
     const juce::File fileToSeparate = currentFile;
     if (!fileToSeparate.existsAsFile())
+    {
+        {
+            std::lock_guard<std::mutex> elk(stemErrorMutex);
+            stemLastError = "Archivo no encontrado: " + fileToSeparate.getFullPathName();
+        }
+        stemsFailed.store(true, std::memory_order_release);
         return false;
+    }
 
     size_t ramBytes = 0;
     for (auto& buf : stemBuffers)
@@ -2180,13 +2222,53 @@ bool DeckPlayer::requestStemsSeparation(const juce::String& triggerReason, bool 
             }
         }
     };
-    req.onFinished = [this, shared, trackGen, gen](bool ok, const juce::String& /*err*/)
+    req.onFinished = [this, shared, trackGen, gen](bool ok, const juce::String& err)
     {
-        if (!ok || shared == nullptr || !shared->alive.load()
+        if (shared == nullptr || !shared->alive.load()
             || shared->generation.load() != trackGen
             || stemJobGeneration.load(std::memory_order_acquire) != gen)
             return;
 
+        if (!ok)
+        {
+            if (err != "cancelled")
+            {
+                {
+                    std::lock_guard<std::mutex> elk(stemErrorMutex);
+                    stemLastError = err.isNotEmpty() ? err : "Error decodificando archivo de audio";
+                }
+                stemsFailed.store(true, std::memory_order_release);
+                diagBypassReason.store(static_cast<uint8_t>(StemBypassReason::BufferNull), std::memory_order_relaxed);
+            }
+
+            stemsInRam.store(false, std::memory_order_release);
+            stemsFullDone.store(false, std::memory_order_release);
+            stemsActive.store(false, std::memory_order_release);
+            stemCursorCovered.store(false, std::memory_order_release);
+            stemSplitsDoneCount.store(0, std::memory_order_release);
+            stemTotalSplits.store(0, std::memory_order_release);
+            stemTotalSamples44.store(0, std::memory_order_release);
+            stemRequestedFlag.store(false, std::memory_order_relaxed);
+            diagSplitIdx.store(-1, std::memory_order_relaxed);
+            diagSplitIsDone.store(false, std::memory_order_relaxed);
+            diagStemsMixValue.store(0.0f, std::memory_order_relaxed);
+
+            std::array<disc::stems::Int16StereoStem, 4> toFree;
+            std::unique_ptr<std::atomic<uint8_t>[]> doneToFree;
+            {
+                const juce::ScopedLock sl(lock);
+                for (int idx = 0; idx < 4; ++idx)
+                    toFree[(size_t) idx] = std::move(stemBuffers[(size_t) idx]);
+                doneToFree = std::move(stemSplitDone);
+            }
+            for (auto& buf : toFree)
+                buf.clear();
+            doneToFree.reset();
+            stems4RamBytes.store(0, std::memory_order_relaxed);
+            return;
+        }
+
+        stemsFailed.store(false, std::memory_order_release);
         stemsFullDone.store(true, std::memory_order_release);
         if (!vocalActivityReady.load() && stemsInRam.load(std::memory_order_acquire))
         {

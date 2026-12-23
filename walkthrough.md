@@ -351,4 +351,68 @@ En prototipo aislado sobre `Intel(R) Core(TM) Ultra 7 255H` + `Intel(R) Graphics
 - **`DiscNativePro` + `autodj_test` Release:** `0` errores, `0` warnings en archivos modificados, `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`.
 
 
+## Fix `"Error decodificando archivo de audio"` + Limpieza RAM y Badge `ERR`
 
+### Causa raíz exacta
+- En `SpleeterStemEngine.cpp:582` (`separateTrackInMemory`), se decodificaba toda la pista en una única llamada gigante `reader->read(&src, 0, (int) srcFrames, 0, true, true)`.
+- En archivos **MP3 VBR** (o `.m4a`/AAC) donde `reader->lengthInSamples` (`srcFrames`) supera aunque sea por 1 muestra o 1 frame a los datos PCM reales decodificados, `MP3AudioFormatReader::readSamples()` (`juce_MP3AudioFormat.cpp:3041`) rellena la cola con silencio pero devuelve `false` al alcanzar EOF, haciendo que `SpleeterStemEngine` abortara todo el tema con `"Error decodificando archivo de audio"` mientras `DeckPlayer` (`BufferingAudioSource` por bloques) lo reproducía sin problemas.
+- Además, `DeckPlayer::req.onFinished` retornaba en blanco ante `!ok`, dejando `134.9 MB` en `stemBuffers` y el badge congelado en `12% (0/17)`.
+
+### Cambios aplicados
+- **Decodificación secuencial tolerante en bloques (`SpleeterStemEngine.cpp`):** lectura en bloques de `4096` muestras con respaldo de sub-bloques secuenciales de `512` (usando `ProjectAudioFormats::registerAll`, soporte mono→estéreo y L/R en multicanal) rellenando cualquier cola EOF sobrante con silencio y registrando metadata exacta en `lastError` / `stems_diag.log` (`SPLEETER_ERR` con nombre, extensión, formato, `sampleRate`, canales, `lengthInSamples` y `failPos`).
+- **Liberación inmediata de RAM y estado `ERR` (`DeckPlayer.h/.cpp`, `StemSeparationService.cpp`):** al fallar un job, `onFinished(false, err)` libera `stemBuffers`/`stemSplitDone` (`stems4RamBytes = 0`, `stemsInRam = false`), activa `ActiveStemStage::Error` y guarda `stemLastError`.
+- **UI (`ChannelStripComponent.cpp`, `Ddj200ConsoleComponent.cpp`, `PerfMonitorComponent.cpp`):** badge rojo `"ERR"` con tooltip detallado (`deck.getStemErrorText()`).
+
+### Verificación real (MP3 + M4A + Error)
+- **`autodj_test.exe` (`ALL AUTODJ & PORTABLE CACHE TESTS PASSED`):**
+  - **AAC `.m4a` (`yt_m4a_a.m4a`) en `DeckPlayer` @ `48000 Hz`:** `ready=1`, `splits=8/8`, `err=''`, `splitIsDone=1`, `bypassReason=NONE_STEMS_APPLIED`, `rmsFull=0.11507` → `rmsNoKick=0.06497` / `rmsNoMelo=0.09502`.
+  - **WAV mono (1 canal):** decodificado a estéreo sin errores.
+  - **Archivo inválido/corrupto (`SpleeterErr` & `SpleeterWorkerErr`):** stage `Error` (`"ERR"`), `getStemErrorText()` no vacío, `stems4RamBytes == 0` (`0.0 MB`), `!isStemsInRam()`.
+- **`.mp3` real (`E:\Descargas\Abraham Mateo, Farruko, Christian Daniel - Loco Enamorado (Video Oficial) (128kbit_AAC).mp3`, `278.70 s`, 24 splits, `stems_probe.exe`):** `decodeResampleMs=428.4 ms`, `avgSplitMs=629.1 ms` (`17.83x` RT), `sumInvariant=-138.60 dB`, `RMS: vocals=0.14382 drums=0.14728 bass=0.08392 other=0.11569`.
+
+
+
+
+
+## Fix salida de audio sin sonido tras cambio de dispositivo predeterminado en Windows
+
+### Causa raíz exacta
+- La instancia previa de `DiscNativePro.exe` había abierto la sesión WASAPI en `Altavoces (3- JBL Quantum 800* Game)` al iniciar. Cuando el dispositivo de salida predeterminado de Windows pasó a ser `BE24ECSBT (2- HD Audio Driver for Display Audio)` (p. ej. al apagar auriculares o cambiar la salida en Windows), `AudioEngine::openDefaultAudioDevice()` había llamado `setAudioDeviceSetup(setup, true)` fijando el setup como explícito y `AudioEngine::ensureAudioDeviceRunning()` retornaba `true` sin cambiar mientras el dispositivo anterior siguiera reportando `isPlaying() == true` (dongle USB conectado).
+- Por eso las ondas avanzaban y `DeckPlayer` renderizaba audio real (`rmsDeckOut > 0`), pero el audio físico se seguía enviando al endpoint inactivo en lugar de la salida predeterminada de Windows.
+
+### Cambios aplicados
+- **Seguimiento automático de la salida predeterminada del sistema (`src/audio/AudioEngine.h/.cpp`):**
+  - Agregados `getAudioOutputDeviceName()` y `getSystemDefaultOutputDeviceName()`.
+  - En `openDefaultAudioDevice()`: verificación para que un micrófono incompatible no desvíe `initialiseWithDefaultDevices` hacia otro endpoint de salida, y llamada a `setAudioDeviceSetup(setup, false)` (`treatAsChosenDevice = false`) guardando `lastKnownDefaultOutputDevice`.
+  - En `ensureAudioDeviceRunning()`: ante notificación `OnDefaultDeviceChanged` de Windows/JUCE, si no existe selección explícita en Ajustes (`createStateXml() == nullptr`), conmuta automáticamente la salida al nuevo dispositivo predeterminado.
+- **Preservación de seguimiento automático en cambios de buffer / controladora (`src/ui/MainComponent.cpp`, `src/ui/SettingsModalComponent.cpp`):** uso de `treatAsChosenDevice = false` en `setAudioDeviceSetup` cuando no proviene de una selección manual del selector de dispositivos.
+- **Telemetría de salida en `PerfMonitorComponent.cpp`:** `buildClipboardReport()` ahora incluye `Audio Output` (dispositivo, canales, `masterChannelPair`, `splitMono`, `masterVol`, `xf`, faders y `peak`).
+- **Test end-to-end (`CMakeLists.txt`, `tools/autodj_test/autodj_test.cpp`):** enlace de `DjMixer.cpp`, `DeckFxChain.cpp`, `MasterLimiter.cpp` y prueba `MixerChain` a `48000 Hz`.
+
+### Verificación real
+- Compilación Release (`DiscNativePro` y `autodj_test`): `0` errores y `0` warnings en los archivos modificados.
+- `autodj_test.exe`: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (incluyendo `[PASS] MixerChain: full DeckPlayer->DjMixer->MasterLimiter produces non-zero master output`).
+- Relanzamiento de `DiscNativePro.exe` (`PID 29728`): sesión WASAPI verificada en vivo sobre `ENDPOINT[1] DEFAULT: BE24ECSBT (2- HD Audio Driver for Display Audio)` con nivel activo `peak=0.4298`.
+
+
+## Fix HIHAT/MELO/KICK (Isolator LR4 + Caché settings) + Vocal Kill rápido en Automix IA
+
+### Diagnóstico (Parte 1)
+- Las rutas de UI/MIDI (`ChannelStripComponent`, `Ddj200ConsoleComponent`, `AudioEngine::applyControlEqKnob`) enviaban correctamente los índices `0/1/2` a `DeckPlayer::setStemEqGain`, pero:
+  1. `ComplementaryThreeBandSplitter` en `src/audio/StemDspMath.h` usaba filtros de 1.º orden (`-6 dB/oct` en `180 Hz` y `3.5 kHz`), lo que dejaba fugar ~48 % del bombo (`100 Hz`) y ~45–57 % del hi-hat (`5–7 kHz`) hacia `drumsMid` (`MELO`), volviendo casi inaudible mover `HIHAT` o el golpe de `KICK`.
+  2. `AudioEngine::getMixerEqStemModeSetting()` y `getMixerFilterVocalModeSetting()` leían y parseaban `settings.json` desde disco en los timers de `30 Hz` de los 4 paneles (`~240` lecturas/s).
+
+### Cambios aplicados
+- **Isolator LR4 `-24 dB/oct` (`src/audio/StemDspMath.h`):** `ComplementaryThreeBandSplitter` actualizado a Linkwitz-Riley de 4.º orden en aritmética `double` interna (`200 Hz` / `2.6 kHz` en `drums`, con all-pass de 2.º orden para respuesta plana `0.000 dB` en todo el espectro) y aislamiento limpio entre `KICK`, `MELO` y `HIHAT`.
+- **Caché atómica de modos y rotación segura de `stems_diag.log` (`src/audio/AudioEngine.cpp`):** caché en memoria para `mixer.eqStemMode1/2` y `mixer.filterVocalMode1/2`, más campo `amVoc=` y preservación de los últimos 128 KB al rotar el log a 512 KB.
+- **Vocal Kill rápido y aislado en Mezcla IA (`src/audio/AutomixCrossfadeMath.h`, `src/audio/DeckPlayer.h/.cpp`, `src/audio/AutomixTransitionEngine.h/.cpp`, `src/ui/PerfMonitorComponent.cpp`):**
+  - Multiplicador RT-safe dedicado `automixVocalGain` (`std::atomic<float>` + `LinearSmoothedValue<float>` de 18 ms) que escala exclusivamente `[0]=vocals` sin alterar `vocalStemBalance` ni la UI del usuario; reseteado obligatoriamente a `1.0f` al finalizar, cancelar o cargar/descargar pista.
+  - Curva coseno `computeOutgoingVocalKillGain(p)` que completa el 100 % de caída vocal en `p = 0.40` (antes del centro `p = 0.50`): `p = 0.00 -> 1.00`, `p = 0.20 -> 0.50`, `p = 0.40/0.49/0.80 -> 0.00`.
+  - Pre-preparación Spleeter 4S 100 % en RAM (`0 MB` en disco) `~20 s` antes del cruce (`automix_prewarm`) o al pulsar `triggerMixNow`, liberando los buffers del deck saliente en `finishTransition()` si ningún modo de stems UI quedó activo.
+
+### Verificación
+- **Compilación Release:** `cmake --build build --config Release --target DiscNativePro autodj_test` con `0` errores y `0` warnings en los archivos modificados.
+- **`autodj_test.exe` (`ALL AUTODJ & PORTABLE CACHE TESTS PASSED`):**
+  - `[STEM_CTRL_RMS]` a `48000 Hz`: `neut=0.26412`, `voc-1=0.26405`, `voc+1=0.00619`, `kick0=0.07542`, `melo0=0.25142`, `hihat0=0.26255`.
+  - `[STEM_BANDS_VF0]` y `[STEM_BANDS_VF1]` (`filterVocalMode=0` y `1`, bandas `<200 Hz / 200-2600 Hz / >2600 Hz`): `base=(0.2507, 0.0878, 0.0278)`, `kick0=(0.0128, 0.0842, 0.0278)`, `melo0=(0.2492, 0.0161, 0.0232)`, `hihat0=(0.2507, 0.0851, 0.0219)` con `bypassReason=NONE_STEMS_APPLIED`.
+  - Curva `AutomixVocalKill`: `p=0.00->1.00`, `p=0.20->0.50`, `p=0.40/0.49/0.80->0.00`; a `p=0.45` en `DeckPlayer` @ `48000 Hz` elimina el stem vocal dejando intacta la base instrumental, restaura a `1.00` en carga/descarga en ambas direcciones (`D1->D2` / `D2->D1`) y crea `0` archivos en disco.

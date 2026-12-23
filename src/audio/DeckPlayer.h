@@ -8,6 +8,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include "TrackSection.h"
 #include "TrackStructureAnalyzer.h"
@@ -118,12 +119,21 @@ public:
     {
         return vocalStemBalance.load(std::memory_order_relaxed);
     }
+    // Multiplicador dedicado para Vocal Kill rápido en Automix IA (aislado del slider/perilla del usuario).
+    void setAutomixVocalGain(float gain) noexcept
+    {
+        automixVocalGain.store(juce::jlimit(0.0f, 1.0f, gain), std::memory_order_relaxed);
+    }
+    float getAutomixVocalGain() const noexcept
+    {
+        return automixVocalGain.load(std::memory_order_relaxed);
+    }
     void resetStemEqControls() noexcept
     {
         for (auto& g : stemEqGain)
             g.store(1.0f, std::memory_order_relaxed);
     }
-    enum class ActiveStemStage { Off, Separating, Ready };
+    enum class ActiveStemStage { Off, Separating, Ready, Error };
     enum class StemBypassReason : uint8_t
     {
         NotRequested = 0,
@@ -145,6 +155,7 @@ public:
         float meloGain { 1.0f };
         float kickGain { 1.0f };
         float vocalsBalance { 0.0f };
+        float automixVocGain { 1.0f };
         bool stemBufferAllocated { false };
         int splitsDone { 0 };
         int splitsTotal { 0 };
@@ -159,6 +170,7 @@ public:
     };
     static const char* stemBypassReasonName(StemBypassReason r) noexcept;
     ActiveStemStage getActiveStemStage() const noexcept;
+    juce::String getStemErrorText() const;
     void getFourStemStreamProgress(int& doneOut, int& totalOut) const noexcept;
     void setEqStemUiActive(bool on) noexcept;
     void setFilterVocalUiActive(bool on) noexcept;
@@ -529,7 +541,10 @@ private:
     std::atomic<bool> stemsModelOk { false };
     std::atomic<bool> stemsInRam { false };
     std::atomic<bool> stemsFullDone { false };
+    std::atomic<bool> stemsFailed { false };
     std::atomic<bool> stemsActive { false };
+    mutable std::mutex stemErrorMutex;
+    juce::String stemLastError;
     std::atomic<bool> eqStemUiActive { false };
     std::atomic<bool> filterVocalUiActive { false };
     std::atomic<bool> stemRequestedFlag { false };
@@ -545,10 +560,12 @@ private:
     std::array<std::atomic<float>, 4> stemGain;
     std::array<std::atomic<float>, 3> stemEqGain; // 0=HIHAT, 1=MELO, 2=KICK (neutral 1.0f)
     std::atomic<float> vocalStemBalance { 0.0f }; // -1..+1 (centro 0.0f)
+    std::atomic<float> automixVocalGain { 1.0f }; // 0.0..1.0 (Automix vocal kill aislado)
     std::array<juce::LinearSmoothedValue<float>, 4> stemPadSmoother;
     std::array<juce::LinearSmoothedValue<float>, 3> stemEqSmoother;
     juce::LinearSmoothedValue<float> vocalBalVocSmoother;
     juce::LinearSmoothedValue<float> vocalBalMusSmoother;
+    juce::LinearSmoothedValue<float> automixVocalSmoother;
     juce::LinearSmoothedValue<float> stemsMixSmoother;
     disc::stems::ComplementaryDrumCrossover drumCrossover;
 

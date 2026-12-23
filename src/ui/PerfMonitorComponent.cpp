@@ -480,6 +480,19 @@ juce::String PerfMonitorComponent::buildClipboardReport() const
     r << "- Audio Config: " << juce::String(audioEngine.getSampleRate(), 0) << " Hz / "
       << juce::String(audioEngine.getBlockSize()) << " samples (budget "
       << juce::String(currentBufferBudgetUs / 1000.0, 2) << " ms)\n";
+    auto outDevName = audioEngine.getAudioOutputDeviceName();
+    if (outDevName.isEmpty())
+        outDevName = "None";
+    const auto& mx = audioEngine.getMixer();
+    r << "- Audio Output: " << outDevName
+      << " (ch=" << juce::String(audioEngine.getNumActiveOutputChannels())
+      << ", pair=" << juce::String(audioEngine.getMasterChannelPair())
+      << ", splitMono=" << (audioEngine.isSplitMonoOutput() ? "1" : "0")
+      << ", masterVol=" << juce::String(mx.getMasterVolume(), 2)
+      << ", xf=" << juce::String(mx.getCrossfader(), 2)
+      << ", fader1=" << juce::String(const_cast<DjMixer&>(mx).getChannel(0).volumeFader.load(), 2)
+      << ", fader2=" << juce::String(const_cast<DjMixer&>(mx).getChannel(1).volumeFader.load(), 2)
+      << ", peak=(" << juce::String(mx.getMasterPeakLeft(), 3) << "," << juce::String(mx.getMasterPeakRight(), 3) << "))\n";
     r << "- Process RAM (RSS): " << juce::String(currentSnapshot.processRamMB, 1) << " MB"
       << " (RAM Stems 4S: " << juce::String(currentStems4MB, 1) << " MB)\n";
     r << "- Queues: Stems=" << juce::String(currentSpleeterTelemetry.active ? 1 : 0)
@@ -513,6 +526,8 @@ juce::String PerfMonitorComponent::buildClipboardReport() const
             }
             case DeckPlayer::ActiveStemStage::Ready:
                 return "4S";
+            case DeckPlayer::ActiveStemStage::Error:
+                return "ERR";
             case DeckPlayer::ActiveStemStage::Off:
             default:
                 return "OFF";
@@ -540,6 +555,7 @@ juce::String PerfMonitorComponent::buildClipboardReport() const
           << ", filterVocalMode=" << (s.filterVocalMode ? "1" : "0")
           << ", knobs=(" << juce::String(s.hihatGain, 2) << "," << juce::String(s.meloGain, 2)
           << "," << juce::String(s.kickGain, 2) << "," << juce::String(s.vocalsBalance, 2) << ")"
+          << ", automixVoc=" << juce::String(s.automixVocGain, 3)
           << ", stemBufAlloc=" << (s.stemBufferAllocated ? "1" : "0")
           << ", splits=" << juce::String(s.splitsDone) << "/" << juce::String(s.splitsTotal)
           << ", playSample=" << juce::String(s.playbackSample)
@@ -629,6 +645,8 @@ void PerfMonitorComponent::paint(juce::Graphics& g)
                 return juce::String((tot > 0) ? juce::jlimit(12, 99, (int)std::round(100.0 * d / tot)) : 12) + "%";
             case DeckPlayer::ActiveStemStage::Ready:
                 return "4S";
+            case DeckPlayer::ActiveStemStage::Error:
+                return "ERR";
             case DeckPlayer::ActiveStemStage::Off:
             default:
                 return "OFF";

@@ -11,15 +11,16 @@ namespace disc::stems
 {
 
 /**
- * Divisor complementario de 3 vías por cascada de pasa-bajos 1.º orden (TDF-II).
- * Reconstrucción exacta: low + mid + high == input en posición neutra (1.0).
- * Reutilizado tanto en drums 4-stem (180 Hz / 3.5 kHz) como en instrumental híbrido (200 Hz / 3 kHz).
+ * Divisor de 3 vías estilo DJ isolator (Linkwitz-Riley 4.º orden / -24 dB/oct +
+ * compensación all-pass 2.º orden en la vía Low).
+ * Magnitud exacta 0.000 dB en todo el espectro al sumar low + mid + high en neutro (1.0),
+ * y atenuación abrupta sin fugas entre KICK (<200 Hz), MELO (200-2600 Hz) y HIHAT (>2600 Hz).
  */
 class ComplementaryThreeBandSplitter
 {
 public:
-    static constexpr double kDrumsLowHz  = 180.0;
-    static constexpr double kDrumsHighHz = 3500.0;
+    static constexpr double kDrumsLowHz  = 200.0;
+    static constexpr double kDrumsHighHz = 2600.0;
     static constexpr double kHybLowHz    = 200.0;
     static constexpr double kHybHighHz   = 3000.0;
 
@@ -28,61 +29,121 @@ public:
         const double sr = sampleRate > 1000.0 ? sampleRate : 44100.0;
         const double fcLow = std::clamp(lowCutoffHz, 20.0, sr * 0.45);
         const double fcHigh = std::clamp(highCutoffHz, fcLow + 50.0, sr * 0.45);
-        lpfLow.prepare(sr, fcLow);
-        lpfHigh.prepare(sr, fcHigh);
+        lpLow1.prepareButterworthLowpass(sr, fcLow);
+        lpLow2.prepareButterworthLowpass(sr, fcLow);
+        hpLow1.prepareButterworthHighpass(sr, fcLow);
+        hpLow2.prepareButterworthHighpass(sr, fcLow);
+        lpHigh1.prepareButterworthLowpass(sr, fcHigh);
+        lpHigh2.prepareButterworthLowpass(sr, fcHigh);
+        hpHigh1.prepareButterworthHighpass(sr, fcHigh);
+        hpHigh2.prepareButterworthHighpass(sr, fcHigh);
+        apLowComp.prepareAllpass2(sr, fcHigh);
+        apRefLow.prepareAllpass2(sr, fcLow);
+        apRefHigh.prepareAllpass2(sr, fcHigh);
         reset();
     }
 
     void reset() noexcept
     {
-        lpfLow.reset();
-        lpfHigh.reset();
+        lpLow1.reset();
+        lpLow2.reset();
+        hpLow1.reset();
+        hpLow2.reset();
+        lpHigh1.reset();
+        lpHigh2.reset();
+        hpHigh1.reset();
+        hpHigh2.reset();
+        apLowComp.reset();
+        apRefLow.reset();
+        apRefHigh.reset();
     }
 
     inline void splitSample(int channel, float input,
                             float& outLow, float& outMid, float& outHigh) noexcept
     {
-        const float lowPlusMid = lpfHigh.processSample(channel, input);
-        outHigh = input - lowPlusMid;
-        outLow = lpfLow.processSample(channel, lowPlusMid);
-        outMid = lowPlusMid - outLow;
+        const float lowRaw = lpLow2.processSample(channel, lpLow1.processSample(channel, input));
+        const float midHigh = hpLow2.processSample(channel, hpLow1.processSample(channel, input));
+        outLow = apLowComp.processSample(channel, lowRaw);
+        outMid = lpHigh2.processSample(channel, lpHigh1.processSample(channel, midHigh));
+        outHigh = hpHigh2.processSample(channel, hpHigh1.processSample(channel, midHigh));
+    }
+
+    /** Referencia analítica exacta AP2(fcHigh, AP2(fcLow, input)) == low + mid + high. */
+    inline float processAllpassRef(int channel, float input) noexcept
+    {
+        return apRefHigh.processSample(channel, apRefLow.processSample(channel, input));
     }
 
 private:
-    struct OnePoleLpf
+    struct Biquad
     {
-        float b0 = 1.0f;
-        float b1 = 0.0f;
-        float a1 = 0.0f;
-        std::array<float, 2> z1 {};
+        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+        std::array<double, 2> z1 {};
+        std::array<double, 2> z2 {};
 
-        void prepare(double sr, double cutoffHz) noexcept
+        void prepareButterworthLowpass(double sr, double cutoffHz) noexcept
         {
-            const double wc = std::tan(juce::MathConstants<double>::pi * cutoffHz / sr);
-            const double k = 1.0 / (1.0 + wc);
-            b0 = static_cast<float>(wc * k);
-            b1 = b0;
-            a1 = static_cast<float>((wc - 1.0) * k);
+            const double k = std::tan(juce::MathConstants<double>::pi * cutoffHz / sr);
+            const double k2 = k * k;
+            const double sqrt2 = 1.4142135623730950488;
+            const double norm = 1.0 / (1.0 + sqrt2 * k + k2);
+            b0 = k2 * norm;
+            b1 = 2.0 * k2 * norm;
+            b2 = b0;
+            a1 = 2.0 * (k2 - 1.0) * norm;
+            a2 = (1.0 - sqrt2 * k + k2) * norm;
+            reset();
+        }
+
+        void prepareButterworthHighpass(double sr, double cutoffHz) noexcept
+        {
+            const double k = std::tan(juce::MathConstants<double>::pi * cutoffHz / sr);
+            const double k2 = k * k;
+            const double sqrt2 = 1.4142135623730950488;
+            const double norm = 1.0 / (1.0 + sqrt2 * k + k2);
+            b0 = norm;
+            b1 = -2.0 * norm;
+            b2 = b0;
+            a1 = 2.0 * (k2 - 1.0) * norm;
+            a2 = (1.0 - sqrt2 * k + k2) * norm;
+            reset();
+        }
+
+        void prepareAllpass2(double sr, double cutoffHz) noexcept
+        {
+            const double k = std::tan(juce::MathConstants<double>::pi * cutoffHz / sr);
+            const double k2 = k * k;
+            const double sqrt2 = 1.4142135623730950488;
+            const double norm = 1.0 / (1.0 + sqrt2 * k + k2);
+            b0 = (1.0 - sqrt2 * k + k2) * norm;
+            b1 = 2.0 * (k2 - 1.0) * norm;
+            b2 = 1.0;
+            a1 = b1;
+            a2 = b0;
             reset();
         }
 
         void reset() noexcept
         {
-            z1[0] = 0.0f;
-            z1[1] = 0.0f;
+            z1[0] = z1[1] = 0.0;
+            z2[0] = z2[1] = 0.0;
         }
 
         inline float processSample(int ch, float x) noexcept
         {
             const size_t idx = static_cast<size_t>(ch & 1);
-            const float y = b0 * x + z1[idx];
-            z1[idx] = b1 * x - a1 * y;
-            return y;
+            const double xd = static_cast<double>(x);
+            const double y = b0 * xd + z1[idx];
+            z1[idx] = b1 * xd - a1 * y + z2[idx];
+            z2[idx] = b2 * xd - a2 * y;
+            return static_cast<float>(y);
         }
     };
 
-    OnePoleLpf lpfLow;
-    OnePoleLpf lpfHigh;
+    Biquad lpLow1, lpLow2, hpLow1, hpLow2;
+    Biquad lpHigh1, lpHigh2, hpHigh1, hpHigh2;
+    Biquad apLowComp;
+    Biquad apRefLow, apRefHigh;
 };
 
 using ComplementaryDrumCrossover = ComplementaryThreeBandSplitter;

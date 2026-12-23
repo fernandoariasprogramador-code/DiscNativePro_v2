@@ -565,29 +565,99 @@ SpleeterStemEngine::SeparationStats SpleeterStemEngine::separateTrackInMemory(
         return stats;
     }
 
-    // 1. Decodificar y resamplear a 44100 Hz estéreo 100 % en RAM.
+    // 1. Decodificar secuencialmente en bloques y resamplear a 44100 Hz estéreo 100 % en RAM.
     const auto td0 = juce::Time::getMillisecondCounterHiRes();
     juce::AudioFormatManager fmt;
     ProjectAudioFormats::registerAll(fmt);
     std::unique_ptr<juce::AudioFormatReader> reader(fmt.createReaderFor(audioFile));
-    if (reader == nullptr || reader->lengthInSamples <= 0)
+    if (reader == nullptr)
     {
-        stats.error = "No se pudo abrir archivo de audio";
+        stats.error = "reader==nullptr (" + audioFile.getFileName() + ", ext=" + audioFile.getFileExtension()
+                    + ", size=" + juce::String(audioFile.getSize()) + ")";
         return stats;
     }
 
-    const double srcRate = reader->sampleRate > 0.0 ? reader->sampleRate : (double) kSampleRate;
-    const juce::int64 srcFrames = reader->lengthInSamples;
+    const juce::String fmtName = reader->getFormatName();
+    const double srcRate = reader->sampleRate;
+    const unsigned int srcChans = reader->numChannels;
+    const juce::int64 rawLen = reader->lengthInSamples;
+    if (srcRate <= 0.0 || srcChans == 0 || rawLen <= 0)
+    {
+        stats.error = "invalid_header (" + audioFile.getFileName() + ", fmt=" + fmtName
+                    + ", sr=" + juce::String(srcRate, 1) + ", ch=" + juce::String((int) srcChans)
+                    + ", len=" + juce::String(rawLen) + ")";
+        return stats;
+    }
+
+    const juce::int64 maxSrcCap = (juce::int64) std::llround(srcRate * 900.0) + 8192;
+    const juce::int64 srcFrames = std::min(rawLen, maxSrcCap);
     std::vector<float> mixCh[2];
     {
         juce::AudioBuffer<float> src(2, (int) (srcFrames + 16));
         src.clear();
-        if (!reader->read(&src, 0, (int) srcFrames, 0, true, true))
+
+        constexpr int kReadChunk = 4096;
+        constexpr int kSubChunk = 512;
+        juce::AudioBuffer<float> chunkBuf(2, kReadChunk);
+        const bool hasRight = (srcChans > 1);
+
+        juce::int64 actualDecoded = 0;
+        juce::int64 firstFailPos = -1;
+        int firstFailLen = 0;
+
+        for (juce::int64 pos = 0; pos < srcFrames; pos += kReadChunk)
         {
-            stats.error = "Error decodificando archivo de audio";
-            return stats;
+            if (cancelled())
+            {
+                stats.error = "cancelled";
+                return stats;
+            }
+
+            const int toRead = (int) std::min<juce::int64>(kReadChunk, srcFrames - pos);
+            chunkBuf.clear(0, toRead);
+            if (reader->read(&chunkBuf, 0, toRead, pos, true, hasRight))
+            {
+                const float* rd0 = chunkBuf.getReadPointer(0);
+                const float* rd1 = hasRight ? chunkBuf.getReadPointer(1) : rd0;
+                std::memcpy(src.getWritePointer(0, (int) pos), rd0, sizeof(float) * (size_t) toRead);
+                std::memcpy(src.getWritePointer(1, (int) pos), rd1, sizeof(float) * (size_t) toRead);
+                actualDecoded = pos + toRead;
+            }
+            else
+            {
+                // Tolerante en colas VBR MP3 / M4A donde lengthInSamples supera el EOF real:
+                // rescatar sub-bloques secuenciales y rellenar el sobrante con silencio.
+                for (int subOff = 0; subOff < toRead; subOff += kSubChunk)
+                {
+                    const int subRead = std::min(kSubChunk, toRead - subOff);
+                    const juce::int64 subPos = pos + subOff;
+                    chunkBuf.clear(0, subRead);
+                    if (reader->read(&chunkBuf, 0, subRead, subPos, true, hasRight))
+                    {
+                        const float* rd0 = chunkBuf.getReadPointer(0);
+                        const float* rd1 = hasRight ? chunkBuf.getReadPointer(1) : rd0;
+                        std::memcpy(src.getWritePointer(0, (int) subPos), rd0, sizeof(float) * (size_t) subRead);
+                        std::memcpy(src.getWritePointer(1, (int) subPos), rd1, sizeof(float) * (size_t) subRead);
+                        actualDecoded = subPos + subRead;
+                    }
+                    else if (firstFailPos < 0)
+                    {
+                        firstFailPos = subPos;
+                        firstFailLen = subRead;
+                    }
+                }
+            }
         }
         reader.reset();
+
+        if (actualDecoded <= 0)
+        {
+            stats.error = "read_zero_samples (" + audioFile.getFileName() + ", ext=" + audioFile.getFileExtension()
+                        + ", fmt=" + fmtName + ", sr=" + juce::String(srcRate, 1)
+                        + ", ch=" + juce::String((int) srcChans) + ", len=" + juce::String(rawLen)
+                        + ", failPos=" + juce::String(firstFailPos) + ", failLen=" + juce::String(firstFailLen) + ")";
+            return stats;
+        }
 
         const double ratio = srcRate / (double) kSampleRate;
         if (std::abs(ratio - 1.0) < 1.0e-9)

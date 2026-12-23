@@ -158,6 +158,8 @@ public:
 
     double getSampleRate() const { return currentSampleRate; }
     int getBlockSize() const     { return currentBlockSize; }
+    juce::String getAudioOutputDeviceName() const;
+    juce::String getSystemDefaultOutputDeviceName() const;
     double getAudioCpuPercent() const { return deviceManager.getCpuUsage() * 100.0; }
     double getBufferBudgetUs() const
     {
@@ -288,6 +290,7 @@ private:
 
     std::atomic<bool> isShuttingDown { false };
     std::atomic<bool> isRecoveringDevice { false };
+    juce::String lastKnownDefaultOutputDevice;
 
     struct StemDiagLogger final : public juce::Timer
     {

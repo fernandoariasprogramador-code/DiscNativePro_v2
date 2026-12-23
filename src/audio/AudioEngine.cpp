@@ -260,6 +260,25 @@ AudioEngine::~AudioEngine()
     shutdown();
 }
 
+juce::String AudioEngine::getAudioOutputDeviceName() const
+{
+    if (auto* dev = deviceManager.getCurrentAudioDevice())
+        return dev->getName();
+    return {};
+}
+
+juce::String AudioEngine::getSystemDefaultOutputDeviceName() const
+{
+    if (auto* type = deviceManager.getCurrentDeviceTypeObject())
+    {
+        const auto outNames = type->getDeviceNames(false);
+        const int defIdx = type->getDefaultDeviceIndex(false);
+        if (defIdx >= 0 && defIdx < outNames.size())
+            return outNames[defIdx];
+    }
+    return {};
+}
+
 bool AudioEngine::openDefaultAudioDevice()
 {
     // 2 entradas + 4 salidas (mic + Master Ch 1-2 / Phones Ch 3-4). Si el
@@ -272,13 +291,19 @@ bool AudioEngine::openDefaultAudioDevice()
     auto err = deviceManager.initialiseWithDefaultDevices(numInputs, 4);
 
     bool hasInputs = false;
+    bool outputMismatchedSystemDefault = false;
+    const juce::String sysDefaultOut = getSystemDefaultOutputDeviceName();
     if (err.isEmpty())
     {
         if (auto* dev = deviceManager.getCurrentAudioDevice())
+        {
             hasInputs = dev->getActiveInputChannels().countNumberOfSetBits() > 0;
+            if (numInputs > 0 && sysDefaultOut.isNotEmpty() && dev->getName() != sysDefaultOut)
+                outputMismatchedSystemDefault = true;
+        }
     }
 
-    if (!err.isEmpty() || !hasInputs)
+    if (!err.isEmpty() || !hasInputs || outputMismatchedSystemDefault)
     {
         if (!err.isEmpty())
         {
@@ -295,7 +320,9 @@ bool AudioEngine::openDefaultAudioDevice()
         }
     }
 
-    // Ensure all available physical output channels (up to 4) are activated
+    // Ensure all available physical output channels (up to 4) are activated.
+    // treatAsChosenDevice=false mantiene el seguimiento automático del dispositivo
+    // predeterminado del sistema cuando el usuario no eligió uno manual en Ajustes.
     auto setup = deviceManager.getAudioDeviceSetup();
     if (auto* currentDev = deviceManager.getCurrentAudioDevice())
     {
@@ -303,11 +330,12 @@ bool AudioEngine::openDefaultAudioDevice()
         int numAvail = outNames.size();
         currentNumOutputChannels.store(numAvail);
         setup.outputChannels.setRange(0, juce::jmin(4, numAvail), true);
-        deviceManager.setAudioDeviceSetup(setup, true);
+        deviceManager.setAudioDeviceSetup(setup, false);
 
         // Re-verificar tras el cambio de setup (la reconfiguracion puede cerrar entradas).
         hasInputs = currentDev->getActiveInputChannels().countNumberOfSetBits() > 0;
     }
+    lastKnownDefaultOutputDevice = getSystemDefaultOutputDeviceName();
     micAvailable.store(hasInputs);
     return true;
 }
@@ -418,7 +446,8 @@ void AudioEngine::appendStemDiagLogSnapshot()
               << " knobs=(hihat=" << juce::String(s.hihatGain, 2)
               << ",melo=" << juce::String(s.meloGain, 2)
               << ",kick=" << juce::String(s.kickGain, 2)
-              << ",voc=" << juce::String(s.vocalsBalance, 2) << ")"
+              << ",voc=" << juce::String(s.vocalsBalance, 2)
+              << ",amVoc=" << juce::String(s.automixVocGain, 3) << ")"
               << " stemBufferAllocated=" << (s.stemBufferAllocated ? "1" : "0")
               << " splits=" << s.splitsDone << "/" << s.splitsTotal
               << " playbackSample=" << s.playbackSample
@@ -437,7 +466,11 @@ void AudioEngine::appendStemDiagLogSnapshot()
 
     const auto logFile = getSettingsFile().getParentDirectory().getChildFile("stems_diag.log");
     if (logFile.existsAsFile() && logFile.getSize() > 512 * 1024)
-        logFile.replaceWithText(lines);
+    {
+        const auto existing = logFile.loadFileAsString();
+        const int keepLen = juce::jmin(128 * 1024, existing.length());
+        logFile.replaceWithText(existing.substring(existing.length() - keepLen) + lines);
+    }
     else
         logFile.appendText(lines);
 }
@@ -583,7 +616,44 @@ bool AudioEngine::ensureAudioDeviceRunning()
 
     auto* dev = deviceManager.getCurrentAudioDevice();
     if (dev != nullptr && dev->isPlaying())
+    {
+        // Si Windows/macOS cambió el dispositivo de salida predeterminado y el usuario
+        // no fijó un dispositivo explícito en Ajustes (createStateXml() == nullptr),
+        // seguir automáticamente la nueva salida activa del sistema.
+        const juce::String sysDefaultOut = getSystemDefaultOutputDeviceName();
+        const bool defaultChanged = sysDefaultOut.isNotEmpty()
+                                 && sysDefaultOut != lastKnownDefaultOutputDevice;
+        if (defaultChanged)
+        {
+            lastKnownDefaultOutputDevice = sysDefaultOut;
+            if (deviceManager.createStateXml() == nullptr && dev->getName() != sysDefaultOut)
+            {
+                bool expected = false;
+                if (isRecoveringDevice.compare_exchange_strong(expected, true))
+                {
+                    auto setup = deviceManager.getAudioDeviceSetup();
+                    setup.outputDeviceName = sysDefaultOut;
+                    setup.useDefaultOutputChannels = false;
+                    setup.outputChannels.clear();
+                    setup.outputChannels.setRange(0, 4, true);
+                    const auto switchErr = deviceManager.setAudioDeviceSetup(setup, false);
+                    if (switchErr.isNotEmpty())
+                    {
+                        deviceManager.closeAudioDevice();
+                        openDefaultAudioDevice();
+                    }
+                    else if (auto* updated = deviceManager.getCurrentAudioDevice())
+                    {
+                        const int numAvail = updated->getOutputChannelNames().size();
+                        currentNumOutputChannels.store(numAvail);
+                    }
+                    DBG("[AudioEngine] Switched output to system default: " << sysDefaultOut);
+                    isRecoveringDevice.store(false);
+                }
+            }
+        }
         return true;
+    }
 
     bool expected = false;
     if (!isRecoveringDevice.compare_exchange_strong(expected, true))
@@ -1187,9 +1257,22 @@ void AudioEngine::setWaveformFpsSetting(int fps)
     writeIntSetting(waveformFpsProperty, fps >= 45 ? 60 : 30);
 }
 
+namespace
+{
+std::atomic<bool> gMixerEqStemCachedLoaded[2] { false, false };
+std::atomic<bool> gMixerEqStemCached[2] { false, false };
+std::atomic<bool> gMixerFilterVocCachedLoaded[2] { false, false };
+std::atomic<bool> gMixerFilterVocCached[2] { false, false };
+} // namespace
+
 bool AudioEngine::getMixerEqStemModeSetting(int channelIdx)
 {
-    const char* key = (channelIdx == 1) ? mixerEqStemMode2Property : mixerEqStemMode1Property;
+    const int idx = (channelIdx == 1) ? 1 : 0;
+    if (gMixerEqStemCachedLoaded[idx].load(std::memory_order_acquire))
+        return gMixerEqStemCached[idx].load(std::memory_order_relaxed);
+
+    const char* key = (idx == 1) ? mixerEqStemMode2Property : mixerEqStemMode1Property;
+    bool val = false;
     auto file = getSettingsFile();
     if (file.existsAsFile())
     {
@@ -1197,23 +1280,33 @@ bool AudioEngine::getMixerEqStemModeSetting(int channelIdx)
         if (json.isObject())
         {
             if (json.hasProperty(key))
-                return static_cast<bool>(json.getProperty(key, false));
-            if (json.hasProperty(mixerEqStemModeProperty))
-                return static_cast<bool>(json.getProperty(mixerEqStemModeProperty, false));
+                val = static_cast<bool>(json.getProperty(key, false));
+            else if (json.hasProperty(mixerEqStemModeProperty))
+                val = static_cast<bool>(json.getProperty(mixerEqStemModeProperty, false));
         }
     }
-    return false;
+    gMixerEqStemCached[idx].store(val, std::memory_order_relaxed);
+    gMixerEqStemCachedLoaded[idx].store(true, std::memory_order_release);
+    return val;
 }
 
 void AudioEngine::setMixerEqStemModeSetting(int channelIdx, bool enabled)
 {
-    const char* key = (channelIdx == 1) ? mixerEqStemMode2Property : mixerEqStemMode1Property;
+    const int idx = (channelIdx == 1) ? 1 : 0;
+    const char* key = (idx == 1) ? mixerEqStemMode2Property : mixerEqStemMode1Property;
+    gMixerEqStemCached[idx].store(enabled, std::memory_order_relaxed);
+    gMixerEqStemCachedLoaded[idx].store(true, std::memory_order_release);
     writeBoolSetting(key, enabled);
 }
 
 bool AudioEngine::getMixerFilterVocalModeSetting(int channelIdx)
 {
-    const char* key = (channelIdx == 1) ? mixerFilterVocalMode2Property : mixerFilterVocalMode1Property;
+    const int idx = (channelIdx == 1) ? 1 : 0;
+    if (gMixerFilterVocCachedLoaded[idx].load(std::memory_order_acquire))
+        return gMixerFilterVocCached[idx].load(std::memory_order_relaxed);
+
+    const char* key = (idx == 1) ? mixerFilterVocalMode2Property : mixerFilterVocalMode1Property;
+    bool val = false;
     auto file = getSettingsFile();
     if (file.existsAsFile())
     {
@@ -1221,17 +1314,22 @@ bool AudioEngine::getMixerFilterVocalModeSetting(int channelIdx)
         if (json.isObject())
         {
             if (json.hasProperty(key))
-                return static_cast<bool>(json.getProperty(key, false));
-            if (json.hasProperty(mixerFilterVocalModeProperty))
-                return static_cast<bool>(json.getProperty(mixerFilterVocalModeProperty, false));
+                val = static_cast<bool>(json.getProperty(key, false));
+            else if (json.hasProperty(mixerFilterVocalModeProperty))
+                val = static_cast<bool>(json.getProperty(mixerFilterVocalModeProperty, false));
         }
     }
-    return false;
+    gMixerFilterVocCached[idx].store(val, std::memory_order_relaxed);
+    gMixerFilterVocCachedLoaded[idx].store(true, std::memory_order_release);
+    return val;
 }
 
 void AudioEngine::setMixerFilterVocalModeSetting(int channelIdx, bool enabled)
 {
-    const char* key = (channelIdx == 1) ? mixerFilterVocalMode2Property : mixerFilterVocalMode1Property;
+    const int idx = (channelIdx == 1) ? 1 : 0;
+    const char* key = (idx == 1) ? mixerFilterVocalMode2Property : mixerFilterVocalMode1Property;
+    gMixerFilterVocCached[idx].store(enabled, std::memory_order_relaxed);
+    gMixerFilterVocCachedLoaded[idx].store(true, std::memory_order_release);
     writeBoolSetting(key, enabled);
 }
 

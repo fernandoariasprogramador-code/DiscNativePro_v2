@@ -2309,12 +2309,25 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
         if (showSep)
         {
             juce::String txt;
-            if (stage == DeckPlayer::ActiveStemStage::Ready)
+            if (stage == DeckPlayer::ActiveStemStage::Error)
+            {
+                txt = "ERR";
+                badge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(248, 113, 113));
+                badge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(46, 16, 20));
+                badge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(220, 38, 38));
+                const juce::String errTxt = deck.getStemErrorText();
+                badge.setTooltip(LanguageManager::trUtf8("Error en Stems: ", "Stems Error: ")
+                                 + (errTxt.isNotEmpty() ? errTxt : "Decode error"));
+            }
+            else if (stage == DeckPlayer::ActiveStemStage::Ready)
             {
                 txt = "4S";
                 badge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
                 badge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(14, 34, 24));
                 badge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(34, 197, 94));
+                badge.setTooltip(LanguageManager::trUtf8(
+                    "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
+                    "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));
             }
             else
             {
@@ -2325,6 +2338,9 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
                 badge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(245, 158, 11));
                 badge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(36, 26, 12));
                 badge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(146, 64, 14));
+                badge.setTooltip(LanguageManager::trUtf8(
+                    "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
+                    "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));
             }
             if (badge.getText() != txt)
                 badge.setText(txt, juce::dontSendNotification);

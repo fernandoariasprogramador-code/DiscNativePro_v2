@@ -657,6 +657,9 @@ if(DISCNATIVEPRO_BUILD_TESTS)
         src/audio/KeyDetector.cpp
         src/audio/AutomixTransitionPlan.cpp
         src/audio/DeckPlayer.cpp
+        src/audio/DjMixer.cpp
+        src/audio/DeckFxChain.cpp
+        src/audio/MasterLimiter.cpp
         src/audio/StretchAdapter.cpp
         src/services/LibraryCacheManager.cpp
         src/services/PortableCacheManager.cpp

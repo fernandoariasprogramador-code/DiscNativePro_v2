@@ -26,6 +26,11 @@ bool trackHasStrongVocals(const DeckPlayer& deck, const CachedTrackMetadata* met
 }
 } // namespace
 
+float AutomixTransitionEngine::computeOutgoingVocalKillGain(float progress) noexcept
+{
+    return AutomixCrossfadeMath::computeOutgoingVocalKillGain(progress);
+}
+
 AutomixMixPointMode AutomixTransitionEngine::getMixPointModeSetting()
 {
     const auto file = AudioEngine::getSettingsFile();
@@ -144,6 +149,7 @@ void AutomixTransitionEngine::startMonitoring(int outDeckIdx, int inDeckIdx, con
     preCueApplied = false;
     echoArmedOnOutDeck = false;
     stemActivatedOnOutDeck = false;
+    automixStemPrewarmRequested = false;
 
     state = State::MonitoringOutDeck;
     refreshPlanForMonitoring();
@@ -168,6 +174,7 @@ void AutomixTransitionEngine::stop()
     activePlan = AutomixTransitionPlan{};
     echoArmedOnOutDeck = false;
     stemActivatedOnOutDeck = false;
+    automixStemPrewarmRequested = false;
     preCueApplied = false;
 }
 
@@ -213,6 +220,16 @@ bool AutomixTransitionEngine::triggerMixNow()
     auto& deckB = audioEngine.getDeck(inDeck);
     if (!deckA.isLoaded() || !deckB.isLoaded() || !deckA.isPlaying())
         return false;
+
+    if (activePlan.type != AutomixTransitionType::SlamCut
+        && !automixStemPrewarmRequested
+        && StemSeparationService::isModelAvailable()
+        && !deckA.isStemsInRam()
+        && !deckA.hasRequestedStems())
+    {
+        automixStemPrewarmRequested = true;
+        deckA.requestStemsSeparation("automix_trigger_now", false);
+    }
 
     const double bpmA = (deckA.getOriginalBpm() > 40.0) ? deckA.getOriginalBpm() : 120.0;
     const double beatSec = 60.0 / bpmA;
@@ -265,6 +282,7 @@ void AutomixTransitionEngine::restoreNeutralState(int deckIdx)
     }
 
     auto& deck = audioEngine.getDeck(deckIdx);
+    deck.setAutomixVocalGain(1.0f);
     deck.setStemGain(0, 1.0f);
     deck.setStemGain(1, 1.0f);
     deck.setStemGain(2, 1.0f);
@@ -291,6 +309,11 @@ void AutomixTransitionEngine::finishTransition()
     audioEngine.setCrossfader(targetCrossfader, true);
     restoreNeutralState(outDeck);
     restoreNeutralState(inDeck);
+
+    // Liberar buffers 4S del saliente si el usuario no dejó modos Stems/VOCALS activos en ese canal
+    if (!deckA.isEqStemUiActive() && !deckA.isFilterVocalUiActive() && !deckA.isStemsMasterActive())
+        deckA.cancelAndReleaseStems();
+    automixStemPrewarmRequested = false;
 
     // Recién después de !deckA.isPlaying(), iniciar glide suave hacia 0 % con Key Lock ON sobre B solo
     if (deckB.isLoaded() && std::abs(deckB.getPitchPercent()) > 0.01f)
@@ -359,14 +382,22 @@ void AutomixTransitionEngine::update()
         const double triggerAt = juce::jmax(0.0, activePlan.mixOutSeconds - echoPreSec);
         const bool outEnded = !deckA.isPlaying() && durA > 0.0 && posA >= durA - 0.15;
 
-        // Just-in-Time 2-stem únicamente en RAM (0 MB en disco), 12 s antes del mixOut,
-        // solo cuando el análisis/receta indica stems vocales y la mezcla no es SlamCut.
-        constexpr double kJitStemPrewarmSec = 12.0;
-        // Automix: no lanzar separación en frío ni guardar nada; solo usa stems ya en RAM.
-        (void) kJitStemPrewarmSec;
+        // Pre-preparar Spleeter 4S en RAM (0 MB en disco) ~20 s antes del cruce del tema saliente
+        constexpr double kAutomixStemPrewarmLeadSec = 20.0;
+        const bool isBlendedMix = (activePlan.type != AutomixTransitionType::SlamCut && !outEnded);
+        if (isBlendedMix
+            && deckA.isPlaying()
+            && !automixStemPrewarmRequested
+            && (triggerAt - posA) <= kAutomixStemPrewarmLeadSec
+            && StemSeparationService::isModelAvailable()
+            && !deckA.isStemsInRam()
+            && !deckA.hasRequestedStems())
+        {
+            automixStemPrewarmRequested = true;
+            deckA.requestStemsSeparation("automix_prewarm", false);
+        }
 
         // Pre-alineado en silencio (1-2 beats antes de mixOutSeconds) solo para transiciones mezcladas
-        const bool isBlendedMix = (activePlan.type != AutomixTransitionType::SlamCut && !outEnded);
         const double preAlignLeadSec = isBlendedMix ? juce::jlimit(0.60, 1.50, 2.0 * beatSec) : 0.0;
         const double enterWindowAt = isBlendedMix ? std::max(0.0, triggerAt - preAlignLeadSec) : triggerAt;
 
@@ -416,10 +447,13 @@ void AutomixTransitionEngine::update()
         stripA.eqLow.store(AutomixCrossfadeMath::kLowUnityKnob); // A conserva sus graves al 100 %
         stripA.filterKnob.store(0.0f);
 
-        if (activePlan.useVocalStemDuck && deckA.isStemsInRam() && deckA.isStemsCursorCovered() && !deckA.isStemsActive())
+        if (!automixStemPrewarmRequested
+            && StemSeparationService::isModelAvailable()
+            && !deckA.isStemsInRam()
+            && !deckA.hasRequestedStems())
         {
-            deckA.setStemsActive(true);
-            stemActivatedOnOutDeck = true;
+            automixStemPrewarmRequested = true;
+            deckA.requestStemsSeparation("automix_prealign", false);
         }
 
         audioEngine.releaseAiBaseLoop(inDeck);
@@ -567,11 +601,9 @@ void AutomixTransitionEngine::update()
         stripA.eqLow.store(lowA);
         stripB.eqLow.store(lowB);
 
-        if (activePlan.useVocalStemDuck && deckA.isStemsActive() && deckA.isStemsInRam())
-        {
-            const float vocDuck = 1.0f - juce::jlimit(0.0f, 1.0f, (progress - 0.25f) / 0.45f);
-            deckA.setStemGain(0, vocDuck);
-        }
+        // Vocal Kill rápido en Mezcla IA: retira 100% la voz saliente antes de llegar al 50% (en p = 0.40)
+        // manteniendo intacta la base instrumental hasta completar el cruce, sin pisar la perilla del usuario.
+        deckA.setAutomixVocalGain(computeOutgoingVocalKillGain(progress));
 
         const bool outEnded = !deckA.isPlaying() && deckA.getLengthInSeconds() > 0.0
                               && deckA.getPosition() >= deckA.getLengthInSeconds() - 0.15;

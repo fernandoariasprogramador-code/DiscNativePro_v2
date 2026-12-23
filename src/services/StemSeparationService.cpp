@@ -490,6 +490,23 @@ bool StemSeparationService::runJob(RamJobRequest req)
         {
             telemetry.lastError = stats.error;
             telemetry.statusText = (stats.error == "cancelled") ? "En espera" : ("Error: " + stats.error);
+            if (stats.error != "cancelled")
+            {
+                const auto logFile = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                    .getChildFile(
+                       #if JUCE_MAC
+                        "Application Support/DiscNativePro/stems_diag.log"
+                       #else
+                        "DiscNativePro/stems_diag.log"
+                       #endif
+                    );
+                logFile.getParentDirectory().createDirectory();
+                const juce::String line = "[" + juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S")
+                    + "] D" + juce::String(req.deckIndex + 1)
+                    + " SPLEETER_ERR file=" + req.audioFile.getFullPathName()
+                    + " err=" + stats.error + "\n";
+                logFile.appendText(line);
+            }
         }
     }
 
@@ -497,7 +514,15 @@ bool StemSeparationService::runJob(RamJobRequest req)
     {
         const bool ok = stats.ok;
         const juce::String err = stats.error;
-        juce::MessageManager::callAsync([cb = req.onFinished, ok, err]() { cb(ok, err); });
+        if (!ok)
+        {
+            // Limpieza inmediata de errores y liberación de RAM sin depender del despacho de UI.
+            req.onFinished(false, err);
+        }
+        else
+        {
+            juce::MessageManager::callAsync([cb = req.onFinished, ok, err]() { cb(ok, err); });
+        }
     }
 
     return stats.ok;

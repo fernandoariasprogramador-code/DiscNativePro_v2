@@ -137,4 +137,14 @@ namespace AutomixCrossfadeMath
         outLowOutKnob = kLowUnityKnob + (kLowCutKnob - kLowUnityKnob) * s;
         outLowInKnob  = kLowCutKnob   + (kLowUnityKnob - kLowCutKnob) * s;
     }
+
+    /**
+     * Curva coseno de Vocal Kill para el tema saliente en Automix IA:
+     * p = 0.00 -> 1.00, p = 0.20 -> 0.50, p >= 0.40 -> 0.00 (antes del centro 0.50).
+     */
+    inline float computeOutgoingVocalKillGain(float progress) noexcept
+    {
+        const float u = std::clamp(progress / 0.40f, 0.0f, 1.0f);
+        return 0.5f * (1.0f + std::cos(3.14159265358979323846f * u));
+    }
 } // namespace AutomixCrossfadeMath

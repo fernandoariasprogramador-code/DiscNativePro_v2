@@ -3736,7 +3736,7 @@ void SettingsModalComponent::applySettings()
     if (setup.bufferSize != targetBuffer)
     {
         setup.bufferSize = targetBuffer;
-        audioEngine.getDeviceManager().setAudioDeviceSetup(setup, true);
+        audioEngine.getDeviceManager().setAudioDeviceSetup(setup, false);
     }
 
     if (onClose)

@@ -71,6 +71,9 @@ public:
                                                 const AutomixTransitionRecipe& aiRecipe = {},
                                                 AutomixMixPointMode mixPointMode = AutomixMixPointMode::MidTrack);
 
+    // Curva coseno suave de Vocal Kill del deck saliente: llega a 0.0 en p >= 0.40 (< 0.50).
+    static float computeOutgoingVocalKillGain(float progress) noexcept;
+
     // Persistencia de modo de mezcla Auto-DJ en settings.json ("automix.mixPointMode")
     static AutomixMixPointMode getMixPointModeSetting();
     static void setMixPointModeSetting(AutomixMixPointMode mode);
@@ -142,4 +145,5 @@ private:
     float targetCrossfader { 1.0f };
     bool echoArmedOnOutDeck { false };
     bool stemActivatedOnOutDeck { false };
+    bool automixStemPrewarmRequested { false };
 };

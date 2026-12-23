@@ -805,7 +805,7 @@ void MainComponent::updateAudioOutputForController()
         setup.outputDeviceName = audioDeviceBeforeController;
         setup.sampleRate = audioRateBeforeController;
         setup.bufferSize = audioBufferBeforeController;
-        dm.setAudioDeviceSetup(setup, true);
+        dm.setAudioDeviceSetup(setup, false);
         juce::Logger::writeToLog("P82: salida de audio restaurada a " + audioDeviceBeforeController);
         audioDeviceBeforeController.clear();
     };
@@ -863,7 +863,7 @@ void MainComponent::updateAudioOutputForController()
                 setup.sampleRate = audioRateBeforeController;
                 setup.bufferSize = audioBufferBeforeController;
                 // outputChannels se conserva del setup actual (p.ej. salidas 3-4 del DDJ).
-                dm.setAudioDeviceSetup(setup, true);
+                dm.setAudioDeviceSetup(setup, false);
                 juce::Logger::writeToLog("P82: salida de audio -> " + audioName
                                          + " (MIDI: " + midiName + ")");
                 return;
