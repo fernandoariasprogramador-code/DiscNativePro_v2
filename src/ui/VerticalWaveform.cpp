@@ -62,14 +62,22 @@ void VerticalWaveform::timerCallback()
 
     const double p1 = deck1.getPosition();
     const double p2 = deck2.getPosition();
-    // Tambien repinta con el transporte parado: un seek en pausa mueve la
-    // aguja sin que ningun deck este sonando.
+    const float pitch1 = deck1.getPitchPercent();
+    const float pitch2 = deck2.getPitchPercent();
+    const double bpm1 = deck1.getOriginalBpm();
+    const double bpm2 = deck2.getOriginalBpm();
+    // Tambien repinta con el transporte parado: un seek/pitch en pausa mueve la
+    // aguja o reescala el grid sin que ningun deck este sonando.
     // P40: tambien repinta si cambia el loop de un deck (activarlo en pausa
     // tiene que mostrar la region al instante, no al siguiente beat).
     const juce::uint64 themeRev = WaveformTheme::getRevision();
     if (deck1.isPlaying() || deck2.isPlaying()
         || std::abs(p1 - lastPos1) > 1e-4
         || std::abs(p2 - lastPos2) > 1e-4
+        || std::abs(pitch1 - lastPitch1) > 1e-4f
+        || std::abs(pitch2 - lastPitch2) > 1e-4f
+        || std::abs(bpm1 - lastBpm1) > 1e-3
+        || std::abs(bpm2 - lastBpm2) > 1e-3
         || lastLoop1.differsFrom(deck1)
         || lastLoop2.differsFrom(deck2)
         || lastSections1 != deck1.getSectionRevision() || lastSections2 != deck2.getSectionRevision()
@@ -79,6 +87,10 @@ void VerticalWaveform::timerCallback()
     {
         lastPos1 = p1;
         lastPos2 = p2;
+        lastPitch1 = pitch1;
+        lastPitch2 = pitch2;
+        lastBpm1 = bpm1;
+        lastBpm2 = bpm2;
         lastSections1 = deck1.getSectionRevision();
         lastSections2 = deck2.getSectionRevision();
         lastPeaks1 = deck1.getPeaksLow().size();
@@ -104,7 +116,9 @@ void VerticalWaveform::applyDragPosition(const juce::MouseEvent& e)
     if (dur <= 0.0)
         return;
 
-    const double delta = (double)(dragAnchorY - e.position.y) / (double)pixelsPerSecond;
+    const double rate = juce::jlimit(0.2, 2.0, 1.0 + static_cast<double>(d.getPitchPercent()) / 100.0);
+    const double effPps = static_cast<double>(pixelsPerSecond) / rate;
+    const double delta = (double)(dragAnchorY - e.position.y) / effPps;
     d.setPosition(juce::jlimit(0.0, dur, dragAnchorPos + delta));
     repaint();
 }
@@ -170,25 +184,29 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
     size_t numPeaks = low.size();
     double totalDur = player.getLengthInSeconds();
     double currentTime = player.getPosition();
-    double bpm = player.getBpm();
+    double bpm = player.getOriginalBpm();
+    if (bpm <= 20.0) bpm = player.getBpm();
     if (bpm <= 20.0) bpm = 124.0;
     double beatInterval = 60.0 / bpm;
 
-    // Zoom de la vista (rueda del raton). Ventana por defecto ~7-8 s.
+    const double rate = juce::jlimit(0.2, 2.0, 1.0 + static_cast<double>(player.getPitchPercent()) / 100.0);
+    const double effPps = static_cast<double>(pixelsPerSecond) / rate;
+
+    // Zoom de la vista (rueda del raton). Ventana por defecto ~7-8 s escalada a tiempo real.
     float maxHalfAmp = deckWidth * 0.44f;
     float rowStep = 2.0f;
 
     // Time window visible on screen (scrolling downwards into centerY)
-    float pastTimeSpan = (totalHeight - centerY + 10.0f) / pixelsPerSecond;
-    float futureTimeSpan = (centerY + 10.0f) / pixelsPerSecond;
+    double pastTimeSpan = (totalHeight - centerY + 10.0f) / effPps;
+    double futureTimeSpan = (centerY + 10.0f) / effPps;
 
     double minVisibleTime = std::max(0.0, currentTime - pastTimeSpan);
     double maxVisibleTime = std::min(totalDur, currentTime + futureTimeSpan);
 
     for (const auto& section : player.getSections())
     {
-        const float top = juce::jmax(0.0f, centerY - static_cast<float>((section.endSec - currentTime) * pixelsPerSecond));
-        const float bottom = juce::jmin(totalHeight, centerY - static_cast<float>((section.startSec - currentTime) * pixelsPerSecond));
+        const float top = juce::jmax(0.0f, centerY - static_cast<float>((section.endSec - currentTime) * effPps));
+        const float bottom = juce::jmin(totalHeight, centerY - static_cast<float>((section.startSec - currentTime) * effPps));
         if (bottom <= top) continue;
         const bool active = currentTime >= section.startSec && currentTime < section.endSec;
         const auto colour = sectionColour(section.type);
@@ -215,8 +233,8 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
 
     for (int py = 0; py < totalHInt; ++py)
     {
-        const double t0 = currentTime + (centerY - static_cast<float>(py + 1)) / static_cast<double>(pixelsPerSecond);
-        const double t1 = currentTime + (centerY - static_cast<float>(py)) / static_cast<double>(pixelsPerSecond);
+        const double t0 = currentTime + (centerY - static_cast<float>(py + 1)) / effPps;
+        const double t1 = currentTime + (centerY - static_cast<float>(py)) / effPps;
         if (t1 < 0.0 || t0 > totalDur)
             continue;
 
@@ -300,8 +318,8 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
         const double loopStart = player.getLoopStart();
         const double loopEnd = loopStart + loopLength;
 
-        const float yStart = centerY - (float) ((loopStart - currentTime) * (double) pixelsPerSecond);
-        const float yEnd   = centerY - (float) ((loopEnd   - currentTime) * (double) pixelsPerSecond);
+        const float yStart = centerY - (float) ((loopStart - currentTime) * effPps);
+        const float yEnd   = centerY - (float) ((loopEnd   - currentTime) * effPps);
 
         // Recorte a la ventana visible (el loop puede quedar fuera).
         const float top    = juce::jmax(0.0f, juce::jmin(yStart, yEnd));
@@ -333,7 +351,7 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
         float runTop = -1.0f;
         for (float y = 0.0f; y < totalHeight; y += rowStep)
         {
-            const double sliceTime = currentTime + (centerY - y) / pixelsPerSecond;
+            const double sliceTime = currentTime + (centerY - y) / effPps;
             float v = 0.0f;
             if (sliceTime >= 0.0 && sliceTime <= totalDur)
             {
@@ -370,7 +388,7 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
     for (int b = firstBeat; b <= lastBeat; ++b)
     {
         double beatTime = firstBeatOffset + (double)b * beatInterval;
-        float y = centerY - static_cast<float>((beatTime - currentTime) * (double)pixelsPerSecond);
+        float y = centerY - static_cast<float>((beatTime - currentTime) * effPps);
 
         if (y >= 0.0f && y <= totalHeight)
         {
@@ -399,8 +417,8 @@ void VerticalWaveform::renderDeckHalf(juce::Graphics& g,
 
     for (const auto& section : player.getSections())
     {
-        const float top = juce::jmax(0.0f, centerY - static_cast<float>((section.endSec - currentTime) * pixelsPerSecond));
-        const float bottom = juce::jmin(totalHeight, centerY - static_cast<float>((section.startSec - currentTime) * pixelsPerSecond));
+        const float top = juce::jmax(0.0f, centerY - static_cast<float>((section.endSec - currentTime) * effPps));
+        const float bottom = juce::jmin(totalHeight, centerY - static_cast<float>((section.startSec - currentTime) * effPps));
         const int labelY = juce::jmax(24, static_cast<int>(top) + 3);
         if (bottom - top < 30.0f || deckWidth < 78.0f || static_cast<float>(labelY + 12) > bottom) continue;
         g.setColour(sectionColour(section.type));

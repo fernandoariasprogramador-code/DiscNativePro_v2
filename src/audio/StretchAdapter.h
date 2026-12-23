@@ -57,6 +57,7 @@ public:
     bool reanchorWithPreRoll(juce::AudioSource* src, juce::int64 targetSample, double rate);
 
     double getLatencySeconds() const { return latencySec.load(); }
+    double getLatencySeconds(double fileSampleRate, double tempoRate) const noexcept;
 
 private:
     signalsmith::stretch::SignalsmithStretch<float> stretch;
@@ -67,6 +68,8 @@ private:
     std::atomic<double> transposeSemitones { 0.0 };
     double appliedSemitones { 0.0 }; // último valor aplicado al stretch (hilo de audio)
     std::atomic<double> latencySec { 0.0 };
+    std::atomic<int> inputLatencySamples { 0 };
+    std::atomic<int> outputLatencySamples { 0 };
     double sampleRate { 44100.0 };
     bool prepared { false };
     juce::int64 cachedSeekLen { 0 };

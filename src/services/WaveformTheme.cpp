@@ -28,8 +28,13 @@ namespace
 
 juce::File WaveformTheme::getSettingsFile()
 {
+#if defined(DISCNATIVEPRO_HEADLESS_TEST)
+    auto appData = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("DiscNativePro_HeadlessTest");
+#else
     auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("DiscNativePro");
+#endif
     if (!appData.exists())
         appData.createDirectory();
     return appData.getChildFile("settings.json");

@@ -46,6 +46,8 @@ private:
     float pixelsPerSecond { 70.0f }; // zoom de la vista (20..300)
     double lastPos1 { -1.0 };
     double lastPos2 { -1.0 };
+    float lastPitch1 { -999.0f }, lastPitch2 { -999.0f };
+    double lastBpm1 { -1.0 }, lastBpm2 { -1.0 };
     juce::uint32 lastSections1 { 0 }, lastSections2 { 0 };
     size_t lastPeaks1 { 0 }, lastPeaks2 { 0 };
     size_t lastVocal1 { 0 }, lastVocal2 { 0 };

@@ -3,6 +3,7 @@
 #include "../audio/AudioEngine.h"
 #include "../audio/AutomixTransitionEngine.h"
 #include "../midi/MidiManager.h"
+#include "../services/AutomixQueueLogic.h"
 #include "TopBarComponent.h"
 #include "DeckComponent.h"
 #include "MixerComponent.h"
@@ -34,6 +35,10 @@ public:
 
     // Keyboard DJ shortcuts
     bool keyPressed(const juce::KeyPress& key) override;
+
+    void runLivePerfDiagnostic(const juce::File& outReportFile, std::function<void()> onDone);
+    void runAutomixVisualSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone);
+    void runRecommendedDialogSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone);
 
 private:
     AudioEngine audioEngine;
@@ -90,6 +95,7 @@ private:
     juce::Component::SafePointer<juce::DialogWindow> gridWindow; // P16: editor de beat grid
     juce::Component::SafePointer<juce::DialogWindow> welcomeWindow; // P36: aviso de bienvenida
     juce::Component::SafePointer<juce::DialogWindow> perfMonitorWindow;
+    juce::Component::SafePointer<juce::DialogWindow> recommendedWindow;
     std::unique_ptr<juce::TooltipWindow> tooltipWindow;
 
     // Automix orchestration state
@@ -99,8 +105,17 @@ private:
     int automixCurrentIndex { -1 };
     int automixPreloadedIndex { -1 };
     bool automixActive { false };
+    bool automixAiMode { false };
+    bool suppressAutomixLoadHook { false };
+    juce::uint64 automixOnAirEntryId { 0 };
+    juce::uint64 automixNextEntryId { 0 };
     int automixActiveDeck { 0 };
     bool smartAutomixBusy { false };
+
+public:
+    bool isAutomixActive() const { return automixActive; }
+
+private:
 
     // Session playback history (to prevent repeating recently played tracks in AI Match / AutoMix)
     struct SessionTrackEntry
@@ -124,15 +139,24 @@ private:
     int resolveIdleDeckIndex();
     void updateAudioOutputForController(); // P82: salida de audio según controladora MIDI conectada
     void startAutomix(const std::vector<TrackItem>& tracks,
-                      const std::vector<AutomixTransitionRecipe>& recipes = {});
+                      const std::vector<AutomixTransitionRecipe>& recipes = {},
+                      bool aiMode = false);
     bool loadNextValidAutomixTrack(int startIdx, int targetDeckIdx, int& outLoadedIdx);
-    void stopAutomix();
+    void stopAutomix(bool clearQueue = false);
     void onAutomixTransitionDone(int newActiveDeckIdx);
     void startSmartAutomix();
     void startSmartAutomixFromBatch(const std::vector<TrackItem>& analyzedTracks, bool useAI);
+    juce::String automixAiReadyMessage(size_t count) const;
+    AutomixQueueLogic::AutomixQueueDeckState buildAutomixQueueDeckState();
+    void reorderPendingForAutomixAi(bool allowPreloadFreeDeckIfEmpty);
+    void handleAutomixQueueChanged(const std::vector<TrackItem>& newQueue,
+                                   LibraryComponent::AutomixQueueChangeReason reason);
+    void handleAutomixPendingAnalysisUpdated(const juce::File& file);
+    void handleManualDeckLoaded(int deckIdx, const juce::File& file);
     void triggerAiMixNow();
     void openSettings(int targetTab = 0);
     void openPerfMonitor();
+    void openRecommendedTracksDialog();
     void openGridEditor(int deckIndex);
     // P45 (Notion #21): editor de beat grid sobre cualquier DeckPlayer
     // (bandeja real o deck de previsualización del motor).

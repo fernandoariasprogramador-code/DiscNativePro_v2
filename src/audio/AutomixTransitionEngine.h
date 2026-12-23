@@ -81,19 +81,25 @@ public:
     // Inicia monitoreo de A para transicionar hacia B (precargado en inDeckIdx)
     void startMonitoring(int outDeckIdx, int inDeckIdx, const AutomixTransitionRecipe& aiRecipe = {});
 
+    // Mantiene la sesión Automix encendida en espera armada (cola vacía o un solo plato)
+    void setArmedStandby(int currentOutDeckIdx);
+
     // Recalcula el plan en caliente (cuando cambia slider [min%, max%] o override manual AI MIX)
     void notifyMixWindowOrOverrideChanged();
 
     // Dispara la transición en el siguiente downbeat disponible sin esperar a mixOutSeconds
     bool triggerMixNow();
 
-    // Cancela cualquier transición activa y restaura controles a neutro
+    // Única parada explícita: apaga Automix (Idle) y restaura controles a neutro
     void stop();
 
     // Tick periódico desde el hilo de mensajes (~30 Hz)
     void update();
+    // Variante determinista con reloj explícito en ms (para tests headless sin espera de reloj real)
+    void updateAtMs(juce::uint32 nowMs);
 
     bool isActive() const { return state != State::Idle; }
+    bool isStandby() const { return state == State::Standby; }
     bool isTransitioning() const { return state == State::PreAligning || state == State::PreEchoSlamCut || state == State::Crossfading; }
     int getOutDeckIndex() const { return outDeck; }
     int getInDeckIndex() const { return inDeck; }
@@ -106,16 +112,19 @@ private:
     enum class State
     {
         Idle,
+        Standby,
         MonitoringOutDeck,
         PreAligning,
         PreEchoSlamCut,
-        Crossfading
+        Crossfading,
+        ManualCrossfaderWait
     };
 
     AutomixTrackInfo buildTrackInfoForDeck(int deckIndex) const;
     void refreshPlanForMonitoring();
     void applyPreCueForIncomingDeck();
     void restoreNeutralState(int deckIdx);
+    void resetTransitionRuntime(bool deactivateSession);
     void finishTransition();
 
     AudioEngine& audioEngine;
@@ -125,7 +134,9 @@ private:
     AutomixTransitionRecipe currentRecipe;
     AutomixTransitionPlan activePlan;
 
-    // Estado para detectar si BPM/offset/estructura de cualquiera de los dos decks llegó o cambió
+    // Estado para detectar si BPM/offset/estructura o archivos cambiaron mientras espera
+    juce::File lastOutFileObserved;
+    juce::File lastInFileObserved;
     double lastOutBpmObserved { 0.0 };
     double lastOutOffsetObserved { 0.0 };
     bool lastOutStructureObserved { false };
@@ -133,6 +144,11 @@ private:
     double lastInOffsetObserved { 0.0 };
     bool lastInStructureObserved { false };
     bool preCueApplied { false };
+    juce::uint32 lastOutUserSeekSerial { 0 };
+    juce::uint32 lastInUserSeekSerial { 0 };
+    bool inDeckManualOverride { false };
+    bool inDeckManualPitchOverride { false };
+    float lastInPitchApplied { 0.0f };
 
     // Estado de la transición en curso
     juce::uint32 transitionStartMs { 0 };

@@ -34,7 +34,7 @@ uint64_t computePeaksSignature(const DeckPlayer& player)
     uint64_t h = 0x517cc1b727220a95ULL;
     h = mixHash(h, static_cast<uint64_t>(low.size()));
     h = mixHash(h, reinterpret_cast<uintptr_t>(low.data()));
-    h = mixHash(h, static_cast<uint64_t>(player.getCurrentFile().getFullPathName().hashCode64()));
+    h = mixHash(h, player.getCurrentFileHash());
 
     const size_t n = low.size();
     const size_t probes[3] = { 0, n / 2, n - 1 };
@@ -393,12 +393,20 @@ void ScrollingWaveform::timerCallback()
     beatKeeper.updateFromDecks(deck1, deck2);
     const double p1 = deck1.getPosition();
     const double p2 = deck2.getPosition();
-    // Repinta tambien con el transporte parado: un seek en pausa mueve la
-    // aguja sin que ningun deck este sonando (patron VerticalWaveform/P40).
+    const float pitch1 = deck1.getPitchPercent();
+    const float pitch2 = deck2.getPitchPercent();
+    const double bpm1 = deck1.getOriginalBpm();
+    const double bpm2 = deck2.getOriginalBpm();
+    // Repinta tambien con el transporte parado: un seek/pitch en pausa mueve la
+    // aguja o reescala el grid sin que ningun deck este sonando (patron VerticalWaveform/P40).
     const juce::uint64 themeRev = WaveformTheme::getRevision();
     if (deck1.isPlaying() || deck2.isPlaying()
         || std::abs(p1 - lastPos1) > 1e-4
         || std::abs(p2 - lastPos2) > 1e-4
+        || std::abs(pitch1 - lastPitch1) > 1e-4f
+        || std::abs(pitch2 - lastPitch2) > 1e-4f
+        || std::abs(bpm1 - lastBpm1) > 1e-3
+        || std::abs(bpm2 - lastBpm2) > 1e-3
         || lastLoop1.differsFrom(deck1)
         || lastLoop2.differsFrom(deck2)
         || lastSections1 != deck1.getSectionRevision() || lastSections2 != deck2.getSectionRevision()
@@ -408,6 +416,10 @@ void ScrollingWaveform::timerCallback()
     {
         lastPos1 = p1;
         lastPos2 = p2;
+        lastPitch1 = pitch1;
+        lastPitch2 = pitch2;
+        lastBpm1 = bpm1;
+        lastBpm2 = bpm2;
         lastSections1 = deck1.getSectionRevision();
         lastSections2 = deck2.getSectionRevision();
         lastPeaks1 = deck1.getPeaksLow().size();
@@ -448,7 +460,8 @@ void ScrollingWaveform::applyDragPosition(const juce::MouseEvent& e)
     if (dur <= 0.0)
         return;
 
-    const double delta = (double)(dragAnchorX - e.position.x) / (double)pixelsPerSecond;
+    const double effPps = static_cast<double>(pixelsPerSecond) * pitchTimeScaleFor(d.getPitchPercent());
+    const double delta = (double)(dragAnchorX - e.position.x) / effPps;
     const double clamped = juce::jlimit(0.0, dur, dragAnchorPos + delta);
     d.setPosition(clamped);
     sm.reset(clamped);
@@ -476,7 +489,8 @@ void ScrollingWaveform::mouseDown(const juce::MouseEvent& e)
         if (!d.hasSections())
             return;
         const float centerX = std::floor((float)getWidth() * 0.5f);
-        const double tapped = d.getPosition() + (double)(e.position.x - centerX) / (double)pixelsPerSecond;
+        const double effPps = static_cast<double>(pixelsPerSecond) * pitchTimeScaleFor(d.getPitchPercent());
+        const double tapped = d.getPosition() + (double)(e.position.x - centerX) / effPps;
         const int index = d.sectionIndexAt(tapped);
         if (index < 0)
             return;
@@ -523,7 +537,8 @@ void ScrollingWaveform::mouseUp(const juce::MouseEvent& e)
         return;
 
     const float centerX = std::floor((float)getWidth() * 0.5f);
-    const double tapped = d.getPosition() + (double)(e.position.x - centerX) / (double)pixelsPerSecond;
+    const double effPps = static_cast<double>(pixelsPerSecond) * pitchTimeScaleFor(d.getPitchPercent());
+    const double tapped = d.getPosition() + (double)(e.position.x - centerX) / effPps;
     const int index = d.sectionIndexAt(tapped);
     if (index < 0)
         return;
@@ -575,15 +590,18 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     const double beatInterval = 60.0 / bpm;
     const double firstBeatOffset = player.getFirstBeatOffset();
 
-    const double minVisibleTime = currentPos - (double)centerX / (double)pixelsPerSecond;
-    const double maxVisibleTime = currentPos + (double)(width - centerX) / (double)pixelsPerSecond;
+    const double timeScaleX = pitchTimeScaleFor(player.getPitchPercent());
+    const double effPps = static_cast<double>(pixelsPerSecond) * timeScaleX;
+
+    const double minVisibleTime = currentPos - (double)centerX / effPps;
+    const double maxVisibleTime = currentPos + (double)(width - centerX) / effPps;
     const int firstBeat = static_cast<int>(std::floor((minVisibleTime - firstBeatOffset) / beatInterval));
     const int lastBeat  = static_cast<int>(std::ceil((maxVisibleTime - firstBeatOffset) / beatInterval));
 
     for (const auto& section : player.getSections())
     {
-        const float left = juce::jmax(area.getX(), centerX + static_cast<float>((section.startSec - currentPos) * pixelsPerSecond));
-        const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * pixelsPerSecond));
+        const float left = juce::jmax(area.getX(), centerX + static_cast<float>((section.startSec - currentPos) * effPps));
+        const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * effPps));
         if (right <= left) continue;
         const bool active = currentPos >= section.startSec && currentPos < section.endSec;
         const auto colour = sectionColour(section.type);
@@ -608,7 +626,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     for (int b = firstBeat; b <= lastBeat; ++b)
     {
         const double beatTime = firstBeatOffset + (double)b * beatInterval;
-        const float x = centerX + (float)((beatTime - currentPos) * (double)pixelsPerSecond);
+        const float x = centerX + (float)((beatTime - currentPos) * effPps);
         if (x < area.getX() || x > area.getRight())
             continue;
 
@@ -642,7 +660,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
 
         juce::Graphics::ScopedSaveState clipScope(g);
         g.reduceClipRegion(area.toNearestInt());
-        g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
+        g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
         // JUCE multiplica drawImageTransformed por el alpha actual de Graphics;
         // restaurar 1.0 para que el tile no herede el 0.06 del eje central ni del beatgrid.
         g.setOpacity(1.0f);
@@ -654,9 +672,9 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
             if (tile == nullptr || !tile->image.isValid())
                 continue;
 
-            const float tileX = centerX + static_cast<float>(static_cast<double>(tIdx * kTileWidthPx) - scrollPx);
+            const float tileX = centerX + static_cast<float>((static_cast<double>(tIdx * kTileWidthPx) - scrollPx) * timeScaleX);
             g.drawImageTransformed(tile->image,
-                                   juce::AffineTransform::scale(1.0f / scale)
+                                   juce::AffineTransform::scale(static_cast<float>(timeScaleX) / scale, 1.0f / scale)
                                        .translated(tileX, area.getY()));
         }
     }
@@ -666,8 +684,8 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     if (loopLength > 0.0)
     {
         const double loopStart = player.getLoopStart();
-        const float xStart = centerX + (float)((loopStart - currentPos) * (double)pixelsPerSecond);
-        const float xEnd   = centerX + (float)((loopStart + loopLength - currentPos) * (double)pixelsPerSecond);
+        const float xStart = centerX + (float)((loopStart - currentPos) * effPps);
+        const float xEnd   = centerX + (float)((loopStart + loopLength - currentPos) * effPps);
 
         const float left  = juce::jmax(area.getX(), juce::jmin(xStart, xEnd));
         const float right = juce::jmin(area.getRight(), juce::jmax(xStart, xEnd));
@@ -698,7 +716,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
         constexpr float kVocalStep = 2.0f;
         for (float x = area.getX(); x < area.getRight(); x += kVocalStep)
         {
-            const double trackTime = currentPos + (double)(x - centerX) / (double)pixelsPerSecond;
+            const double trackTime = currentPos + (double)(x - centerX) / effPps;
             float v = 0.0f;
             if (trackTime >= 0.0 && trackTime <= totalDur)
             {
@@ -733,8 +751,8 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
     for (const auto& section : player.getSections())
     {
-        const float left = juce::jmax(minTextX, centerX + static_cast<float>((section.startSec - currentPos) * pixelsPerSecond));
-        const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * pixelsPerSecond));
+        const float left = juce::jmax(minTextX, centerX + static_cast<float>((section.startSec - currentPos) * effPps));
+        const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * effPps));
         if (right - left < 78.0f) continue;
         g.setColour(sectionColour(section.type));
         const float y = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 2.0f) : (area.getBottom() - 13.0f))
@@ -754,7 +772,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
             continue;
 
         const double beatTime = firstBeatOffset + (double)b * beatInterval;
-        const float x = centerX + (float)((beatTime - currentPos) * (double)pixelsPerSecond);
+        const float x = centerX + (float)((beatTime - currentPos) * effPps);
         if (x < minTextX || x > area.getRight() - 4.0f)
             continue;
         if (avoidPhaseHeader && deckIndex == 0 && x >= phaseLeft - 36.0f && x <= phaseRight)
@@ -771,7 +789,7 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     {
         if (badge.deck != deckIndex)
             continue;
-        const float x = centerX + (float)((badge.startSec - currentPos) * (double)pixelsPerSecond);
+        const float x = centerX + (float)((badge.startSec - currentPos) * effPps);
         if (x < area.getX() || x > area.getRight())
             continue;
         const float badgeY = area.getY() + 4.0f;
@@ -805,8 +823,11 @@ void ScrollingWaveform::drawCenterBeatStrip(juce::Graphics& g, juce::Rectangle<f
         const double beatInterval = 60.0 / bpm;
         const double firstBeatOffset = player.getFirstBeatOffset();
 
-        const double minVisibleTime = currentPos - (double)(centerX - stripArea.getX()) / (double)pixelsPerSecond;
-        const double maxVisibleTime = currentPos + (double)(stripArea.getRight() - centerX) / (double)pixelsPerSecond;
+        const double timeScaleX = pitchTimeScaleFor(player.getPitchPercent());
+        const double effPps = static_cast<double>(pixelsPerSecond) * timeScaleX;
+
+        const double minVisibleTime = currentPos - (double)(centerX - stripArea.getX()) / effPps;
+        const double maxVisibleTime = currentPos + (double)(stripArea.getRight() - centerX) / effPps;
         const int firstBeat = static_cast<int>(std::floor((minVisibleTime - firstBeatOffset) / beatInterval));
         const int lastBeat = static_cast<int>(std::ceil((maxVisibleTime - firstBeatOffset) / beatInterval));
 
@@ -818,7 +839,7 @@ void ScrollingWaveform::drawCenterBeatStrip(juce::Graphics& g, juce::Rectangle<f
         for (int b = firstBeat; b <= lastBeat; ++b)
         {
             const double beatTime = firstBeatOffset + (double)b * beatInterval;
-            const float x = centerX + static_cast<float>((beatTime - currentPos) * static_cast<double>(pixelsPerSecond));
+            const float x = centerX + static_cast<float>((beatTime - currentPos) * effPps);
             if (x < stripArea.getX() || x > stripArea.getRight())
                 continue;
 

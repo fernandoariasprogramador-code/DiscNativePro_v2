@@ -304,6 +304,7 @@ void OverviewWaveform::updateWaveform()
 void OverviewWaveform::paint(juce::Graphics& g)
 {
     PERF_SCOPE(PerfMetricId::OverviewWaveformPaint);
+    g.setOpacity(1.0f);
     auto bounds = getLocalBounds().toFloat();
     const float width = bounds.getWidth();
     const float height = bounds.getHeight();
@@ -410,7 +411,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
 
         uint64_t pSig = static_cast<uint64_t>(numPeaks);
         pSig = (pSig * 1315423911ULL) ^ reinterpret_cast<uintptr_t>(low.data());
-        pSig ^= static_cast<uint64_t>(deck.getCurrentFile().getFullPathName().hashCode64());
+        pSig ^= deck.getCurrentFileHash();
 
         uint64_t thSig = WaveformTheme::low(deckIdx).getARGB();
         thSig = (thSig * 16777619ULL) ^ WaveformTheme::mid(deckIdx).getARGB();
@@ -464,18 +465,32 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 float mVal = (idx0 < mid.size()) ? mid[idx0] : 0.0f;
                 float hVal = (idx0 < high.size()) ? high[idx0] : 0.0f;
                 float tVal = hasTotal ? total[idx0] : std::max({ lVal, mVal, hVal });
+                double sumL = lVal;
+                double sumM = mVal;
+                double sumH = hVal;
                 for (size_t k = idx0 + 1; k <= idx1; ++k)
                 {
-                    if (low[k] > lVal) lVal = low[k];
-                    if (k < mid.size() && mid[k] > mVal) mVal = mid[k];
-                    if (k < high.size() && high[k] > hVal) hVal = high[k];
+                    const float lk = low[k];
+                    const float mk = (k < mid.size()) ? mid[k] : 0.0f;
+                    const float hk = (k < high.size()) ? high[k] : 0.0f;
+                    if (lk > lVal) lVal = lk;
+                    if (mk > mVal) mVal = mk;
+                    if (hk > hVal) hVal = hk;
                     if (hasTotal && total[k] > tVal) tVal = total[k];
+                    sumL += lk;
+                    sumM += mk;
+                    sumH += hk;
                 }
                 if (!hasTotal)
                     tVal = std::max({ lVal, mVal, hVal });
 
                 if (tVal < kSilenceThreshold)
                     continue;
+
+                const double invCount = 1.0 / static_cast<double>(idx1 - idx0 + 1);
+                const float avgL = static_cast<float>(sumL * invCount);
+                const float avgM = static_cast<float>(sumM * invCount);
+                const float avgH = static_cast<float>(sumH * invCount);
 
                 const float fpx = static_cast<float>(px);
                 const float maxAxis = verticalMode ? halfWidth : halfHeight;
@@ -484,14 +499,14 @@ void OverviewWaveform::paint(juce::Graphics& g)
 
                 if (rgbBlended)
                 {
-                    const juce::Colour col = WaveformTheme::computeBlendedRgbColour(lVal, mVal, hVal);
-                    wg.setColour(col.withAlpha(0.94f));
+                    const juce::Colour col = WaveformTheme::computeOverviewBlendedRgbColour(avgL, avgM, avgH, tVal);
+                    wg.setColour(col.withAlpha(0.90f));
                     if (verticalMode)
                     {
                         wg.fillRect(halfWidth - envAmp, fpx, envAmp * 2.0f, 1.0f);
                         if (coreAmp >= 1.0f)
                         {
-                            wg.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                            wg.setColour(col.brighter(0.12f).withAlpha(0.95f));
                             wg.fillRect(halfWidth - coreAmp, fpx, coreAmp * 2.0f, 1.0f);
                         }
                     }
@@ -500,7 +515,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
                         wg.fillRect(fpx, halfHeight - envAmp, 1.0f, envAmp * 2.0f);
                         if (coreAmp >= 1.0f)
                         {
-                            wg.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                            wg.setColour(col.brighter(0.12f).withAlpha(0.95f));
                             wg.fillRect(fpx, halfHeight - coreAmp, 1.0f, coreAmp * 2.0f);
                         }
                     }

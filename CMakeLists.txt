@@ -252,6 +252,9 @@ target_sources(DiscNativePro
         src/ui/AiMixCellButton.h
         src/ui/LibraryComponent.h
         src/ui/LibraryComponent.cpp
+        src/ui/RecommendedTracksDialog.h
+        src/ui/RecommendedTracksDialog.cpp
+        src/services/AutomixRecommendedService.h
         src/ui/YouTubeLibraryView.h
         src/ui/YouTubeLibraryView.cpp
         src/ui/UsbLibraryView.h
@@ -655,12 +658,20 @@ if(DISCNATIVEPRO_BUILD_TESTS)
         src/audio/TrackStructureAnalyzer.cpp
         src/audio/SectionAnalyzer.cpp
         src/audio/KeyDetector.cpp
+        src/audio/AudioEngine.cpp
+        src/audio/AutomixTransitionEngine.cpp
         src/audio/AutomixTransitionPlan.cpp
+        src/audio/AudioRecorder.cpp
+        src/audio/BroadcastService.cpp
+        src/audio/SamplerBank.cpp
+        src/audio/MicChannel.cpp
         src/audio/DeckPlayer.cpp
         src/audio/DjMixer.cpp
         src/audio/DeckFxChain.cpp
         src/audio/MasterLimiter.cpp
         src/audio/StretchAdapter.cpp
+        src/services/FfmpegLocator.cpp
+        src/services/LanguageManager.cpp
         src/services/LibraryCacheManager.cpp
         src/services/PortableCacheManager.cpp
         src/services/PerfMonitor.h
@@ -669,6 +680,11 @@ if(DISCNATIVEPRO_BUILD_TESTS)
         src/services/SpleeterStemEngine.cpp
         src/services/StemSeparationService.h
         src/services/StemSeparationService.cpp
+        src/services/WaveformTheme.cpp
+        src/ui/BeatBarKeeper.cpp
+        src/ui/LucideIcons.cpp
+        src/ui/OverviewWaveform.cpp
+        src/ui/ScrollingWaveform.cpp
         third_party/kissfft/kiss_fft.c
         third_party/kissfft/kiss_fftr.c
     )
@@ -676,12 +692,15 @@ if(DISCNATIVEPRO_BUILD_TESTS)
     target_compile_definitions(autodj_test PRIVATE JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1 DISCNATIVEPRO_HEADLESS_TEST=1)
     target_link_libraries(autodj_test PRIVATE
         juce::juce_audio_basics
+        juce::juce_audio_devices
         juce::juce_audio_formats
         juce::juce_core
         juce::juce_dsp
         juce::juce_graphics
+        juce::juce_gui_basics
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags
+        mp3lame
     )
     if(WIN32)
         target_include_directories(autodj_test PRIVATE "${ORT_ROOT}/windows/include")

@@ -22,6 +22,14 @@ public:
 
     bool initialise();
     void shutdown();
+#if defined(DISCNATIVEPRO_HEADLESS_TEST)
+    void initialiseForHeadlessTest(juce::AudioIODevice* device)
+    {
+        isShuttingDown.store(false);
+        diskReaderThread.startThread(juce::Thread::Priority::normal);
+        audioDeviceAboutToStart(device);
+    }
+#endif
 
     // AudioIODeviceCallback interface
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
@@ -118,6 +126,7 @@ public:
     void setCrossfader(float val, bool fromAutomix = false);
     void setAutomixTransitionActive(bool active) { automixTransitionActive.store(active, std::memory_order_release); }
     void setAutomixSessionActive(bool active) { automixSessionActive.store(active, std::memory_order_release); }
+    bool isAutomixActive() const { return automixSessionActive.load(std::memory_order_acquire); }
     void resetAutomixManualXfOverride() { automixManualXfOverride.store(false, std::memory_order_release); }
     bool consumeAutomixManualXfOverride() { return automixManualXfOverride.exchange(false, std::memory_order_acq_rel); }
     void applyTempoBlend(float crossfaderVal);

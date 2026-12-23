@@ -60,6 +60,7 @@ public:
     // Beat phase (P3)
     double getFirstBeatOffset() const { return firstBeatOffsetSeconds.load(); }
     double getBeatPhase() const;
+    uint64_t getCurrentFileHash() const noexcept { return currentFilePathHash.load(std::memory_order_relaxed); }
 
     // Tempo / Pitch
     void setPitchPercent(float percent); // -10.0 to +10.0 por defecto
@@ -582,6 +583,8 @@ private:
     std::atomic<double> rateFactor { 1.0 };
 
     double origFileSampleRate { 44100.0 };
+    std::atomic<uint64_t> currentFilePathHash { 0 };
+    double effectiveStretcherLatencySeconds() const noexcept;
     PerfMetricId renderPerfMetric { PerfMetricId::Deck1Render };
     int stemLiveDeckBit { 0 };
     static std::atomic<int> nextStemDeckBit;

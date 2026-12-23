@@ -5,6 +5,7 @@
 #include <array>
 #include <unordered_map>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include <atomic>
 #include <memory>
@@ -45,6 +46,8 @@ public:
     size_t getCachedCount();
     // P26: todas las pistas indexadas (para el precálculo en lote de stems).
     std::vector<juce::File> getCachedTracks();
+    // Instantánea en memoria de entradas cacheadas sin leer archivos de audio ni disco.
+    std::vector<std::pair<juce::File, CachedTrackMetadata>> getCachedEntriesSnapshot();
     void clear();
 
 private:

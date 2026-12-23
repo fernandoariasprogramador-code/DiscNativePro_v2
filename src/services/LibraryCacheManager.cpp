@@ -113,6 +113,16 @@ std::vector<juce::File> LibraryCacheManager::getCachedTracks()
     return out;
 }
 
+std::vector<std::pair<juce::File, CachedTrackMetadata>> LibraryCacheManager::getCachedEntriesSnapshot()
+{
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    std::vector<std::pair<juce::File, CachedTrackMetadata>> out;
+    out.reserve(cache.size());
+    for (const auto& kv : cache)
+        out.emplace_back(juce::File(kv.first), kv.second);
+    return out;
+}
+
 void LibraryCacheManager::clear()
 {
     {

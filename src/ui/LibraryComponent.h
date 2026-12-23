@@ -11,6 +11,7 @@
 #include "../services/LanguageManager.h"
 #include <vector>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -46,6 +47,9 @@ struct TrackItem
     double mixOutFullSeconds { 0.0 };
     std::vector<NoMixZone> noMixZones;
     std::vector<float> energyProfile;
+    juce::uint64 queueEntryId { 0 };
+    bool alreadyPlayed { false };
+    bool pendingInitialAnalysisReeval { false };
 };
 
 class LibraryComponent : public juce::Component,
@@ -106,11 +110,22 @@ public:
     void unsyncFolder(const juce::String& folderPath);
 
     // Automix queue management
+    enum class AutomixQueueChangeReason
+    {
+        Added,
+        Removed,
+        ManualReordered
+    };
     void addToAutomixQueue(const std::vector<TrackItem>& tracks);
     void clearAutomixQueue();
     void setAutomixQueue(const std::vector<TrackItem>& tracks);
+    void syncAutomixQueueSilently(std::vector<TrackItem> syncedQueue,
+                                  int playingIndex,
+                                  int nextIndex,
+                                  const juce::String& statusMsg = {});
     void setAutomixRunning(bool running);
     void setAutomixPlayingIndex(int index);
+    void setAutomixNextIndex(int index);
     void deleteTrackFromAutomixQueue(int index);
     void reorderAutomixQueue(int fromIndex, int toIndex);
     void handleAutomixDropTracks(const juce::String& description);
@@ -145,6 +160,7 @@ public:
     void handleBrowseClick();
     void loadSelectedTrack(int deckIndex);
     juce::File getSelectedTrackFile() const;
+    std::optional<TrackItem> getSelectedTrackItemForRecommendation() const;
     bool isFocusOnFolders() const { return isBrowsingFolders; }
 
     enum class LibraryMode { Local, USB, YouTube, AIMatch, SoundCloud };
@@ -162,8 +178,10 @@ public:
     std::function<void(const std::vector<TrackItem>&)> onStartAutomix;
     std::function<void()> onStopAutomix;
     std::function<void()> onSmartAutomix;
+    std::function<void()> onRecommendedAutomix;
     std::function<void(const std::vector<TrackItem>& analyzedTracks, bool useAI)> onAutomixTracksReady;
-    std::function<void(const std::vector<TrackItem>&)> onAutomixQueueChanged;
+    std::function<void(const std::vector<TrackItem>&, AutomixQueueChangeReason)> onAutomixQueueChanged;
+    std::function<void(const juce::File&)> onAutomixPendingAnalysisUpdated;
     std::function<void(int targetTab)> onOpenSettings;
 
 private:
@@ -273,6 +291,7 @@ private:
     DjButton automixHeader;
     DjButton startAutomixBtn;
     DjButton smartAutomixBtn;
+    DjButton recommendedAutomixBtn;
     DjButton clearQueueBtn;
     DjButton automixCancelGateBtn;
     juce::Label queueTitle;
@@ -300,6 +319,8 @@ private:
     int automixGateDone { 0 };
     int automixGateTotal { 0 };
     int automixPlayingIndex { -1 };
+    int automixNextIndex { -1 };
+    juce::uint64 nextAutomixQueueEntryId { 1 };
 
     // El panel Automix se muestra en Local, USB y YouTube.
     bool automixPanelVisible() const

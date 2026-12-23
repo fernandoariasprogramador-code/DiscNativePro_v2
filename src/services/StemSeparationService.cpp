@@ -3,6 +3,13 @@
 #include <juce_events/juce_events.h>
 #include <array>
 
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 std::atomic<int> StemSeparationService::modelAvailable { 0 };
 std::atomic<bool> StemSeparationService::audioPlaybackActive { false };
 
@@ -321,6 +328,9 @@ void StemSeparationService::shutdown()
 
 void StemSeparationService::run()
 {
+   #if JUCE_WINDOWS
+    ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+   #endif
     double lastJobDoneMs = juce::Time::getMillisecondCounterHiRes();
 
     while (!threadShouldExit())
@@ -430,9 +440,9 @@ bool StemSeparationService::runJob(RamJobRequest req)
 
     const int hw = (int) std::thread::hardware_concurrency();
     const int desiredThreads = isAudioPlaybackActive()
-        ? std::clamp(hw > 0 ? hw / 2 : 3, 3, 4)
+        ? std::clamp(hw > 0 ? hw / 4 : 2, 2, 3)
         : std::clamp(hw > 0 ? hw / 2 : 4, 4, 6);
-    if (!engine->isInitialised() || engine->getThreadCount() > desiredThreads)
+    if (!engine->isInitialised() || engine->getThreadCount() != desiredThreads)
     {
         juce::String initErr;
         if (!engine->init(SpleeterStemEngine::Variant::Auto, &initErr, desiredThreads))
@@ -473,7 +483,10 @@ bool StemSeparationService::runJob(RamJobRequest req)
                                      + " · " + juce::String(doneCount) + "/" + juce::String(totalSplits)
                                      + (xRt > 0.0 ? (" (" + juce::String(xRt, 1) + "x)") : juce::String());
             }
-        });
+        },
+        false,
+        nullptr,
+        []() -> bool { return isAudioPlaybackActive(); });
 
     {
         std::lock_guard<std::mutex> tlk(telemetryMutex);

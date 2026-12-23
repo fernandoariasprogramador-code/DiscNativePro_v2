@@ -4,13 +4,18 @@
 #include "SettingsModalComponent.h"
 #include "PerfMonitorComponent.h"
 #include "GridEditorComponent.h"
+#include "RecommendedTracksDialog.h"
 #include "WelcomeModalComponent.h"
 #include "CoverArtGenerator.h"
 #include "../services/LanguageManager.h"
+#include "../services/WaveformTheme.h"
 #include "../services/AIService.h"
+#include "../services/AutomixRecommendedService.h"
 #include "../services/LibraryCacheManager.h"
 #include "../services/PortableCacheManager.h"
+#include "../services/UsbDriveScanner.h"
 #include "../services/YouTubeService.h"
+#include "../services/YouTubeAudioDownloader.h"
 #include "../services/PlaylistStore.h"
 #include "../services/StemSeparationService.h"
 #include "QrCodeDjNotificationComponent.h"
@@ -259,15 +264,13 @@ MainComponent::MainComponent()
         onAutomixTransitionDone(newActiveDeckIdx);
     };
     automixEngine->onManualCrossfaderOverride = [this]() {
-        automixActive = false;
-        automixCurrentIndex = -1;
-        automixPlaylist.clear();
-        automixRecipes.clear();
-        library.setAutomixRunning(false);
-        library.setAutomixPlayingIndex(-1);
-        library.setQueueMessage(LanguageManager::trUtf8(
-            "Control manual del crossfader activo",
-            "Manual crossfader control active"));
+        // Ceder el control de ese fade puntual sin apagar la sesión global de Automix ni vaciar la cola
+        if (automixActive)
+        {
+            library.setQueueMessage(LanguageManager::trUtf8(
+                "Crossfader manual (Automix sigue activo)",
+                "Manual crossfader (Automix remains active)"));
+        }
     };
     tooltipWindow = std::make_unique<juce::TooltipWindow>(this, 700);
     // Inicialización pesada diferida a un tick del message loop: la ventana ya
@@ -421,10 +424,14 @@ MainComponent::MainComponent()
     deck1.onFileLoaded = [this](const juce::File& file, double detectedBpm) {
         library.updateTrackBpm(file, detectedBpm);
         library.updateTrackKey(file, deck1.getTrackKey());
+        if (automixActive && !suppressAutomixLoadHook)
+            handleManualDeckLoaded(0, file);
     };
     deck2.onFileLoaded = [this](const juce::File& file, double detectedBpm) {
         library.updateTrackBpm(file, detectedBpm);
         library.updateTrackKey(file, deck2.getTrackKey());
+        if (automixActive && !suppressAutomixLoadHook)
+            handleManualDeckLoaded(1, file);
     };
 
     // P16: editor de beat grid por deck
@@ -487,51 +494,23 @@ MainComponent::MainComponent()
         startAutomix(tracks);
     };
     library.onStopAutomix = [this]() {
-        stopAutomix();
+        stopAutomix(false);
     };
     library.onSmartAutomix = [this]() {
         startSmartAutomix();
     };
+    library.onRecommendedAutomix = [this]() {
+        openRecommendedTracksDialog();
+    };
     library.onAutomixTracksReady = [this](const std::vector<TrackItem>& analyzedTracks, bool useAI) {
         startSmartAutomixFromBatch(analyzedTracks, useAI);
     };
-    library.onAutomixQueueChanged = [this](const std::vector<TrackItem>& newQueue) {
-        if (!automixActive)
-            return;
-        automixPlaylist = newQueue;
-        if (automixPlaylist.empty())
-        {
-            stopAutomix();
-            return;
-        }
-        const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
-        const int searchStart = automixCurrentIndex + 1;
-        automixRecipes.clear();
-
-        if (searchStart >= 0 && searchStart < static_cast<int>(automixPlaylist.size()))
-        {
-            const auto& freePlayer = audioEngine.getDeck(freeDeck);
-            // Si ya está precargada la misma pista válida en el plato libre, no recargarla en caliente.
-            if (automixPreloadedIndex >= searchStart
-                && automixPreloadedIndex < static_cast<int>(automixPlaylist.size())
-                && freePlayer.isLoaded()
-                && freePlayer.getCurrentFile() == automixPlaylist[static_cast<size_t>(automixPreloadedIndex)].file)
-            {
-                return;
-            }
-
-            int loadedIdx = -1;
-            if (loadNextValidAutomixTrack(searchStart, freeDeck, loadedIdx))
-            {
-                automixPreloadedIndex = loadedIdx;
-                if (automixEngine != nullptr)
-                    automixEngine->startMonitoring(automixActiveDeck, freeDeck);
-            }
-            else
-            {
-                automixPreloadedIndex = -1;
-            }
-        }
+    library.onAutomixQueueChanged = [this](const std::vector<TrackItem>& newQueue,
+                                           LibraryComponent::AutomixQueueChangeReason reason) {
+        handleAutomixQueueChanged(newQueue, reason);
+    };
+    library.onAutomixPendingAnalysisUpdated = [this](const juce::File& file) {
+        handleAutomixPendingAnalysisUpdated(file);
     };
     library.onOpenSettings = [this](int targetTab) {
         openSettings(targetTab);
@@ -669,6 +648,11 @@ MainComponent::~MainComponent()
         delete perfMonitorWindow.getComponent();
         perfMonitorWindow = nullptr;
     }
+    if (recommendedWindow != nullptr)
+    {
+        delete recommendedWindow.getComponent();
+        recommendedWindow = nullptr;
+    }
     QrCodeDjService::getInstance().setListener(nullptr);
     QrCodeDjService::getInstance().stop();
     if (automixEngine != nullptr)
@@ -765,24 +749,6 @@ void MainComponent::handleQrCodeDjEvent(const QrCodeDjService::Event& ev)
         }
 
         library.addToAutomixQueue({ item });
-
-        // addToAutomixQueue no dispara onAutomixQueueChanged: se replica el
-        // preload del deck libre para que la cola siga viva si AutoMix corre.
-        if (automixActive)
-        {
-            automixPlaylist = library.getAutomixQueue();
-            const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
-            const int nextIndex = automixCurrentIndex + 1;
-            if (nextIndex >= 0 && nextIndex < (int)automixPlaylist.size())
-            {
-                if (freeDeck == 0)
-                    deck1.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file,
-                                        DeckComponent::LoadOrigin::Automix);
-                else
-                    deck2.loadAudioFile(automixPlaylist[static_cast<size_t>(nextIndex)].file,
-                                        DeckComponent::LoadOrigin::Automix);
-            }
-        }
     }
 
     QrCodeDjService::getInstance().notifyIntegrationDone(ev.requestId, ok, error);
@@ -949,12 +915,58 @@ void MainComponent::timerCallback()
 
     automixEngine->update();
 
-    // Si solo quedaba 1 pista válida en reproducción (sin entrante precargada) y ya terminó, cerrar Automix limpio.
+    // Si solo quedaba 1 pista sonando y alcanzó su fin natural, limpiar saliente en IA y dejar Automix armado en espera.
+    const auto& activeDeckPlayer = audioEngine.getDeck(automixActiveDeck);
+    const double activeDur = activeDeckPlayer.getLengthInSeconds();
+    const bool soloTrackReachedEnd = activeDeckPlayer.isLoaded()
+                                     && !activeDeckPlayer.isPlaying()
+                                     && activeDur > 0.0
+                                     && activeDeckPlayer.getPosition() >= activeDur - 0.15;
     if (automixPreloadedIndex < 0
-        && !automixEngine->isActive()
-        && !audioEngine.getDeck(automixActiveDeck).isPlaying())
+        && !automixEngine->isTransitioning()
+        && soloTrackReachedEnd
+        && (automixOnAirEntryId != 0 || automixCurrentIndex >= 0 || !automixEngine->isStandby()))
     {
-        stopAutomix();
+        if (automixAiMode && !automixPlaylist.empty())
+        {
+            const auto outFile = activeDeckPlayer.getCurrentFile();
+            std::vector<AutomixQueueLogic::AutomixQueueNode> nodes;
+            nodes.reserve(automixPlaylist.size());
+            for (size_t i = 0; i < automixPlaylist.size(); ++i)
+            {
+                AutomixQueueLogic::AutomixQueueNode n;
+                n.queueEntryId = automixPlaylist[i].queueEntryId;
+                n.originalIndex = i;
+                n.file = automixPlaylist[i].file;
+                nodes.push_back(std::move(n));
+            }
+            if (AutomixQueueLogic::removeOutgoingPlayedEntry(nodes, automixOnAirEntryId, outFile))
+            {
+                std::vector<TrackItem> kept;
+                std::vector<AutomixTransitionRecipe> keptRecs;
+                kept.reserve(nodes.size());
+                keptRecs.reserve(nodes.size());
+                for (const auto& n : nodes)
+                {
+                    kept.push_back(automixPlaylist[n.originalIndex]);
+                    if (n.originalIndex < automixRecipes.size())
+                        keptRecs.push_back(automixRecipes[n.originalIndex]);
+                }
+                automixPlaylist = std::move(kept);
+                automixRecipes = std::move(keptRecs);
+            }
+        }
+
+        automixOnAirEntryId = 0;
+        automixCurrentIndex = -1;
+        automixPreloadedIndex = -1;
+        automixNextEntryId = 0;
+        automixEngine->setArmedStandby(automixActiveDeck);
+
+        const juce::String standbyMsg = automixPlaylist.empty()
+            ? LanguageManager::trUtf8("AutoMix: en espera (agrega pistas)", "AutoMix: armed (add tracks)")
+            : (automixAiMode ? automixAiReadyMessage(automixPlaylist.size()) : juce::String());
+        library.syncAutomixQueueSilently(automixPlaylist, -1, -1, standbyMsg);
     }
 }
 
@@ -1242,7 +1254,9 @@ bool MainComponent::loadNextValidAutomixTrack(int startIdx, int targetDeckIdx, i
             continue;
         }
 
+        suppressAutomixLoadHook = true;
         targetComp.loadAudioFile(candidate.file, DeckComponent::LoadOrigin::Automix);
+        suppressAutomixLoadHook = false;
         if (targetPlayer.isLoaded() && !targetComp.isVideoModeActive())
         {
             outLoadedIdx = idx;
@@ -1255,7 +1269,8 @@ bool MainComponent::loadNextValidAutomixTrack(int startIdx, int targetDeckIdx, i
 }
 
 void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
-                                 const std::vector<AutomixTransitionRecipe>& recipes)
+                                 const std::vector<AutomixTransitionRecipe>& recipes,
+                                 bool aiMode)
 {
     if (tracks.empty())
         return;
@@ -1265,14 +1280,51 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
 
     automixPlaylist = tracks;
     automixRecipes = recipes;
+    automixRecipes.resize(automixPlaylist.size());
     automixPreloadedIndex = -1;
+    automixCurrentIndex = -1;
+    automixOnAirEntryId = 0;
+    automixNextEntryId = 0;
     automixActive = true;
+    automixAiMode = aiMode;
 
     // Regla 4: desactivar Tempo Blend para nunca alterar la velocidad de la pista saliente A
     audioEngine.setTempoBlend(false);
 
     const bool d1AudioPlaying = audioEngine.getDeck(0).isLoaded() && audioEngine.getDeck(0).isPlaying();
     const bool d2AudioPlaying = audioEngine.getDeck(1).isLoaded() && audioEngine.getDeck(1).isPlaying();
+
+    // En Automix IA, limpiar entradas ya marcadas alreadyPlayed antes de ON AIR sin tocar Deck 1 / Deck 2.
+    if (automixAiMode)
+    {
+        const juce::File d1File = audioEngine.getDeck(0).isLoaded() ? audioEngine.getDeck(0).getCurrentFile() : juce::File();
+        const juce::File d2File = audioEngine.getDeck(1).isLoaded() ? audioEngine.getDeck(1).getCurrentFile() : juce::File();
+        std::vector<AutomixQueueLogic::AutomixQueueNode> nodes;
+        nodes.reserve(automixPlaylist.size());
+        for (size_t i = 0; i < automixPlaylist.size(); ++i)
+        {
+            AutomixQueueLogic::AutomixQueueNode n;
+            n.queueEntryId = automixPlaylist[i].queueEntryId;
+            n.originalIndex = i;
+            n.file = automixPlaylist[i].file;
+            n.alreadyPlayed = automixPlaylist[i].alreadyPlayed;
+            nodes.push_back(std::move(n));
+        }
+        if (AutomixQueueLogic::purgePlayedBeforeOnAir(nodes, 0, 0, d1File, d2File) > 0)
+        {
+            std::vector<TrackItem> kept;
+            std::vector<AutomixTransitionRecipe> keptRecs;
+            kept.reserve(nodes.size());
+            keptRecs.reserve(nodes.size());
+            for (const auto& n : nodes)
+            {
+                kept.push_back(automixPlaylist[n.originalIndex]);
+                keptRecs.push_back(automixRecipes[n.originalIndex]);
+            }
+            automixPlaylist = std::move(kept);
+            automixRecipes = std::move(keptRecs);
+        }
+    }
 
     auto recipeAt = [&](int idx) -> AutomixTransitionRecipe {
         if (idx >= 0 && idx < static_cast<int>(automixRecipes.size()))
@@ -1296,7 +1348,7 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
         int loadedIdx = -1;
         if (!loadNextValidAutomixTrack(0, otherDeck, loadedIdx))
         {
-            stopAutomix();
+            stopAutomix(false);
             library.setQueueMessage(LanguageManager::trUtf8(
                 "No hay pistas válidas para iniciar Automix",
                 "No valid tracks to start Automix"));
@@ -1305,8 +1357,13 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
 
         automixActiveDeck = playingDeck;
         automixCurrentIndex = -1;
+        automixOnAirEntryId = 0;
         automixPreloadedIndex = loadedIdx;
-        library.setAutomixPlayingIndex(-1);
+        automixNextEntryId = (loadedIdx >= 0 && loadedIdx < static_cast<int>(automixPlaylist.size()))
+                                 ? automixPlaylist[static_cast<size_t>(loadedIdx)].queueEntryId
+                                 : 0;
+        library.syncAutomixQueueSilently(automixPlaylist, -1, automixPreloadedIndex,
+                                         automixAiMode ? automixAiReadyMessage(automixPlaylist.size()) : juce::String());
 
         if (automixEngine != nullptr)
             automixEngine->startMonitoring(playingDeck, otherDeck, recipeAt(loadedIdx));
@@ -1316,7 +1373,7 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
         int firstIdx = -1;
         if (!loadNextValidAutomixTrack(0, 0, firstIdx))
         {
-            stopAutomix();
+            stopAutomix(false);
             library.setQueueMessage(LanguageManager::trUtf8(
                 "No hay pistas válidas para iniciar Automix",
                 "No valid tracks to start Automix"));
@@ -1325,6 +1382,9 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
 
         automixActiveDeck = 0;
         automixCurrentIndex = firstIdx;
+        automixOnAirEntryId = (firstIdx >= 0 && firstIdx < static_cast<int>(automixPlaylist.size()))
+                                  ? automixPlaylist[static_cast<size_t>(firstIdx)].queueEntryId
+                                  : 0;
         audioEngine.getDeck(0).play();
         audioEngine.setCrossfader(-1.0f);
 
@@ -1332,29 +1392,42 @@ void MainComponent::startAutomix(const std::vector<TrackItem>& tracks,
         if (loadNextValidAutomixTrack(firstIdx + 1, 1, secondIdx))
         {
             automixPreloadedIndex = secondIdx;
+            automixNextEntryId = (secondIdx >= 0 && secondIdx < static_cast<int>(automixPlaylist.size()))
+                                     ? automixPlaylist[static_cast<size_t>(secondIdx)].queueEntryId
+                                     : 0;
             if (automixEngine != nullptr)
                 automixEngine->startMonitoring(0, 1, recipeAt(secondIdx));
         }
+        else if (automixEngine != nullptr)
+        {
+            automixEngine->setArmedStandby(0);
+        }
 
-        library.setAutomixPlayingIndex(firstIdx);
+        library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex,
+                                         automixAiMode ? automixAiReadyMessage(automixPlaylist.size()) : juce::String());
     }
 
     library.setAutomixRunning(true);
 }
 
-void MainComponent::stopAutomix()
+void MainComponent::stopAutomix(bool clearQueue)
 {
     if (automixEngine != nullptr)
         automixEngine->stop();
     automixActive = false;
+    automixAiMode = false;
     automixCurrentIndex = -1;
     automixPreloadedIndex = -1;
+    automixOnAirEntryId = 0;
+    automixNextEntryId = 0;
     automixPlaylist.clear();
     automixRecipes.clear();
 
     library.setAutomixRunning(false);
     library.setAutomixPlayingIndex(-1);
-    library.clearAutomixQueue();
+    library.setAutomixNextIndex(-1);
+    if (clearQueue)
+        library.clearAutomixQueue();
 }
 
 int MainComponent::resolveIdleDeckIndex()
@@ -1474,8 +1547,11 @@ void MainComponent::triggerAiMixNow()
     automixPlaylist.clear();
     automixRecipes.clear();
     automixActive = true;
+    automixAiMode = false;
     automixActiveDeck = outIdx;
     automixCurrentIndex = -1;
+    automixOnAirEntryId = 0;
+    automixNextEntryId = 0;
     automixEngine->startMonitoring(outIdx, inIdx, rec);
     automixEngine->triggerMixNow();
     library.setAutomixRunning(true);
@@ -1662,11 +1738,19 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
     {
         library.setAutomixQueue(orderedTracks);
         library.updateAutomixPanelWidgets();
-        library.setQueueMessage(
-            LanguageManager::trUtf8("AutoMix: ", "AutoMix: ")
-            + juce::String((int) orderedTracks.size())
-            + LanguageManager::trUtf8(" pistas ordenadas", " tracks ordered"));
-        startAutomix(orderedTracks);
+        const auto& synced = library.getAutomixQueue();
+        if (useAI)
+        {
+            library.setQueueMessage(automixAiReadyMessage(synced.size()));
+        }
+        else
+        {
+            library.setQueueMessage(
+                LanguageManager::trUtf8("AutoMix: ", "AutoMix: ")
+                + juce::String((int) synced.size())
+                + LanguageManager::trUtf8(" pistas ordenadas", " tracks ordered"));
+        }
+        startAutomix(synced, {}, useAI);
         return;
     }
 
@@ -1788,12 +1872,437 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
 
         safeThis->library.setAutomixQueue(matched);
         safeThis->library.updateAutomixPanelWidgets();
-        safeThis->library.setQueueMessage(
-            LanguageManager::trUtf8("AutoMix IA: ", "Smart AutoMix: ")
-            + juce::String((int) matched.size())
-            + LanguageManager::trUtf8(" pistas listas", " tracks ready"));
-        safeThis->startAutomix(matched, matchedRecipes);
+        const auto& synced = safeThis->library.getAutomixQueue();
+        safeThis->library.setQueueMessage(safeThis->automixAiReadyMessage(synced.size()));
+        safeThis->startAutomix(synced, matchedRecipes, true);
     });
+}
+
+juce::String MainComponent::automixAiReadyMessage(size_t count) const
+{
+    return LanguageManager::trUtf8("AutoMix IA: ", "Smart AutoMix: ")
+         + juce::String((int) count)
+         + LanguageManager::trUtf8(" pistas listas", " tracks ready");
+}
+
+AutomixQueueLogic::AutomixQueueDeckState MainComponent::buildAutomixQueueDeckState()
+{
+    AutomixQueueLogic::AutomixQueueDeckState state;
+    state.onAirEntryId = automixOnAirEntryId;
+    state.nextEntryId = automixNextEntryId;
+
+    const int onAirDeckIdx = (automixActiveDeck == 1) ? 1 : 0;
+    const int nextDeckIdx = (onAirDeckIdx == 0) ? 1 : 0;
+    const auto& onAirPlayer = audioEngine.getDeck(onAirDeckIdx);
+    const auto& nextPlayer = audioEngine.getDeck(nextDeckIdx);
+    const auto& onAirComp = (onAirDeckIdx == 0) ? deck1 : deck2;
+    const auto& nextComp = (nextDeckIdx == 0) ? deck1 : deck2;
+
+    if (onAirPlayer.isLoaded())
+    {
+        state.onAirDeckFile = onAirPlayer.getCurrentFile();
+        state.hasOnAirSeed = true;
+        state.onAirSeed.title = onAirComp.getTrackTitle();
+        state.onAirSeed.artist = onAirComp.getTrackArtist();
+        state.onAirSeed.bpm = (onAirPlayer.getOriginalBpm() >= 20.0) ? onAirPlayer.getOriginalBpm() : onAirPlayer.getBpm();
+        state.onAirSeed.key = onAirComp.getTrackKey();
+        state.onAirSeed.folder = state.onAirDeckFile.getParentDirectory().getFileName();
+    }
+
+    if (nextPlayer.isLoaded())
+    {
+        state.nextDeckFile = nextPlayer.getCurrentFile();
+        state.hasNextSeed = true;
+        state.nextSeed.title = nextComp.getTrackTitle();
+        state.nextSeed.artist = nextComp.getTrackArtist();
+        state.nextSeed.bpm = (nextPlayer.getOriginalBpm() >= 20.0) ? nextPlayer.getOriginalBpm() : nextPlayer.getBpm();
+        state.nextSeed.key = nextComp.getTrackKey();
+        state.nextSeed.folder = state.nextDeckFile.getParentDirectory().getFileName();
+    }
+
+    return state;
+}
+
+void MainComponent::reorderPendingForAutomixAi(bool allowPreloadFreeDeckIfEmpty)
+{
+    if (!automixActive || !automixAiMode || automixPlaylist.empty())
+        return;
+
+    automixRecipes.resize(automixPlaylist.size());
+    std::vector<AutomixQueueLogic::AutomixQueueNode> nodes;
+    nodes.reserve(automixPlaylist.size());
+
+    for (size_t i = 0; i < automixPlaylist.size(); ++i)
+    {
+        const auto& item = automixPlaylist[i];
+        AutomixQueueLogic::AutomixQueueNode n;
+        n.queueEntryId = item.queueEntryId;
+        n.originalIndex = i;
+        n.file = item.file;
+        n.title = item.title;
+        n.artist = item.artist;
+        n.bpm = item.bpm;
+        n.key = item.key;
+        n.folder = item.folder;
+        n.duration = item.duration;
+        n.rating = item.rating;
+        n.introType = (item.analysisVersion > 0) ? item.introType : juce::String();
+        n.mixInSeconds = item.mixInSeconds;
+        n.mixOutSeconds = item.mixOutSeconds;
+        n.alreadyPlayed = item.alreadyPlayed;
+        n.pendingInitialAnalysisReeval = item.pendingInitialAnalysisReeval;
+        n.recipe = automixRecipes[i];
+
+        if (!item.energyProfile.empty())
+        {
+            double sum = 0.0;
+            for (float e : item.energyProfile)
+                sum += e;
+            n.meanEnergy = static_cast<float>(sum / static_cast<double>(item.energyProfile.size()));
+        }
+        nodes.push_back(std::move(n));
+    }
+
+    const auto state = buildAutomixQueueDeckState();
+    const double pitchRangePct = static_cast<double>(audioEngine.getPitchRange());
+    auto aiChainSorter = [](const AutomixQueueLogic::AutomixQueueSeed& seed,
+                            const std::vector<AutomixQueueLogic::AutomixQueueNode>& pendingNodes,
+                            double rangePct) -> std::vector<size_t> {
+        CurrentTrackContext seedCtx;
+        seedCtx.title = seed.title;
+        seedCtx.artist = seed.artist;
+        seedCtx.bpm = seed.bpm;
+        seedCtx.key = seed.key;
+        seedCtx.folder = seed.folder;
+        seedCtx.scope = AISearchScope::LocalLibrary;
+        seedCtx.energyIntent = AIService::getSessionEnergyIntent();
+
+        std::vector<CandidateTrackInfo> candidates;
+        candidates.reserve(pendingNodes.size());
+        for (size_t i = 0; i < pendingNodes.size(); ++i)
+        {
+            const auto& pn = pendingNodes[i];
+            CandidateTrackInfo c;
+            c.index = static_cast<int>(i + 1);
+            c.title = pn.title;
+            c.artist = pn.artist;
+            c.bpm = pn.bpm;
+            c.key = pn.key;
+            c.folder = pn.folder;
+            c.duration = pn.duration;
+            c.file = pn.file;
+            c.rating = pn.rating;
+            c.introType = pn.introType;
+            c.mixInSeconds = pn.mixInSeconds;
+            c.mixOutSeconds = pn.mixOutSeconds;
+            c.meanEnergy = pn.meanEnergy;
+            candidates.push_back(std::move(c));
+        }
+
+        const auto ordered = AIService::orderCandidatesChain(seedCtx, candidates, false, rangePct);
+        std::vector<size_t> outIndices;
+        outIndices.reserve(ordered.size());
+        for (const auto& sc : ordered)
+        {
+            if (sc.originalIndex >= 0 && static_cast<size_t>(sc.originalIndex) < pendingNodes.size())
+                outIndices.push_back(static_cast<size_t>(sc.originalIndex));
+        }
+        return outIndices;
+    };
+
+    const auto outcome = AutomixQueueLogic::reorderPendingInAutomixAiMode(
+        nodes, state, aiChainSorter, pitchRangePct);
+
+    std::vector<TrackItem> newQueue;
+    std::vector<AutomixTransitionRecipe> newRecipes;
+    newQueue.reserve(nodes.size());
+    newRecipes.reserve(nodes.size());
+    for (const auto& n : nodes)
+    {
+        newQueue.push_back(automixPlaylist[n.originalIndex]);
+        newRecipes.push_back(n.recipe);
+    }
+
+    automixPlaylist = std::move(newQueue);
+    automixRecipes = std::move(newRecipes);
+    automixCurrentIndex = outcome.onAirIndex;
+    automixPreloadedIndex = outcome.nextIndex;
+    automixOnAirEntryId = (outcome.onAirIndex >= 0 && outcome.onAirIndex < static_cast<int>(automixPlaylist.size()))
+                              ? automixPlaylist[static_cast<size_t>(outcome.onAirIndex)].queueEntryId
+                              : 0;
+    automixNextEntryId = (outcome.nextIndex >= 0 && outcome.nextIndex < static_cast<int>(automixPlaylist.size()))
+                             ? automixPlaylist[static_cast<size_t>(outcome.nextIndex)].queueEntryId
+                             : 0;
+
+    library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex,
+                                     automixAiReadyMessage(automixPlaylist.size()));
+
+    // Prohibido interrumpir platos: solo precargar o iniciar en standby si NO hay NEXT cargado ni transición activa
+    const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+    const auto& activePlayer = audioEngine.getDeck(automixActiveDeck);
+    const auto& freePlayer = audioEngine.getDeck(freeDeck);
+    const bool transitionRunning = (automixEngine != nullptr && automixEngine->isTransitioning());
+    if (allowPreloadFreeDeckIfEmpty && !transitionRunning)
+    {
+        if (!activePlayer.isLoaded() && !freePlayer.isLoaded())
+        {
+            int firstIdx = -1;
+            if (loadNextValidAutomixTrack(0, automixActiveDeck, firstIdx))
+            {
+                automixCurrentIndex = firstIdx;
+                automixOnAirEntryId = automixPlaylist[static_cast<size_t>(firstIdx)].queueEntryId;
+                audioEngine.getDeck(automixActiveDeck).play();
+                audioEngine.setCrossfader((automixActiveDeck == 0) ? -1.0f : 1.0f);
+
+                int secondIdx = -1;
+                if (loadNextValidAutomixTrack(firstIdx + 1, freeDeck, secondIdx))
+                {
+                    automixPreloadedIndex = secondIdx;
+                    automixNextEntryId = automixPlaylist[static_cast<size_t>(secondIdx)].queueEntryId;
+                    AutomixTransitionRecipe rec;
+                    if (secondIdx < static_cast<int>(automixRecipes.size()))
+                        rec = automixRecipes[static_cast<size_t>(secondIdx)];
+                    if (automixEngine != nullptr)
+                        automixEngine->startMonitoring(automixActiveDeck, freeDeck, rec);
+                }
+                else if (automixEngine != nullptr)
+                {
+                    automixEngine->setArmedStandby(automixActiveDeck);
+                }
+                library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex,
+                                                 automixAiReadyMessage(automixPlaylist.size()));
+            }
+        }
+        else if (automixPreloadedIndex < 0
+                 && automixNextEntryId == 0
+                 && !freePlayer.isLoaded())
+        {
+            const int searchStart = (automixCurrentIndex >= 0) ? (automixCurrentIndex + 1) : 0;
+            int loadedIdx = -1;
+            if (loadNextValidAutomixTrack(searchStart, freeDeck, loadedIdx))
+            {
+                automixPreloadedIndex = loadedIdx;
+                automixNextEntryId = automixPlaylist[static_cast<size_t>(loadedIdx)].queueEntryId;
+                library.setAutomixNextIndex(automixPreloadedIndex);
+                AutomixTransitionRecipe rec;
+                if (loadedIdx < static_cast<int>(automixRecipes.size()))
+                    rec = automixRecipes[static_cast<size_t>(loadedIdx)];
+                if (automixEngine != nullptr)
+                    automixEngine->startMonitoring(automixActiveDeck, freeDeck, rec);
+            }
+        }
+    }
+}
+
+void MainComponent::handleAutomixQueueChanged(const std::vector<TrackItem>& newQueue,
+                                              LibraryComponent::AutomixQueueChangeReason reason)
+{
+    if (!automixActive)
+        return;
+
+    // Preservar recetas existentes asociadas por queueEntryId antes de reemplazar automixPlaylist
+    std::vector<AutomixTransitionRecipe> alignedRecipes(newQueue.size());
+    for (size_t i = 0; i < newQueue.size(); ++i)
+    {
+        if (newQueue[i].queueEntryId != 0)
+        {
+            for (size_t oldIdx = 0; oldIdx < automixPlaylist.size() && oldIdx < automixRecipes.size(); ++oldIdx)
+            {
+                if (automixPlaylist[oldIdx].queueEntryId == newQueue[i].queueEntryId)
+                {
+                    alignedRecipes[i] = automixRecipes[oldIdx];
+                    break;
+                }
+            }
+        }
+    }
+
+    automixPlaylist = newQueue;
+    automixRecipes = std::move(alignedRecipes);
+
+    if (automixPlaylist.empty())
+    {
+        // Cola vacía: mantener Automix encendido y armado en espera hasta clic explícito en Detener Automix
+        automixCurrentIndex = -1;
+        automixPreloadedIndex = -1;
+        automixOnAirEntryId = 0;
+        automixNextEntryId = 0;
+        if (automixEngine != nullptr && !automixEngine->isTransitioning())
+            automixEngine->setArmedStandby(automixActiveDeck);
+        library.syncAutomixQueueSilently(automixPlaylist, -1, -1,
+                                         LanguageManager::trUtf8("AutoMix: en espera (agrega pistas)",
+                                                                 "AutoMix: armed (add tracks)"));
+        return;
+    }
+
+    if (reason == LibraryComponent::AutomixQueueChangeReason::ManualReordered)
+    {
+        // Respetar el orden manual del usuario: reindexar sin auto-reordenar ni tocar platos
+        const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+        const auto state = buildAutomixQueueDeckState();
+        std::vector<AutomixQueueLogic::AutomixQueueNode> nodes;
+        nodes.reserve(automixPlaylist.size());
+        for (size_t i = 0; i < automixPlaylist.size(); ++i)
+        {
+            AutomixQueueLogic::AutomixQueueNode n;
+            n.queueEntryId = automixPlaylist[i].queueEntryId;
+            n.file = automixPlaylist[i].file;
+            nodes.push_back(std::move(n));
+        }
+        automixCurrentIndex = AutomixQueueLogic::findEntryIndex(nodes, state.onAirEntryId, state.onAirDeckFile, -1, true);
+        automixPreloadedIndex = AutomixQueueLogic::findEntryIndex(nodes, state.nextEntryId, state.nextDeckFile, automixCurrentIndex, true);
+        juce::ignoreUnused(freeDeck);
+        library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex,
+                                         automixAiMode ? automixAiReadyMessage(automixPlaylist.size()) : juce::String());
+        return;
+    }
+
+    if (automixAiMode && reason == LibraryComponent::AutomixQueueChangeReason::Added)
+    {
+        reorderPendingForAutomixAi(true);
+        return;
+    }
+
+    // Modo manual o eliminación por usuario
+    const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+    const auto& freePlayer = audioEngine.getDeck(freeDeck);
+    const bool transitionRunning = (automixEngine != nullptr && automixEngine->isTransitioning());
+
+    // Re-anclar índices actuales
+    automixCurrentIndex = -1;
+    for (size_t i = 0; i < automixPlaylist.size(); ++i)
+    {
+        if (automixOnAirEntryId != 0 && automixPlaylist[i].queueEntryId == automixOnAirEntryId)
+        {
+            automixCurrentIndex = static_cast<int>(i);
+            break;
+        }
+    }
+    library.setAutomixPlayingIndex(automixCurrentIndex);
+
+    const int searchStart = (automixCurrentIndex >= 0) ? (automixCurrentIndex + 1) : 0;
+    if (freePlayer.isLoaded() && automixNextEntryId != 0)
+    {
+        for (int i = searchStart; i < static_cast<int>(automixPlaylist.size()); ++i)
+        {
+            if (automixPlaylist[static_cast<size_t>(i)].queueEntryId == automixNextEntryId
+                && automixPlaylist[static_cast<size_t>(i)].file == freePlayer.getCurrentFile())
+            {
+                automixPreloadedIndex = i;
+                library.setAutomixNextIndex(automixPreloadedIndex);
+                if (automixAiMode)
+                    library.setQueueMessage(automixAiReadyMessage(automixPlaylist.size()));
+                return;
+            }
+        }
+    }
+
+    if (transitionRunning)
+        return;
+
+    int loadedIdx = -1;
+    if (searchStart >= 0 && searchStart < static_cast<int>(automixPlaylist.size())
+        && loadNextValidAutomixTrack(searchStart, freeDeck, loadedIdx))
+    {
+        automixPreloadedIndex = loadedIdx;
+        automixNextEntryId = automixPlaylist[static_cast<size_t>(loadedIdx)].queueEntryId;
+        library.setAutomixNextIndex(automixPreloadedIndex);
+        if (automixEngine != nullptr)
+        {
+            AutomixTransitionRecipe rec;
+            if (loadedIdx < static_cast<int>(automixRecipes.size()))
+                rec = automixRecipes[static_cast<size_t>(loadedIdx)];
+            automixEngine->startMonitoring(automixActiveDeck, freeDeck, rec);
+        }
+    }
+    else
+    {
+        automixPreloadedIndex = -1;
+        automixNextEntryId = 0;
+        library.setAutomixNextIndex(-1);
+        if (automixEngine != nullptr)
+            automixEngine->setArmedStandby(automixActiveDeck);
+    }
+    if (automixAiMode)
+        library.setQueueMessage(automixAiReadyMessage(automixPlaylist.size()));
+}
+
+void MainComponent::handleAutomixPendingAnalysisUpdated(const juce::File& file)
+{
+    if (!automixActive || !automixAiMode || automixEngine == nullptr || automixEngine->isTransitioning())
+        return;
+
+    const auto key = AutomixQueueLogic::normalizePathKey(file);
+    if (key.isEmpty())
+        return;
+
+    // Nunca re-evaluar si el archivo corresponde a un tema ya cargado en Deck 1 o Deck 2
+    if ((audioEngine.getDeck(0).isLoaded()
+         && AutomixQueueLogic::normalizePathKey(audioEngine.getDeck(0).getCurrentFile()) == key)
+        || (audioEngine.getDeck(1).isLoaded()
+            && AutomixQueueLogic::normalizePathKey(audioEngine.getDeck(1).getCurrentFile()) == key))
+    {
+        return;
+    }
+
+    automixPlaylist = library.getAutomixQueue();
+    reorderPendingForAutomixAi(false);
+}
+
+void MainComponent::handleManualDeckLoaded(int deckIdx, const juce::File& file)
+{
+    if (!automixActive)
+        return;
+
+    const auto key = AutomixQueueLogic::normalizePathKey(file);
+    int matchedIdx = -1;
+    juce::uint64 matchedId = 0;
+    if (key.isNotEmpty())
+    {
+        for (size_t i = 0; i < automixPlaylist.size(); ++i)
+        {
+            if (AutomixQueueLogic::normalizePathKey(automixPlaylist[i].file) == key)
+            {
+                matchedIdx = static_cast<int>(i);
+                matchedId = automixPlaylist[i].queueEntryId;
+                break;
+            }
+        }
+    }
+
+    const int onAirDeck = (automixActiveDeck == 1) ? 1 : 0;
+    const int freeDeck = (onAirDeck == 0) ? 1 : 0;
+
+    if (deckIdx == onAirDeck)
+    {
+        automixCurrentIndex = matchedIdx;
+        automixOnAirEntryId = matchedId;
+    }
+    else
+    {
+        automixPreloadedIndex = matchedIdx;
+        automixNextEntryId = matchedId;
+    }
+
+    const bool bothLoaded = audioEngine.getDeck(onAirDeck).isLoaded()
+                         && audioEngine.getDeck(freeDeck).isLoaded();
+    if (automixEngine != nullptr && !automixEngine->isTransitioning())
+    {
+        if (bothLoaded)
+        {
+            AutomixTransitionRecipe rec;
+            if (automixPreloadedIndex >= 0 && automixPreloadedIndex < static_cast<int>(automixRecipes.size()))
+                rec = automixRecipes[static_cast<size_t>(automixPreloadedIndex)];
+            automixEngine->startMonitoring(onAirDeck, freeDeck, rec);
+        }
+        else
+        {
+            automixEngine->setArmedStandby(onAirDeck);
+        }
+    }
+
+    library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex,
+                                     automixAiMode ? automixAiReadyMessage(automixPlaylist.size()) : juce::String());
 }
 
 void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
@@ -1801,29 +2310,121 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
     if (!automixActive)
         return;
 
+    const int prevOutDeck = (newActiveDeckIdx == 0) ? 1 : 0;
+    const juce::File prevOutFile = audioEngine.getDeck(prevOutDeck).getCurrentFile();
+    const juce::uint64 prevOutEntryId = automixOnAirEntryId;
+
     automixActiveDeck = newActiveDeckIdx;
+
+    if (automixAiMode)
+    {
+        // Auto-quitar exclusivamente la entrada saliente ya reproducida (priorizando queueEntryId)
+        automixRecipes.resize(automixPlaylist.size());
+        std::vector<AutomixQueueLogic::AutomixQueueNode> nodes;
+        nodes.reserve(automixPlaylist.size());
+        for (size_t i = 0; i < automixPlaylist.size(); ++i)
+        {
+            AutomixQueueLogic::AutomixQueueNode n;
+            n.queueEntryId = automixPlaylist[i].queueEntryId;
+            n.originalIndex = i;
+            n.file = automixPlaylist[i].file;
+            n.recipe = automixRecipes[i];
+            nodes.push_back(std::move(n));
+        }
+
+        AutomixQueueLogic::removeOutgoingPlayedEntry(nodes, prevOutEntryId, prevOutFile);
+
+        std::vector<TrackItem> keptQueue;
+        std::vector<AutomixTransitionRecipe> keptRecipes;
+        keptQueue.reserve(nodes.size());
+        keptRecipes.reserve(nodes.size());
+        for (const auto& n : nodes)
+        {
+            keptQueue.push_back(automixPlaylist[n.originalIndex]);
+            keptRecipes.push_back(n.recipe);
+        }
+        automixPlaylist = std::move(keptQueue);
+        automixRecipes = std::move(keptRecipes);
+
+        automixOnAirEntryId = automixNextEntryId;
+        automixNextEntryId = 0;
+        automixPreloadedIndex = -1;
+
+        automixCurrentIndex = -1;
+        const juce::File activeFile = audioEngine.getDeck(automixActiveDeck).getCurrentFile();
+        for (size_t i = 0; i < automixPlaylist.size(); ++i)
+        {
+            if (automixOnAirEntryId != 0 && automixPlaylist[i].queueEntryId == automixOnAirEntryId)
+            {
+                automixCurrentIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (automixCurrentIndex < 0 && !activeFile.getFullPathName().isEmpty())
+        {
+            const auto activeKey = AutomixQueueLogic::normalizePathKey(activeFile);
+            for (size_t i = 0; i < automixPlaylist.size(); ++i)
+            {
+                if (AutomixQueueLogic::normalizePathKey(automixPlaylist[i].file) == activeKey)
+                {
+                    automixCurrentIndex = static_cast<int>(i);
+                    automixOnAirEntryId = automixPlaylist[i].queueEntryId;
+                    break;
+                }
+            }
+        }
+
+        const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
+        int nextLoadedIdx = -1;
+        const int searchStart = (automixCurrentIndex >= 0) ? (automixCurrentIndex + 1) : 0;
+        if (loadNextValidAutomixTrack(searchStart, freeDeck, nextLoadedIdx))
+        {
+            automixPreloadedIndex = nextLoadedIdx;
+            automixNextEntryId = automixPlaylist[static_cast<size_t>(nextLoadedIdx)].queueEntryId;
+            AutomixTransitionRecipe nextRecipe;
+            if (nextLoadedIdx < static_cast<int>(automixRecipes.size()))
+                nextRecipe = automixRecipes[static_cast<size_t>(nextLoadedIdx)];
+            if (automixEngine != nullptr)
+                automixEngine->startMonitoring(automixActiveDeck, freeDeck, nextRecipe);
+        }
+        else if (automixEngine != nullptr)
+        {
+            automixEngine->setArmedStandby(automixActiveDeck);
+        }
+
+        const juce::String statusMsg = (automixPreloadedIndex < 0 && automixPlaylist.size() <= 1)
+            ? LanguageManager::trUtf8("AutoMix IA: última pista en curso", "Smart AutoMix: final track playing")
+            : automixAiReadyMessage(automixPlaylist.size());
+        library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex, statusMsg);
+        return;
+    }
+
+    // Modo Automix normal/manual: conservar historial de pistas reproducidas en la cola
     automixCurrentIndex = (automixPreloadedIndex >= 0) ? automixPreloadedIndex : (automixCurrentIndex + 1);
+    automixOnAirEntryId = (automixCurrentIndex >= 0 && automixCurrentIndex < static_cast<int>(automixPlaylist.size()))
+                              ? automixPlaylist[static_cast<size_t>(automixCurrentIndex)].queueEntryId
+                              : 0;
     automixPreloadedIndex = -1;
+    automixNextEntryId = 0;
     library.setAutomixPlayingIndex(automixCurrentIndex);
 
     const int freeDeck = (automixActiveDeck == 0) ? 1 : 0;
     int nextLoadedIdx = -1;
     if (!loadNextValidAutomixTrack(automixCurrentIndex + 1, freeDeck, nextLoadedIdx))
     {
-        // Última pista válida sonando: dejarla terminar naturalmente y limpiar la cola
-        automixActive = false;
-        juce::Component::SafePointer<MainComponent> safeThis(this);
-        juce::Timer::callAfterDelay(1500, [safeThis]() {
-            if (safeThis == nullptr)
-                return;
-            safeThis->library.setAutomixRunning(false);
-            safeThis->library.setAutomixPlayingIndex(-1);
-            safeThis->library.clearAutomixQueue();
-        });
+        // Última pista sonando: mantener Automix ON en espera armada hasta clic explícito en Detener Automix
+        library.setAutomixNextIndex(-1);
+        if (automixEngine != nullptr)
+            automixEngine->setArmedStandby(automixActiveDeck);
+        library.setQueueMessage(LanguageManager::trUtf8(
+            "AutoMix: en espera (agrega pistas)",
+            "AutoMix: armed (add tracks)"));
         return;
     }
 
     automixPreloadedIndex = nextLoadedIdx;
+    automixNextEntryId = automixPlaylist[static_cast<size_t>(nextLoadedIdx)].queueEntryId;
+    library.setAutomixNextIndex(automixPreloadedIndex);
     AutomixTransitionRecipe nextRecipe;
     if (nextLoadedIdx < static_cast<int>(automixRecipes.size()))
         nextRecipe = automixRecipes[static_cast<size_t>(nextLoadedIdx)];
@@ -1908,6 +2509,262 @@ void MainComponent::openPerfMonitor()
     perfMonitorWindow = opt.launchAsync();
     if (perfMonitorWindow != nullptr)
         perfMonitorWindow->setResizeLimits(560, 400, 1200, 960);
+}
+
+void MainComponent::openRecommendedTracksDialog()
+{
+    if (recommendedWindow != nullptr)
+    {
+        recommendedWindow->toFront(true);
+        return;
+    }
+
+    auto makeDeckSnapshot = [this](int deckIdx) -> AutomixRecommended::RecommendedDeckSnapshot {
+        AutomixRecommended::RecommendedDeckSnapshot snap;
+        const auto& player = audioEngine.getDeck(deckIdx);
+        const auto& comp = (deckIdx == 0) ? deck1 : deck2;
+        snap.loaded = player.isLoaded() || comp.isVideoModeActive();
+        if (!snap.loaded)
+            return snap;
+
+        snap.file = player.getCurrentFile();
+        snap.title = comp.getTrackTitle();
+        snap.artist = comp.getTrackArtist();
+        snap.bpm = (player.getOriginalBpm() >= 20.0) ? player.getOriginalBpm() : player.getBpm();
+        snap.key = comp.getTrackKey();
+
+        if (snap.file.existsAsFile())
+        {
+            CachedTrackMetadata meta;
+            if (PortableCacheManager::getInstance().getTrack(snap.file, meta)
+                || LibraryCacheManager::getInstance().getTrack(snap.file, meta))
+            {
+                if (snap.bpm < 20.0 && meta.bpm >= 20.0)
+                    snap.bpm = meta.bpm;
+                if ((snap.key.isEmpty() || snap.key == "--") && meta.key.isNotEmpty())
+                    snap.key = meta.key;
+                snap.meanEnergy = AutomixRecommended::computeMeanEnergy(meta.energyProfile);
+            }
+        }
+        return snap;
+    };
+
+    const auto d1Snap = makeDeckSnapshot(0);
+    const auto d2Snap = makeDeckSnapshot(1);
+
+    int onAirDeckIdx = 0;
+    if (automixActive)
+    {
+        onAirDeckIdx = (automixActiveDeck == 1) ? 1 : 0;
+    }
+    else if (d1Snap.loaded && d2Snap.loaded)
+    {
+        const bool d1Playing = deck1.isPlaying() || deck1.isVideoPlayingActive() || audioEngine.getDeck(0).isPlaying();
+        const bool d2Playing = deck2.isPlaying() || deck2.isVideoPlayingActive() || audioEngine.getDeck(1).isPlaying();
+        if (d2Playing && !d1Playing)
+            onAirDeckIdx = 1;
+        else if (d1Playing && !d2Playing)
+            onAirDeckIdx = 0;
+        else
+            onAirDeckIdx = (audioEngine.getMixer().getCrossfader() > 0.0f) ? 1 : 0;
+    }
+    else if (d2Snap.loaded)
+    {
+        onAirDeckIdx = 1;
+    }
+
+    const auto& onAirSnap = (onAirDeckIdx == 0) ? d1Snap : d2Snap;
+    const auto& nextSnap = (onAirDeckIdx == 0) ? d2Snap : d1Snap;
+
+    const auto& rawQueue = library.getAutomixQueue();
+    std::vector<AutomixRecommended::RecommendedQueueEntry> queueEntries;
+    queueEntries.reserve(rawQueue.size());
+    for (const auto& t : rawQueue)
+    {
+        AutomixRecommended::RecommendedQueueEntry e;
+        e.queueEntryId = t.queueEntryId;
+        e.file = t.file;
+        e.title = t.title;
+        e.artist = t.artist;
+        e.bpm = t.bpm;
+        e.key = t.key;
+        e.meanEnergy = AutomixRecommended::computeMeanEnergy(t.energyProfile);
+        queueEntries.push_back(std::move(e));
+    }
+
+    AutomixRecommended::RecommendedSeedInfo selectedSeed;
+    if (const auto sel = library.getSelectedTrackItemForRecommendation())
+    {
+        selectedSeed.valid = true;
+        selectedSeed.file = sel->file;
+        selectedSeed.title = sel->title.isNotEmpty() ? sel->title : sel->file.getFileNameWithoutExtension();
+        selectedSeed.artist = sel->artist;
+        selectedSeed.bpm = sel->bpm;
+        selectedSeed.key = sel->key;
+        selectedSeed.meanEnergy = AutomixRecommended::computeMeanEnergy(sel->energyProfile);
+        selectedSeed.originTag = LanguageManager::trUtf8("Selección", "Selected");
+    }
+
+    const auto seedSet = AutomixRecommended::resolveRecommendedSeeds(
+        queueEntries, automixOnAirEntryId, automixNextEntryId, onAirSnap, nextSnap, selectedSeed);
+
+    // Cargar únicamente archivos JSON de caché portable ya existentes en discos conectados (cero escaneo de audio)
+    std::vector<UsbDrive> connectedDrives;
+    if (seedSet.hasAnyValidSeed())
+    {
+        connectedDrives = UsbDriveScanner::getConnectedDrives();
+        for (const auto& drv : connectedDrives)
+        {
+            if (drv.root.isDirectory() && PortableCacheManager::getCacheFileForRoot(drv.root).existsAsFile())
+                PortableCacheManager::getInstance().preloadVolume(drv.root);
+        }
+    }
+
+    // Mapa auxiliar de etiquetas de carpeta ya indexadas en UI (sin decodificar nada)
+    std::unordered_map<juce::String, juce::String> uiFolderLabels;
+    const auto uiItems = library.allLocalTrackItems();
+    uiFolderLabels.reserve(uiItems.size());
+    for (const auto& it : uiItems)
+    {
+        const auto k = AutomixQueueLogic::normalizePathKey(it.file);
+        if (k.isNotEmpty() && it.folder.isNotEmpty())
+            uiFolderLabels[k] = it.folder;
+    }
+
+    std::vector<AutomixRecommended::CachedTrackCandidate> cachedPool;
+    if (seedSet.hasAnyValidSeed())
+    {
+        std::unordered_map<juce::String, size_t> pathToPoolIdx;
+        auto ingestEntries = [&](const std::vector<std::pair<juce::File, CachedTrackMetadata>>& entries)
+        {
+            for (const auto& kv : entries)
+            {
+                const auto& file = kv.first;
+                const auto& meta = kv.second;
+                const auto key = AutomixQueueLogic::normalizePathKey(file);
+                if (key.isEmpty())
+                    continue;
+
+                auto existingIt = pathToPoolIdx.find(key);
+                if (existingIt != pathToPoolIdx.end())
+                {
+                    auto& dst = cachedPool[existingIt->second].meta;
+                    if (dst.bpm < 20.0 && meta.bpm >= 20.0) dst.bpm = meta.bpm;
+                    if ((dst.key.isEmpty() || dst.key == "--") && meta.key.isNotEmpty()) dst.key = meta.key;
+                    if (dst.title.isEmpty() && meta.title.isNotEmpty()) dst.title = meta.title;
+                    if (dst.artist.isEmpty() && meta.artist.isNotEmpty()) dst.artist = meta.artist;
+                    if (dst.duration <= 0.0 && meta.duration > 0.0) dst.duration = meta.duration;
+                    if (dst.energyProfile.empty() && !meta.energyProfile.empty()) dst.energyProfile = meta.energyProfile;
+                    if (dst.sections.empty() && !meta.sections.empty())
+                    {
+                        dst.sections = meta.sections;
+                        dst.structureSignature = meta.structureSignature;
+                    }
+                    if (dst.rating == 0 && meta.rating > 0) dst.rating = meta.rating;
+                    continue;
+                }
+
+                juce::String folderLabel;
+                if (auto fit = uiFolderLabels.find(key); fit != uiFolderLabels.end())
+                    folderLabel = fit->second;
+
+                const juce::File volRoot = PortableCacheManager::getInstance().resolveExternalVolumeRoot(file);
+                juce::String driveDisplay;
+                for (const auto& drv : connectedDrives)
+                {
+                    if (volRoot.isDirectory() && volRoot == drv.root)
+                    {
+                        driveDisplay = drv.name;
+                        break;
+                    }
+                }
+
+                AutomixRecommended::CachedTrackCandidate cand;
+                cand.file = file;
+                cand.meta = meta;
+                if (folderLabel.isNotEmpty())
+                {
+                    cand.sourceDiskOrFolder = AutomixRecommended::extractShortDiskOrFolder(file, folderLabel, volRoot);
+                }
+                else if (driveDisplay.isNotEmpty())
+                {
+                    const auto parentName = file.getParentDirectory().getFileName();
+                    cand.sourceDiskOrFolder = (parentName.isNotEmpty() && file.getParentDirectory() != volRoot)
+                        ? (driveDisplay + " / " + parentName)
+                        : driveDisplay;
+                }
+                else
+                {
+                    cand.sourceDiskOrFolder = AutomixRecommended::extractShortDiskOrFolder(file, {}, volRoot);
+                }
+
+                pathToPoolIdx[key] = cachedPool.size();
+                cachedPool.push_back(std::move(cand));
+            }
+        };
+
+        ingestEntries(PortableCacheManager::getInstance().getLoadedCachedEntries());
+        ingestEntries(LibraryCacheManager::getInstance().getCachedEntriesSnapshot());
+    }
+
+    const double pitchRangePct = static_cast<double>(audioEngine.getPitchRange());
+    const juce::File tempYtDir = YouTubeAudioDownloader::getInstance().getCacheFolder();
+    auto sharedPool = std::make_shared<std::vector<AutomixRecommended::CachedTrackCandidate>>(std::move(cachedPool));
+
+    auto queryFn = [sharedPool, d1Snap, d2Snap, queueEntries, seedSet, pitchRangePct, tempYtDir](
+                       AutomixRecommended::RecommendedSeedMode mode) -> AutomixRecommended::RecommendationBatch
+    {
+        const auto& seed = seedSet.activeSeed(mode);
+        const auto excluded = AutomixRecommended::buildExcludedPathSet(d1Snap, d2Snap, queueEntries, seed);
+        return AutomixRecommended::recommendTopTracks(*sharedPool, excluded, seed, pitchRangePct, 10, tempYtDir);
+    };
+
+    auto safeThis = juce::Component::SafePointer<MainComponent>(this);
+    auto confirmFn = [safeThis](const std::vector<AutomixRecommended::RecommendedTrackResult>& selected)
+    {
+        if (safeThis == nullptr || selected.empty())
+            return;
+
+        std::vector<TrackItem> batch;
+        batch.reserve(selected.size());
+        for (const auto& rec : selected)
+        {
+            if (!rec.file.existsAsFile())
+                continue;
+            TrackItem item;
+            item.file = rec.file;
+            item.title = rec.title;
+            item.artist = rec.artist;
+            item.folder = rec.diskOrFolder;
+            item.bpm = rec.bpm;
+            item.key = rec.key;
+            item.duration = rec.duration;
+            item.rating = rec.rating;
+            item.structureSignature = rec.structureSignature;
+            batch.push_back(std::move(item));
+        }
+
+        if (!batch.empty())
+            safeThis->library.addToAutomixQueue(batch);
+    };
+
+    auto cancelFn = [safeThis]()
+    {
+        if (safeThis != nullptr && safeThis->recommendedWindow != nullptr)
+            safeThis->recommendedWindow->closeButtonPressed();
+    };
+
+    auto* modal = new RecommendedTracksDialog(seedSet, std::move(queryFn), std::move(confirmFn), std::move(cancelFn));
+    juce::DialogWindow::LaunchOptions opt;
+    opt.dialogTitle = LanguageManager::trUtf8("Temas recomendados", "Recommended tracks");
+    opt.dialogBackgroundColour = juce::Colour::fromRGB(12, 13, 18);
+    opt.content.setOwned(modal);
+    opt.resizable = true;
+    opt.useNativeTitleBar = true;
+    opt.escapeKeyTriggersCloseButton = true;
+    recommendedWindow = opt.launchAsync();
+    if (recommendedWindow != nullptr)
+        recommendedWindow->setResizeLimits(540, 400, 980, 820);
 }
 
 void MainComponent::showWelcomeDialog()
@@ -2016,4 +2873,364 @@ void MainComponent::parentHierarchyChanged()
     // recibia nada: ni F11 ni los atajos q/w/p/o/x/c/v.
     if (isShowing())
         grabKeyboardFocus();
+}
+
+void MainComponent::runLivePerfDiagnostic(const juce::File& outReportFile, std::function<void()> onDone)
+{
+    auto diagDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("discnativepro_live_diag");
+    diagDir.deleteRecursively();
+    diagDir.createDirectory();
+
+    auto writeWav = [](const juce::File& file, double durSec)
+    {
+        juce::WavAudioFormat wf;
+        if (auto out = file.createOutputStream())
+        {
+            std::unique_ptr<juce::AudioFormatWriter> w(wf.createWriterFor(out.release(), 44100.0, 2, 16, {}, 0));
+            if (w != nullptr)
+            {
+                constexpr int chunk = 44100;
+                juce::AudioBuffer<float> buf(2, chunk);
+                const int total = (int)(durSec * 44100.0);
+                for (int off = 0; off < total; off += chunk)
+                {
+                    const int n = juce::jmin(chunk, total - off);
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const double t = (double)(off + i) / 44100.0;
+                        const double beat = std::fmod(t, 0.5);
+                        const float kick = (beat < 0.08) ? (float)(0.5 * std::exp(-beat * 35.0) * std::sin(2.0 * juce::MathConstants<double>::pi * 60.0 * beat)) : 0.0f;
+                        const float pad = (float)(0.18 * std::sin(2.0 * juce::MathConstants<double>::pi * 220.0 * t));
+                        buf.setSample(0, i, kick + pad);
+                        buf.setSample(1, i, kick + pad * 0.9f);
+                    }
+                    w->writeFromAudioSampleBuffer(buf, 0, n);
+                }
+            }
+        }
+    };
+
+    const auto wav1 = diagDir.getChildFile("diag_d1.wav");
+    const auto wav2 = diagDir.getChildFile("diag_d2.wav");
+    writeWav(wav1, 210.0);
+    writeWav(wav2, 210.0);
+
+    setLayoutMode(TopBarComponent::LayoutMode::Waves, false);
+    PerfMonitor::getInstance().setEnabled(true);
+    openPerfMonitor();
+
+    struct DiagState
+    {
+        int phase { 0 };
+        int ticks { 0 };
+        juce::File dir;
+        juce::File outFile;
+        std::function<void()> finishCb;
+        std::unique_ptr<juce::Timer> driver;
+    };
+    auto state = std::make_shared<DiagState>();
+    state->dir = diagDir;
+    state->outFile = outReportFile;
+    state->finishCb = std::move(onDone);
+
+    auto safeThis = juce::Component::SafePointer<MainComponent>(this);
+    struct DriverTimer : public juce::Timer
+    {
+        std::function<void()> fn;
+        void timerCallback() override { if (fn) fn(); }
+    };
+    auto* t = new DriverTimer();
+    state->driver.reset(t);
+
+    audioEngine.ensureAudioDeviceRunning();
+    auto& d1 = audioEngine.getDeck(0);
+    d1.loadFile(wav1);
+    d1.setEqStemUiActive(true);
+    d1.setPosition(30.0);
+    d1.requestStemsSeparation("diag_live_d1", true);
+
+    t->fn = [safeThis, state, wav2]()
+    {
+        if (safeThis == nullptr)
+        {
+            state->driver->stopTimer();
+            return;
+        }
+        auto& d1 = safeThis->audioEngine.getDeck(0);
+        auto& d2 = safeThis->audioEngine.getDeck(1);
+        ++state->ticks;
+
+        if (state->phase == 0)
+        {
+            if (d1.isStemsReady() || state->ticks > 150)
+            {
+                d1.play();
+                state->phase = 1;
+                state->ticks = 0;
+            }
+            return;
+        }
+
+        if (state->phase == 1)
+        {
+            if (state->ticks == 2)
+            {
+                d2.loadFile(wav2);
+                d2.setEqStemUiActive(true);
+                d2.requestStemsSeparation("diag_live_d2", true);
+            }
+            const auto tel = StemSeparationService::getInstance().getTelemetry();
+            if ((state->ticks >= 3 && tel.active && tel.completedSplits >= 1) || state->ticks > 40)
+            {
+                PerfMonitor::getInstance().resetPeaks();
+                state->phase = 2;
+                state->ticks = 0;
+            }
+            return;
+        }
+
+        if (state->phase == 2 && state->ticks >= 30)
+        {
+            state->driver->stopTimer();
+            juce::String report;
+            if (safeThis->perfMonitorWindow != nullptr)
+            {
+                if (auto* pm = dynamic_cast<PerfMonitorComponent*>(safeThis->perfMonitorWindow->getContentComponent()))
+                    report = pm->buildClipboardReport();
+            }
+            if (report.isEmpty())
+            {
+                PerfMonitorComponent pmFallback(safeThis->audioEngine, safeThis->library);
+                pmFallback.refreshTelemetry();
+                report = pmFallback.buildClipboardReport();
+            }
+            state->outFile.replaceWithText(report);
+            d1.pause();
+            d1.unloadFile();
+            d2.unloadFile();
+            state->dir.deleteRecursively();
+            if (state->finishCb)
+                state->finishCb();
+        }
+    };
+    t->startTimer(150);
+}
+
+void MainComponent::runAutomixVisualSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone)
+{
+    auto diagDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("discnativepro_automix_snap");
+    diagDir.deleteRecursively();
+    diagDir.createDirectory();
+
+    auto writeBeatTrack = [](const juce::File& file, double bpm, double durSec, bool bassDominant)
+    {
+        constexpr double sr = 48000.0;
+        const double beatSec = 60.0 / bpm;
+        juce::WavAudioFormat wf;
+        if (auto out = file.createOutputStream())
+        {
+            std::unique_ptr<juce::AudioFormatWriter> w(wf.createWriterFor(out.release(), sr, 2, 16, {}, 0));
+            if (w != nullptr)
+            {
+                constexpr int chunk = 48000;
+                juce::AudioBuffer<float> buf(2, chunk);
+                const int total = static_cast<int>(durSec * sr);
+                for (int off = 0; off < total; off += chunk)
+                {
+                    const int n = juce::jmin(chunk, total - off);
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const double t = static_cast<double>(off + i) / sr;
+                        const double bPos = std::fmod(t, beatSec);
+                        const float kick = (bPos < 0.09)
+                            ? static_cast<float>(0.65 * std::exp(-bPos * 32.0) * std::sin(juce::MathConstants<double>::twoPi * 62.0 * bPos))
+                            : 0.0f;
+                        const float midTone = static_cast<float>((bassDominant ? 0.20 : 0.35)
+                            * std::sin(juce::MathConstants<double>::twoPi * (440.0 + 180.0 * std::sin(0.25 * t)) * t));
+                        const float hiHat = ((std::fmod(t, beatSec * 0.5) > beatSec * 0.25) && (std::fmod(t, beatSec * 0.5) < beatSec * 0.29))
+                            ? static_cast<float>(0.28 * std::sin(juce::MathConstants<double>::twoPi * 6200.0 * t))
+                            : 0.0f;
+                        const float s = juce::jlimit(-0.95f, 0.95f, kick + midTone + hiHat);
+                        buf.setSample(0, i, s);
+                        buf.setSample(1, i, s * 0.95f);
+                    }
+                    w->writeFromAudioSampleBuffer(buf, 0, n);
+                }
+            }
+        }
+    };
+
+    const auto wav1 = diagDir.getChildFile("snap_d1_83bpm.wav");
+    const auto wav2 = diagDir.getChildFile("snap_d2_76_9bpm.wav");
+    writeBeatTrack(wav1, 83.0, 96.0, true);
+    writeBeatTrack(wav2, 76.9, 96.0, false);
+
+    const bool prevRgb1 = WaveformTheme::isRgbBlended(0);
+    WaveformTheme::setRuntimePreviewRgbBlended(0, true);
+    setLayoutMode(TopBarComponent::LayoutMode::Ddj200, false);
+    audioEngine.ensureAudioDeviceRunning();
+
+    auto& d1 = audioEngine.getDeck(0);
+    auto& d2 = audioEngine.getDeck(1);
+    d1.loadFile(wav1);
+    d2.loadFile(wav2);
+    d1.setGridBpm(83.0);
+    d1.setFirstBeatOffset(0.0);
+    d1.setKeylock(true);
+    d2.setGridBpm(76.9);
+    d2.setFirstBeatOffset(0.0);
+    d2.setKeylock(true);
+    d2.setManualMixOutSeconds(8.0, false);
+    // Desfase intencional de +2 beats antes del PreAligning para probar alineación 1<->1
+    d1.setPosition(2.0 * (60.0 / 83.0), false);
+    d2.setPosition(6.2, false);
+    audioEngine.setCrossfader(1.0f, true);
+    d2.play();
+
+    if (automixEngine != nullptr)
+    {
+        AutomixTransitionRecipe recipe;
+        recipe.preferredBeats = 16;
+        automixEngine->startMonitoring(1, 0, recipe);
+    }
+
+    struct SnapState
+    {
+        int ticks { 0 };
+        bool captured { false };
+        juce::File dir;
+        juce::File outPng;
+        bool prevRgb { false };
+        std::function<void()> finishCb;
+        std::unique_ptr<juce::Timer> driver;
+    };
+    auto state = std::make_shared<SnapState>();
+    state->dir = diagDir;
+    state->outPng = outPngFile;
+    state->prevRgb = prevRgb1;
+    state->finishCb = std::move(onDone);
+
+    auto safeThis = juce::Component::SafePointer<MainComponent>(this);
+    struct DriverTimer : public juce::Timer
+    {
+        std::function<void()> fn;
+        void timerCallback() override { if (fn) fn(); }
+    };
+    auto* t = new DriverTimer();
+    state->driver.reset(t);
+
+    t->fn = [safeThis, state]()
+    {
+        if (safeThis == nullptr)
+        {
+            state->driver->stopTimer();
+            return;
+        }
+        ++state->ticks;
+        auto& d1 = safeThis->audioEngine.getDeck(0);
+        auto& d2 = safeThis->audioEngine.getDeck(1);
+        d1.setGridBpm(83.0);
+        d1.setFirstBeatOffset(0.0);
+        d2.setGridBpm(76.9);
+        d2.setFirstBeatOffset(0.0);
+
+        const float xf = safeThis->audioEngine.getMixer().getCrossfader();
+        const bool inMiddleCrossfade = (safeThis->automixEngine != nullptr
+                                        && safeThis->automixEngine->isTransitioning()
+                                        && std::abs(xf) < 0.70f);
+        if (!state->captured && (inMiddleCrossfade || state->ticks >= 140))
+        {
+            state->captured = true;
+            state->driver->stopTimer();
+            safeThis->ddj200Console.repaint();
+            auto img = safeThis->createComponentSnapshot(safeThis->getLocalBounds());
+            state->outPng.deleteFile();
+            if (auto stream = std::unique_ptr<juce::FileOutputStream>(state->outPng.createOutputStream()))
+            {
+                juce::PNGImageFormat png;
+                png.writeImageToStream(img, *stream);
+            }
+            if (safeThis->automixEngine != nullptr)
+                safeThis->automixEngine->stop();
+            d1.pause();
+            d2.pause();
+            d1.unloadFile();
+            d2.unloadFile();
+            WaveformTheme::setRuntimePreviewRgbBlended(0, state->prevRgb);
+            state->dir.deleteRecursively();
+            if (state->finishCb)
+                state->finishCb();
+        }
+    };
+    t->startTimer(60);
+}
+
+void MainComponent::runRecommendedDialogSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone)
+{
+    auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("discnativepro_rec_snap");
+    tmpDir.deleteRecursively();
+    tmpDir.createDirectory();
+
+    std::vector<AutomixRecommended::CachedTrackCandidate> synthPool;
+    auto addMock = [&](const juce::String& folder, const juce::String& name,
+                       const juce::String& artist, double bpm, const juce::String& key,
+                       const juce::String& sig, float energy)
+    {
+        const auto dir = tmpDir.getChildFile(folder);
+        dir.createDirectory();
+        const auto f = dir.getChildFile(name + ".mp3");
+        f.replaceWithText("mock_audio");
+        CachedTrackMetadata m;
+        m.title = name;
+        m.artist = artist;
+        m.bpm = bpm;
+        m.key = key;
+        m.duration = 234.0;
+        m.structureSignature = sig;
+        m.energyProfile = { energy };
+        AutomixRecommended::CachedTrackCandidate c;
+        c.file = f;
+        c.meta = m;
+        c.sourceDiskOrFolder = "USB_DJ / " + folder;
+        synthPool.push_back(std::move(c));
+    };
+
+    addMock("House", "Midnight Groove", "Solomun", 124.0, "8A / Am", "I2-V8-B2-D8-O2", 0.72f);
+    addMock("Afro", "Solar Pulse", "Black Coffee", 122.5, "9A / Em", "I2-V8-D8-O2", 0.70f);
+    addMock("Indie", "Velvet Horizon", "Dixon", 125.2, "8B / C", "I4-V8-B4-O2", 0.75f);
+    addMock("Tech", "Bassline Theory", "Jamie Jones", 126.0, "7A / Dm", "I2-D8-B4-O2", 0.78f);
+
+    AutomixRecommended::RecommendedSeedSet seeds;
+    seeds.continueQueueSeed.valid = true;
+    seeds.continueQueueSeed.title = "Nightfall Intro";
+    seeds.continueQueueSeed.artist = "Keinemusik";
+    seeds.continueQueueSeed.bpm = 124.0;
+    seeds.continueQueueSeed.key = "8A / Am";
+    seeds.continueQueueSeed.originTag = "Cola";
+    seeds.mixNowSeed.valid = true;
+    seeds.mixNowSeed.title = "Current Club Mix";
+    seeds.mixNowSeed.bpm = 125.0;
+    seeds.mixNowSeed.key = "8A";
+    seeds.mixNowSeed.originTag = "ON AIR";
+    seeds.hasSeparateOptions = true;
+
+    RecommendedTracksDialog dlg(
+        seeds,
+        [synthPool, seeds](AutomixRecommended::RecommendedSeedMode mode) {
+            return AutomixRecommended::recommendTopTracks(synthPool, {}, seeds.activeSeed(mode), 10.0, 10);
+        },
+        {},
+        {});
+    dlg.setSize(680, 540);
+    dlg.resized();
+    auto img = dlg.createComponentSnapshot(dlg.getLocalBounds());
+    outPngFile.deleteFile();
+    if (auto stream = std::unique_ptr<juce::FileOutputStream>(outPngFile.createOutputStream()))
+    {
+        juce::PNGImageFormat png;
+        png.writeImageToStream(img, *stream);
+    }
+    tmpDir.deleteRecursively();
+    if (onDone)
+        onDone();
 }

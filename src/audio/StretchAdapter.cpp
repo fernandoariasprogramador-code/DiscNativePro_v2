@@ -15,8 +15,19 @@ void StretchAdapter::prepare(double sr)
         return;
     sampleRate = sr;
     stretch.presetCheaper(2, (float)sr);
+    inputLatencySamples.store(stretch.inputLatency(), std::memory_order_relaxed);
+    outputLatencySamples.store(stretch.outputLatency(), std::memory_order_relaxed);
     latencySec.store((double)(stretch.inputLatency() + stretch.outputLatency()) / sr);
     prepared = true;
+}
+
+double StretchAdapter::getLatencySeconds(double fileSampleRate, double tempoRateVal) const noexcept
+{
+    const double devSr = sampleRate > 0.0 ? sampleRate : 44100.0;
+    const double fSr = fileSampleRate > 0.0 ? fileSampleRate : devSr;
+    const double rate = tempoRateVal > 0.02 ? tempoRateVal : 1.0;
+    return static_cast<double>(inputLatencySamples.load(std::memory_order_relaxed)) / fSr
+         + (static_cast<double>(outputLatencySamples.load(std::memory_order_relaxed)) / devSr) * rate;
 }
 
 void StretchAdapter::reset()

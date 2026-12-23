@@ -612,9 +612,11 @@ public:
             for (const auto& item : libOwner.automixQueue)
             {
                 bool isPlaying = (libOwner.automixRunning && idx == libOwner.automixPlayingIndex);
-                bool isNext = (libOwner.automixRunning && (
-                    (libOwner.automixPlayingIndex == -1 && idx == 0) ||
-                    (libOwner.automixPlayingIndex >= 0 && idx == libOwner.automixPlayingIndex + 1)
+                bool isNext = (libOwner.automixRunning && !isPlaying && (
+                    (libOwner.automixNextIndex >= 0)
+                        ? (idx == libOwner.automixNextIndex)
+                        : ((libOwner.automixPlayingIndex == -1 && idx == 0)
+                           || (libOwner.automixPlayingIndex >= 0 && idx == libOwner.automixPlayingIndex + 1))
                 ));
                 auto r = std::make_unique<RowItem>(libOwner, idx, item, isPlaying, isNext);
                 addAndMakeVisible(*r);
@@ -2042,6 +2044,19 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     addAndMakeVisible(smartAutomixBtn);
     smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordena la cola con IA y mezcla automáticamente", "AI-orders the queue and mixes automatically"));
 
+    recommendedAutomixBtn.setIcon(LucideIcons::IconType::ListMusic, 12.0f);
+    recommendedAutomixBtn.setFontSize(11.0f);
+    recommendedAutomixBtn.setCornerRadius(3.0f);
+    recommendedAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 26, 36),
+                                           UiPalette::accentBright,
+                                           UiPalette::accentBright,
+                                           UiPalette::accentDim);
+    recommendedAutomixBtn.onClick = [this]() {
+        if (onRecommendedAutomix)
+            onRecommendedAutomix();
+    };
+    addAndMakeVisible(recommendedAutomixBtn);
+
     clearQueueBtn.setIcon(LucideIcons::IconType::Minus, 10.0f);
     clearQueueBtn.setTooltip(LanguageManager::trUtf8("Vacía la cola de reproducción", "Empty the playback queue"));
     clearQueueBtn.setCornerRadius(3.0f);
@@ -2537,6 +2552,10 @@ void LibraryComponent::refreshLanguage()
 
     smartAutomixBtn.setText(smartBusy ? LanguageManager::trUtf8("Consultando IA…", "Asking AI…")
                                       : LanguageManager::trUtf8("AutoMix IA", "Smart AutoMix"));
+    recommendedAutomixBtn.setText(LanguageManager::trUtf8("Recomendados", "Recommended"));
+    recommendedAutomixBtn.setTooltip(LanguageManager::trUtf8(
+        "Sugiere hasta 10 temas compatibles ya cacheados en tus discos",
+        "Suggests up to 10 compatible tracks already cached on your disks"));
 
     if (automixGateBusy)
         queueTitle.setText(LanguageManager::trUtf8("Analizando pistas (", "Analyzing tracks (")
@@ -3615,7 +3634,7 @@ void LibraryComponent::showTrackContextMenu(int rowNumber)
     const auto& store = PlaylistStore::getInstance();
     auto playlists = store.getPlaylists();
 
-    enum { idLoadDeck1 = 5, idLoadDeck2 = 6, idEditGrid = 3, idRemove = 1, idNew = 2, idDeleteFile = 4, idFirstPlaylist = 100 };
+    enum { idLoadDeck1 = 5, idLoadDeck2 = 6, idAddAutomix = 7, idEditGrid = 3, idRemove = 1, idNew = 2, idDeleteFile = 4, idFirstPlaylist = 100 };
 
     juce::PopupMenu m;
     m.addItem(idLoadDeck1,
@@ -3623,6 +3642,9 @@ void LibraryComponent::showTrackContextMenu(int rowNumber)
               true, false);
     m.addItem(idLoadDeck2,
               LanguageManager::trUtf8("Cargar en Bandeja 2", "Load on Deck 2"),
+              true, false);
+    m.addItem(idAddAutomix,
+              LanguageManager::trUtf8("Añadir a Automix IA", "Add to Automix IA"),
               true, false);
     m.addSeparator();
     // P45 (Notion #21): edición de BPM/beat grid estilo Virtual DJ — aplica
@@ -3662,6 +3684,11 @@ void LibraryComponent::showTrackContextMenu(int rowNumber)
             if ((result == idLoadDeck1 || result == idLoadDeck2) && onLoadTrack)
             {
                 onLoadTrack(result == idLoadDeck1 ? 0 : 1, clickedFile);
+                return;
+            }
+            if (result == idAddAutomix)
+            {
+                addToAutomixQueue(tracks);
                 return;
             }
             // P45 (Notion #21): editar BPM/beat grid de la fila clicada.
@@ -3861,13 +3888,18 @@ void LibraryComponent::paint(juce::Graphics& g)
 // P91: layout compartido del panel Automix (usado por Local y USB).
 void LibraryComponent::layoutAutomixPanel(juce::Rectangle<int> panelArea)
 {
-    auto automixArea = panelArea.reduced(8, 8);
-    automixHeader.setBounds(automixArea.removeFromTop(22));
-    automixArea.removeFromTop(4);
-    startAutomixBtn.setBounds(automixArea.removeFromTop(26).reduced(2, 0));
-    automixArea.removeFromTop(6);
-    smartAutomixBtn.setBounds(automixArea.removeFromTop(26).reduced(2, 0));
-    automixArea.removeFromTop(8);
+    const bool compact = (panelArea.getHeight() < 190);
+    auto automixArea = panelArea.reduced(8, compact ? 5 : 8);
+    automixHeader.setBounds(automixArea.removeFromTop(compact ? 18 : 22));
+    automixArea.removeFromTop(compact ? 2 : 4);
+    const int btnH = compact ? 22 : 25;
+    const int gap = compact ? 3 : 5;
+    startAutomixBtn.setBounds(automixArea.removeFromTop(btnH).reduced(2, 0));
+    automixArea.removeFromTop(gap);
+    smartAutomixBtn.setBounds(automixArea.removeFromTop(btnH).reduced(2, 0));
+    automixArea.removeFromTop(gap);
+    recommendedAutomixBtn.setBounds(automixArea.removeFromTop(btnH).reduced(2, 0));
+    automixArea.removeFromTop(compact ? 4 : 6);
     auto queueRow = automixArea.removeFromTop(18);
     if (automixCancelGateBtn.isVisible())
     {
@@ -3898,8 +3930,10 @@ void LibraryComponent::updateAutomixPanelWidgets()
     automixHeader.setVisible(show);
     startAutomixBtn.setVisible(show);
     smartAutomixBtn.setVisible(show);
+    recommendedAutomixBtn.setVisible(show);
     startAutomixBtn.setEnabled(!busy);
     smartAutomixBtn.setEnabled(!busy);
+    recommendedAutomixBtn.setEnabled(!busy);
     queueTitle.setVisible(show);
     const bool wantCancelBtn = show && automixGateBusy;
     const bool wantClearBtn = show && !automixGateBusy && !automixQueue.empty() && !automixRunning;
@@ -4278,9 +4312,9 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
                 ti.title = f.getFileNameWithoutExtension().replaceCharacter('_', ' ');
                 ti.artist = "Artista Local";
                 ti.album = "Local Audio";
-                ti.bpm = 124.0;
-                ti.key = "8A / Am";
-                ti.duration = 180.0;
+                ti.bpm = 0.0;
+                ti.key = "--";
+                ti.duration = 0.0;
 
                 std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(f));
                 if (reader != nullptr)
@@ -4301,12 +4335,6 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
                         double val = bpmStr.getDoubleValue();
                         if (val >= 40.0 && val <= 250.0)
                             ti.bpm = val;
-                    }
-                    else
-                    {
-                        auto beatRes = BeatDetector::analyze(reader.get());
-                        if (beatRes.bpm > 0.0)
-                            ti.bpm = beatRes.bpm;
                     }
 
                     auto keyStr = reader->metadataValues.getValue("initialkey", "");
@@ -4345,6 +4373,13 @@ void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
             if (auto r = std::unique_ptr<juce::AudioFormatReader>(formatManager.createReaderFor(t.file)))
                 t.duration = (r->sampleRate > 0.0) ? static_cast<double>(r->lengthInSamples) / r->sampleRate : 0.0;
         }
+        if (t.queueEntryId == 0)
+            t.queueEntryId = nextAutomixQueueEntryId++;
+        const bool needsAnalysis = !t.isDemo
+            && (t.beatDetectorVersion <= 0 || t.bpm < 20.0 || t.key.isEmpty() || t.key == "--");
+        t.pendingInitialAnalysisReeval = needsAnalysis;
+        if (needsAnalysis && bpmScanner != nullptr)
+            bpmScanner->queueTrack(t.file);
         automixQueue.push_back(std::move(t));
         addedAny = true;
     }
@@ -4369,7 +4404,7 @@ void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
         automixQueueView->updateContent();
 
     if (automixRunning && onAutomixQueueChanged)
-        onAutomixQueueChanged(automixQueue);
+        onAutomixQueueChanged(automixQueue, AutomixQueueChangeReason::Added);
 
     repaint();
 }
@@ -4378,6 +4413,7 @@ void LibraryComponent::clearAutomixQueue()
 {
     automixQueue.clear();
     automixPlayingIndex = -1;
+    automixNextIndex = -1;
     updateAutomixPanelWidgets();
 
     startAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
@@ -4398,13 +4434,60 @@ void LibraryComponent::setAutomixQueue(const std::vector<TrackItem>& tracks)
 {
     // Reemplazo total (compone clear + add para reutilizar sus estados UI)
     automixQueue.clear();
+    automixPlayingIndex = -1;
+    automixNextIndex = -1;
     updateAutomixPanelWidgets();
     addToAutomixQueue(tracks);
+}
+
+void LibraryComponent::syncAutomixQueueSilently(std::vector<TrackItem> syncedQueue,
+                                               int playingIndex,
+                                               int nextIndex,
+                                               const juce::String& statusMsg)
+{
+    automixQueue = std::move(syncedQueue);
+    for (auto& t : automixQueue)
+    {
+        if (t.queueEntryId == 0)
+            t.queueEntryId = nextAutomixQueueEntryId++;
+    }
+    automixPlayingIndex = playingIndex;
+    automixNextIndex = nextIndex;
+    updateAutomixPanelWidgets();
+
+    if (automixQueue.empty())
+    {
+        queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"), juce::dontSendNotification);
+        queueTitle.setTooltip("");
+    }
+    else if (statusMsg.isNotEmpty())
+    {
+        queueTitle.setText(statusMsg, juce::dontSendNotification);
+        queueTitle.setTooltip(statusMsg);
+    }
+    else
+    {
+        queueTitle.setText(LanguageManager::trUtf8("COLA · ", "QUEUE · ") + juce::String((int)automixQueue.size()) + LanguageManager::trUtf8(" pistas", " tracks"),
+                           juce::dontSendNotification);
+    }
+
+    if (automixQueueView != nullptr)
+        automixQueueView->updateContent();
+
+    repaint();
 }
 
 void LibraryComponent::setAutomixPlayingIndex(int index)
 {
     automixPlayingIndex = index;
+    if (automixQueueView != nullptr)
+        automixQueueView->updateContent();
+    repaint();
+}
+
+void LibraryComponent::setAutomixNextIndex(int index)
+{
+    automixNextIndex = index;
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
     repaint();
@@ -4418,15 +4501,22 @@ void LibraryComponent::deleteTrackFromAutomixQueue(int index)
     automixQueue.erase(automixQueue.begin() + index);
 
     if (onAutomixQueueChanged)
-        onAutomixQueueChanged(automixQueue);
+        onAutomixQueueChanged(automixQueue, AutomixQueueChangeReason::Removed);
 
     updateAutomixPanelWidgets();
     if (automixQueue.empty())
     {
-        queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"), juce::dontSendNotification);
-        setAutomixRunning(false);
-        if (onStopAutomix)
-            onStopAutomix();
+        if (automixRunning)
+        {
+            queueTitle.setText(LanguageManager::trUtf8("AutoMix: en espera (agrega pistas)",
+                                                       "AutoMix: armed (add tracks)"),
+                               juce::dontSendNotification);
+        }
+        else
+        {
+            queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"),
+                               juce::dontSendNotification);
+        }
     }
     else
     {
@@ -4451,7 +4541,7 @@ void LibraryComponent::reorderAutomixQueue(int fromIndex, int toIndex)
     automixQueue.insert(automixQueue.begin() + toIndex, item);
 
     if (onAutomixQueueChanged)
-        onAutomixQueueChanged(automixQueue);
+        onAutomixQueueChanged(automixQueue, AutomixQueueChangeReason::ManualReordered);
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
@@ -4847,6 +4937,8 @@ void LibraryComponent::setAutomixRunning(bool running)
     }
     else
     {
+        automixPlayingIndex = -1;
+        automixNextIndex = -1;
         startAutomixBtn.setText(LanguageManager::trUtf8("Comenzar Automix", "Start Automix"));
         startAutomixBtn.setIcon(LucideIcons::IconType::Sparkles, 12.0f);
         updateAutomixPanelWidgets();
@@ -4965,6 +5057,20 @@ juce::File LibraryComponent::getSelectedTrackFile() const
     return {};
 }
 
+std::optional<TrackItem> LibraryComponent::getSelectedTrackItemForRecommendation() const
+{
+    if (currentMode != LibraryMode::Local)
+        return std::nullopt;
+    const int row = table.getSelectedRow();
+    if (row >= 0 && row < static_cast<int>(filteredTracks.size()))
+    {
+        const auto& item = filteredTracks[static_cast<size_t>(row)];
+        if (item.file.existsAsFile() && item.bpm >= 20.0)
+            return item;
+    }
+    return std::nullopt;
+}
+
 void LibraryComponent::loadSelectedTrack(int deckIndex)
 {
     // P78: load d1/d2 en YouTube carga el resultado resaltado en el deck.
@@ -5026,17 +5132,31 @@ void LibraryComponent::updateTrackBpmAndKey(const juce::File& file, double bpm, 
         }
     }
 
+    bool queueAnalysisUpdated = false;
     for (auto& t : automixQueue)
     {
         if (t.file == file)
         {
-            if (bpm > 0.0) t.bpm = bpm;
+            const bool hadMissingMeta = t.pendingInitialAnalysisReeval && (t.bpm < 20.0 || t.key.isEmpty() || t.key == "--" || t.beatDetectorVersion <= 0);
+            if (bpm > 0.0)
+            {
+                t.bpm = bpm;
+                if (t.beatDetectorVersion <= 0)
+                    t.beatDetectorVersion = 1;
+            }
             if (key.isNotEmpty() && key != "--") t.key = key;
             if (duration > 0.0) t.duration = duration;
+            if (hadMissingMeta && t.bpm >= 20.0)
+            {
+                t.pendingInitialAnalysisReeval = false;
+                queueAnalysisUpdated = true;
+            }
             updated = true;
-            break;
         }
     }
+
+    if (queueAnalysisUpdated && automixRunning && onAutomixPendingAnalysisUpdated)
+        onAutomixPendingAnalysisUpdated(file);
 
     if (updated)
     {

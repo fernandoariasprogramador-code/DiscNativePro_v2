@@ -998,6 +998,25 @@ void PortableCacheManager::flushAll()
     flushDirtyVolumes(true);
 }
 
+std::vector<std::pair<juce::File, CachedTrackMetadata>> PortableCacheManager::getLoadedCachedEntries()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<std::pair<juce::File, CachedTrackMetadata>> out;
+    for (const auto& kv : volumes)
+    {
+        const auto& state = kv.second;
+        if (!state.loaded || !state.root.isDirectory())
+            continue;
+        for (const auto& tkv : state.tracks)
+        {
+            if (tkv.first.isEmpty())
+                continue;
+            out.emplace_back(state.root.getChildFile(tkv.first), tkv.second);
+        }
+    }
+    return out;
+}
+
 void PortableCacheManager::clearMemory()
 {
     std::lock_guard<std::mutex> lock(mutex);

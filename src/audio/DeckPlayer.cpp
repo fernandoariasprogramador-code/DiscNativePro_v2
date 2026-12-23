@@ -231,6 +231,8 @@ bool DeckPlayer::loadFile(const juce::File& audioFile)
         readerSource.reset();
 
         currentFile = audioFile;
+        currentFilePathHash.store(static_cast<uint64_t>(audioFile.getFullPathName().hashCode64()),
+                                    std::memory_order_relaxed);
 
         // Metadata extraction
         trackTitle = reader->metadataValues.getValue("title", audioFile.getFileNameWithoutExtension());
@@ -516,6 +518,7 @@ void DeckPlayer::unloadFile()
         bufferingSource.reset();
         readerSource.reset();
         currentFile = juce::File();
+        currentFilePathHash.store(0, std::memory_order_relaxed);
         trackDurationSeconds.store(0.0);
         playbackPosSamples.store(0);
         stemsModelOk.store(false);
@@ -1135,7 +1138,7 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
         // aqui para que la posicion publicada sea la que se esta oyendo.
         auto publishScratchPos = [&]()
         {
-            const double latency = keylock.load() ? stretcher->getLatencySeconds() : 0.0;
+            const double latency = effectiveStretcherLatencySeconds();
             playbackPosSamples.store((juce::int64)((scratchAnchorSec + latency) * fileSr));
         };
 
@@ -1316,9 +1319,18 @@ void DeckPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToF
     }
     else if (canFollow)
     {
-        const double latencySec = keylock.load() ? stretcher->getLatencySeconds() : 0.0;
+        const double latencySec = effectiveStretcherLatencySeconds();
         stemStartSec = ((double) rpBefore - latencySec * origFileSampleRate) / origFileSampleRate;
-        stepSec = (stemBlockDelta / origFileSampleRate) / (double) bufferToFill.numSamples;
+        if (keylock.load() && currentSampleRate > 0.0)
+        {
+            const double totalSpeed = juce::jlimit(0.2, 2.0,
+                1.0 + (double) pitchPercent.load() / 100.0 + (double) pitchBend.load());
+            stepSec = totalSpeed / currentSampleRate;
+        }
+        else
+        {
+            stepSec = (stemBlockDelta / origFileSampleRate) / (double) bufferToFill.numSamples;
+        }
         lastStemStartSec = stemStartSec + stepSec * (double) bufferToFill.numSamples;
     }
     else
@@ -1703,7 +1715,7 @@ void DeckPlayer::applyPendingSeek(double targetSec)
     // getPosition() no son inversas y cada seek relativo se anula (el
     // controlador de fase queda clavado a la latencia del stretcher).
     if (keylock.load())
-        target += stretcher->getLatencySeconds();
+        target += effectiveStretcherLatencySeconds();
 
     int64_t targetSample = (int64_t)(target * sr);
     targetSample = juce::jmax((int64_t)0, targetSample);
@@ -1816,6 +1828,18 @@ void DeckPlayer::drainPendingActions()
     }
 }
 
+double DeckPlayer::effectiveStretcherLatencySeconds() const noexcept
+{
+    if (!keylock.load() || stretcher == nullptr)
+        return 0.0;
+    // Excluir pitchBend transitorio: processPhaseAlign() lee getPosition() para calcular
+    // pitchBend (±5 %), por lo que incluirlo desplazaría outputLatency * pitchBend (~±4.5 ms)
+    // de golpe e inyectaría saltos casi 4x mayores que la banda muerta de 1.2 ms.
+    const double pitchRate = juce::jlimit(0.2, 2.0,
+        1.0 + (double)pitchPercent.load() / 100.0);
+    return stretcher->getLatencySeconds(origFileSampleRate, pitchRate);
+}
+
 double DeckPlayer::getPosition() const
 {
     if (currentSampleRate <= 0.0)
@@ -1825,7 +1849,7 @@ double DeckPlayer::getPosition() const
     const double fileSr = origFileSampleRate > 0.0 ? origFileSampleRate : currentSampleRate;
     double pos = (double)playbackPosSamples.load() / fileSr;
     if (keylock.load() && stretcher != nullptr)
-        pos -= stretcher->getLatencySeconds();
+        pos -= effectiveStretcherLatencySeconds();
     if (pos < 0.0) pos = 0.0;
     return pos;
 }

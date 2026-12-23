@@ -9,11 +9,19 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -98,11 +106,45 @@ bool dirHasAllFour(const juce::File& dir, SpleeterStemEngine::Variant variant)
     return true;
 }
 
+#if JUCE_WINDOWS
+struct CustomOrtWorkerThread
+{
+    std::thread thread;
+};
+
+OrtCustomThreadHandle ortCreateLowPriorityThread(void* /*options*/,
+                                                 OrtThreadWorkerFn workerFn,
+                                                 void* workerParam)
+{
+    auto* handle = new CustomOrtWorkerThread();
+    handle->thread = std::thread([workerFn, workerParam]()
+    {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if (workerFn != nullptr)
+            workerFn(workerParam);
+    });
+    return reinterpret_cast<OrtCustomThreadHandle>(handle);
+}
+
+void ortJoinLowPriorityThread(OrtCustomThreadHandle rawHandle)
+{
+    auto* handle = const_cast<CustomOrtWorkerThread*>(
+        reinterpret_cast<const CustomOrtWorkerThread*>(rawHandle));
+    if (handle != nullptr)
+    {
+        if (handle->thread.joinable())
+            handle->thread.join();
+        delete handle;
+    }
+}
+#endif
+
 } // namespace
 
 struct SpleeterStemEngine::Impl
 {
     OrtEnv* env { nullptr };
+    OrtThreadingOptions* threadingOptions { nullptr };
     OrtSessionOptions* options { nullptr };
     std::array<OrtSession*, 4> sessions { nullptr, nullptr, nullptr, nullptr };
     OrtMemoryInfo* memInfo { nullptr };
@@ -252,8 +294,36 @@ bool SpleeterStemEngine::init(Variant variant, juce::String* errorOut, int maxTh
         return false;
     }
 
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int threads = (maxThreadsOverride > 0)
+        ? std::clamp(maxThreadsOverride, 1, 8)
+        : std::clamp(hw > 0 ? hw / 2 : 4, 4, 6);
+
+    if (impl->env != nullptr && impl->intraThreads != threads)
+    {
+        api->ReleaseEnv(impl->env);
+        impl->env = nullptr;
+    }
+    if (impl->threadingOptions != nullptr)
+    {
+        api->ReleaseThreadingOptions(impl->threadingOptions);
+        impl->threadingOptions = nullptr;
+    }
+
     if (impl->env == nullptr)
-        SP_ORT_CHECK(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "DiscNativeSpleeter", &impl->env), errorOut);
+    {
+        SP_ORT_CHECK(api->CreateThreadingOptions(&impl->threadingOptions), errorOut);
+        (void) api->SetGlobalIntraOpNumThreads(impl->threadingOptions, threads);
+        (void) api->SetGlobalInterOpNumThreads(impl->threadingOptions, 1);
+        (void) api->SetGlobalSpinControl(impl->threadingOptions, 0);
+        (void) api->SetGlobalDenormalAsZero(impl->threadingOptions);
+       #if JUCE_WINDOWS
+        (void) api->SetGlobalCustomCreateThreadFn(impl->threadingOptions, &ortCreateLowPriorityThread);
+        (void) api->SetGlobalCustomJoinThreadFn(impl->threadingOptions, &ortJoinLowPriorityThread);
+       #endif
+        SP_ORT_CHECK(api->CreateEnvWithGlobalThreadPools(
+            ORT_LOGGING_LEVEL_ERROR, "DiscNativeSpleeter", impl->threadingOptions, &impl->env), errorOut);
+    }
 
     if (impl->options != nullptr)
     {
@@ -262,11 +332,9 @@ bool SpleeterStemEngine::init(Variant variant, juce::String* errorOut, int maxTh
     }
     SP_ORT_CHECK(api->CreateSessionOptions(&impl->options), errorOut);
 
-    const int hw = (int) std::thread::hardware_concurrency();
-    const int threads = (maxThreadsOverride > 0)
-        ? std::clamp(maxThreadsOverride, 1, 8)
-        : std::clamp(hw > 0 ? hw / 2 : 4, 4, 6);
     impl->intraThreads = threads;
+    (void) api->DisablePerSessionThreads(impl->options);
+    (void) api->SetSessionExecutionMode(impl->options, ORT_SEQUENTIAL);
     (void) api->SetIntraOpNumThreads(impl->options, threads);
     (void) api->SetInterOpNumThreads(impl->options, 1);
     (void) api->SetSessionGraphOptimizationLevel(impl->options, ORT_ENABLE_ALL);
@@ -386,6 +454,16 @@ void SpleeterStemEngine::shutdown() noexcept
         {
             api->ReleaseMemoryInfo(impl->memInfo);
             impl->memInfo = nullptr;
+        }
+        if (impl->env != nullptr)
+        {
+            api->ReleaseEnv(impl->env);
+            impl->env = nullptr;
+        }
+        if (impl->threadingOptions != nullptr)
+        {
+            api->ReleaseThreadingOptions(impl->threadingOptions);
+            impl->threadingOptions = nullptr;
         }
     }
     if (impl->fftCfg != nullptr) { kiss_fft_free(impl->fftCfg); impl->fftCfg = nullptr; }
@@ -535,7 +613,8 @@ SpleeterStemEngine::SeparationStats SpleeterStemEngine::separateTrackInMemory(
     const CancelFn& shouldCancel,
     const SplitCallback& onBlockReady,
     bool computeFullFloatOutputsForStats,
-    std::array<std::array<std::vector<float>, 2>, 4>* optionalFullFloatOut)
+    std::array<std::array<std::vector<float>, 2>, 4>* optionalFullFloatOut,
+    const std::function<bool()>& shouldYieldDuringPlayback)
 {
     SeparationStats stats;
     stats.usedVariant = impl->activeVariant;
@@ -1017,6 +1096,11 @@ SpleeterStemEngine::SeparationStats SpleeterStemEngine::separateTrackInMemory(
         commitBoundary(sIdx, sIdx + 1);
 
         peakRam = std::max(peakRam, PerfMonitor::readProcessMemoryMB());
+
+        // Ceder brevemente entre splits mientras un deck reproduce para evitar contención
+        // de caché/CPU frente al hilo de audio RT y al Message Thread (UI 30/60 Hz).
+        if (shouldYieldDuringPlayback && shouldYieldDuringPlayback() && !cancelled())
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
 
     stats.inferenceMs = juce::Time::getMillisecondCounterHiRes() - tInf0;

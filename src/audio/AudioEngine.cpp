@@ -1,6 +1,7 @@
 #include "AudioEngine.h"
 #include "AutomixPhaseMath.h"
 #include "../services/PerfMonitor.h"
+#include "../services/StemSeparationService.h"
 #include "ProjectAudioFormats.h"
 #if JUCE_MAC
 #include <CoreAudio/CoreAudio.h>
@@ -71,6 +72,25 @@ double deckSlavePhaseSeconds(const DeckPlayer& slaveDeck, const DeckPlayer& mast
                               ? AutomixPhaseMath::normalizeBeatGridBpmToRef(sOrig, mOrig)
                               : sOrig;
     return AutomixPhaseMath::normalizedPhaseInRealInterval(
+        slaveDeck.getPosition(), slaveDeck.getFirstBeatOffset(), outSlaveFileBeatBpm, realBeatInterval);
+}
+
+double deckMasterBarPhaseSeconds(const DeckPlayer& masterDeck, double realBeatInterval)
+{
+    const double origBpm = masterDeck.getOriginalBpm();
+    return AutomixPhaseMath::normalizedBarPhaseInRealInterval(
+        masterDeck.getPosition(), masterDeck.getFirstBeatOffset(), origBpm, realBeatInterval);
+}
+
+double deckSlaveBarPhaseSeconds(const DeckPlayer& slaveDeck, const DeckPlayer& masterDeck, double realBeatInterval,
+                                double& outSlaveFileBeatBpm)
+{
+    const double mOrig = masterDeck.getOriginalBpm();
+    const double sOrig = slaveDeck.getOriginalBpm();
+    outSlaveFileBeatBpm = (sOrig > 0.0 && mOrig > 0.0)
+                              ? AutomixPhaseMath::normalizeBeatGridBpmToRef(sOrig, mOrig)
+                              : sOrig;
+    return AutomixPhaseMath::normalizedBarPhaseInRealInterval(
         slaveDeck.getPosition(), slaveDeck.getFirstBeatOffset(), outSlaveFileBeatBpm, realBeatInterval);
 }
 
@@ -418,11 +438,19 @@ void AudioEngine::applyControlFilterKnob(int deckIdx, float bipolarVal) noexcept
 
 juce::File AudioEngine::getSettingsFile()
 {
+#if defined(DISCNATIVEPRO_HEADLESS_TEST)
+    auto appData = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("DiscNativePro_HeadlessTest");
+    if (!appData.exists())
+        appData.createDirectory();
+    return appData.getChildFile("settings.json");
+#else
     auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("DiscNativePro");
     if (!appData.exists())
         appData.createDirectory();
     return appData.getChildFile("settings.json");
+#endif
 }
 
 void AudioEngine::appendStemDiagLogSnapshot()
@@ -738,6 +766,8 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
     std::array<SamplerBank::DeckTiming, 2> samplerDecks { samplerTiming(deck1), samplerTiming(deck2) };
 
     // 1. Fetch audio from streaming deck sources
+    StemSeparationService::setAudioPlaybackActive(
+        deck1.isPlaying() || deck2.isPlaying());
     juce::AudioSourceChannelInfo d1Info(&deck1Buffer, 0, numSamples);
     deck1.getNextAudioBlock(d1Info);
 
@@ -1441,6 +1471,19 @@ double AudioEngine::getCurrentPhaseErrorSeconds(int masterDeckIndex, int slaveDe
     }
 
     const double beatInterval = deckBeatInterval(masterDeck);
+    if (automixPhaseLockActive.load(std::memory_order_acquire))
+    {
+        const float xf = currentCrossfaderVal.load(std::memory_order_acquire);
+        const bool slaveInaudible = (slaveDeckIndex == 0) ? (xf >= phaseSilentXf) : (xf <= -phaseSilentXf);
+        if (slaveInaudible)
+        {
+            const double barInterval = 4.0 * beatInterval;
+            const double masterBarPhase = deckMasterBarPhaseSeconds(masterDeck, beatInterval);
+            double slaveFileBpm = 0.0;
+            const double slaveBarPhase = deckSlaveBarPhaseSeconds(slaveDeck, masterDeck, beatInterval, slaveFileBpm);
+            return wrappedPhaseError(masterBarPhase, slaveBarPhase, barInterval);
+        }
+    }
     const double masterPhase = deckMasterPhaseSeconds(masterDeck, beatInterval);
     double slaveFileBpm = 0.0;
     const double slavePhase = deckSlavePhaseSeconds(slaveDeck, masterDeck, beatInterval, slaveFileBpm);
@@ -1726,9 +1769,9 @@ void AudioEngine::processPhaseAlign(double blockDtSec)
         double slaveFileBpm = 0.0;
         const double slavePhase   = deckSlavePhaseSeconds(slaveDeck, masterDeck, beatInterval, slaveFileBpm);
         const double error        = wrappedPhaseError(masterPhase, slavePhase, beatInterval);
-        const double errorAbs     = std::abs(error);
 
-        // Seek silencioso exacto mientras slaveDeck siga inaudible en el lado del master (PreAligning)
+        // Seek silencioso exacto mientras slaveDeck siga inaudible en el lado del master (PreAligning):
+        // Alinea downbeat↔downbeat en compás de 4 tiempos (1↔1) antes de abrir el crossfader.
         const float xf = currentCrossfaderVal.load(std::memory_order_acquire);
         const bool slaveInaudible = (slaveIdx == 0) ? (xf >= phaseSilentXf) : (xf <= -phaseSilentXf);
         if (slaveInaudible && automixSilentSeekSettleBlocks > 0)
@@ -1736,25 +1779,43 @@ void AudioEngine::processPhaseAlign(double blockDtSec)
             --automixSilentSeekSettleBlocks;
             return;
         }
-        if (slaveInaudible && errorAbs > AutomixPhaseMath::kAutomixSilentReanchorSec && automixSilentSeekCount < 6)
+        if (slaveInaudible && automixSilentSeekCount < 6)
         {
-            if (std::abs(automixAppliedNudgeVal) > 1e-7f)
+            const double barInterval    = 4.0 * beatInterval;
+            const double masterBarPhase = deckMasterBarPhaseSeconds(masterDeck, beatInterval);
+            double barSlaveFileBpm = 0.0;
+            const double slaveBarPhase  = deckSlaveBarPhaseSeconds(slaveDeck, masterDeck, beatInterval, barSlaveFileBpm);
+            const double barError       = wrappedPhaseError(masterBarPhase, slaveBarPhase, barInterval);
+            const double barErrorAbs    = std::abs(barError);
+
+            double deltaReal = 0.0;
+            if (barErrorAbs > AutomixPhaseMath::kAutomixBarReanchorSec)
             {
-                slaveDeck.setPitchBend(0.0f);
-                automixAppliedNudgeVal = 0.0f;
+                deltaReal = quantizedSeekDelta(barError, barInterval);
             }
-            const double deltaReal = quantizedSeekDelta(error, beatInterval);
+            else if (barError > AutomixPhaseMath::kAutomixSilentReanchorSec)
+            {
+                // Mismo tiempo del compás (2..15 ms atrás): micro-salto hacia adelante sin avanzar 1 compás entero
+                deltaReal = quantizedSeekDelta(barError, beatInterval);
+            }
+
             if (deltaReal > 0.0)
             {
-                const double scaleToFile = (slaveFileBpm > 0.0 && beatInterval > 0.0)
-                                               ? ((60.0 / slaveFileBpm) / beatInterval)
+                if (std::abs(automixAppliedNudgeVal) > 1e-7f)
+                {
+                    slaveDeck.setPitchBend(0.0f);
+                    automixAppliedNudgeVal = 0.0f;
+                }
+                const double refFileBpm = (barSlaveFileBpm > 0.0) ? barSlaveFileBpm : slaveFileBpm;
+                const double scaleToFile = (refFileBpm > 0.0 && beatInterval > 0.0)
+                                               ? ((60.0 / refFileBpm) / beatInterval)
                                                : 1.0;
                 slaveDeck.seekRelative(deltaReal * scaleToFile, false);
                 automixSilentSeekSettleBlocks = 2;
                 automixPhasePi.reset();
+                ++automixSilentSeekCount;
+                return;
             }
-            ++automixSilentSeekCount;
-            return;
         }
 
         // Lazo PI continuo bloque a bloque hasta !masterDeck.isPlaying(), sin Idle ni inversión Master/Slave,

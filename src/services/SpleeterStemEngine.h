@@ -117,7 +117,8 @@ public:
         const CancelFn& shouldCancel,
         const SplitCallback& onBlockReady,
         bool computeFullFloatOutputsForStats = false,
-        std::array<std::array<std::vector<float>, 2>, 4>* optionalFullFloatOut = nullptr);
+        std::array<std::array<std::vector<float>, 2>, 4>* optionalFullFloatOut = nullptr,
+        const std::function<bool()>& shouldYieldDuringPlayback = {});
 
 private:
     struct Impl;

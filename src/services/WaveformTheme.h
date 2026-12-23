@@ -32,6 +32,7 @@ public:
     static void setMid(int deck, juce::Colour c)  { auto& t = cached(deck); t.mid = c; t.rgbBlended = false; bumpRevision(); saveToDisk(); }
     static void setHigh(int deck, juce::Colour c) { auto& t = cached(deck); t.high = c; t.rgbBlended = false; bumpRevision(); saveToDisk(); }
     static void setRgbBlended(int deck, bool enabled) { auto& t = cached(deck); t.rgbBlended = enabled; bumpRevision(); saveToDisk(); }
+    static void setRuntimePreviewRgbBlended(int deck, bool enabled) { cached(deck).rgbBlended = enabled; bumpRevision(); }
 
     // Preset aplicado únicamente sobre la bandeja indicada.
     static void applyPreset(int deck, int preset);
@@ -71,6 +72,48 @@ public:
             return static_cast<juce::uint8>(juce::jlimit(0, 255, static_cast<int>(std::lround(scaled))));
         };
 
+        return juce::Colour::fromRGB(toByte(r), toByte(g), toByte(b));
+    }
+
+    // Variante espectral para OverviewWaveform (donde 1 px promedia decenas de picos):
+    // evita que pistas comprimidas con graves/medios/agudos altos simultáneos
+    // saturen a blanco sólido RGB(245,245,245).
+    static juce::Colour computeOverviewBlendedRgbColour(float avgLow,
+                                                        float avgMid,
+                                                        float avgHigh,
+                                                        float envelopeTotal) noexcept
+    {
+        const float l = juce::jlimit(0.0f, 1.0f, avgLow);
+        const float m = juce::jlimit(0.0f, 1.0f, avgMid);
+        const float h = juce::jlimit(0.0f, 1.0f, avgHigh);
+        const float env = juce::jlimit(0.0f, 1.0f, envelopeTotal);
+
+        const float floorE = 0.82f * std::min({ l, m, h });
+        const float dl = std::pow(juce::jmax(0.0f, l - floorE), 1.45f);
+        const float dm = std::pow(juce::jmax(0.0f, m - floorE), 1.45f);
+        const float dh = std::pow(juce::jmax(0.0f, h - floorE), 1.45f);
+        const float wSum = dl + dm + dh;
+
+        float r = 0.28f, g = 0.58f, b = 0.85f;
+        if (wSum > 1e-5f)
+        {
+            const float wl = dl / wSum;
+            const float wm = dm / wSum;
+            const float wh = dh / wSum;
+            r = wl * 1.00f + wm * 0.42f + wh * 0.12f;
+            g = wl * 0.14f + wm * 0.96f + wh * 0.64f;
+            b = wl * 0.32f + wm * 0.16f + wh * 1.00f;
+            const float maxRgb = std::max({ r, g, b, 1e-5f });
+            r /= maxRgb;
+            g /= maxRgb;
+            b /= maxRgb;
+        }
+
+        const float brightness = 0.44f + 0.54f * std::pow(env, 0.75f);
+        const auto toByte = [brightness](float v) noexcept -> juce::uint8 {
+            const float scaled = juce::jlimit(0.0f, 1.0f, v) * brightness * 255.0f;
+            return static_cast<juce::uint8>(juce::jlimit(0, 255, static_cast<int>(std::lround(scaled))));
+        };
         return juce::Colour::fromRGB(toByte(r), toByte(g), toByte(b));
     }
 

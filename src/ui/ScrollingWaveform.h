@@ -44,6 +44,21 @@ public:
     void mouseUp(const juce::MouseEvent& e) override;
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
 
+    // Factor de escala temporal respecto al tiempo-archivo según pitchPercent:
+    // mantiene alineado el ritmo real entre decks con distinta velocidad.
+    static double pitchTimeScaleFor(float pitchPercent) noexcept
+    {
+        const double rate = juce::jlimit(0.2, 2.0, 1.0 + static_cast<double>(pitchPercent) / 100.0);
+        return 1.0 / rate;
+    }
+
+    static float projectFileTimeToX(double fileTimeSec, double currentPosSec,
+                                    float centerX, float pixelsPerSec, float pitchPercent) noexcept
+    {
+        const double effPps = static_cast<double>(pixelsPerSec) * pitchTimeScaleFor(pitchPercent);
+        return centerX + static_cast<float>((fileTimeSec - currentPosSec) * effPps);
+    }
+
 private:
     static constexpr int kTileWidthPx = 512;
     static constexpr size_t kMaxCachedTilesPerDeck = 12;
@@ -99,6 +114,8 @@ private:
     bool centeredMirrorMode { false };
     double lastPos1 { -1.0 };
     double lastPos2 { -1.0 };
+    float lastPitch1 { -999.0f }, lastPitch2 { -999.0f };
+    double lastBpm1 { -1.0 }, lastBpm2 { -1.0 };
     juce::uint32 lastSections1 { 0 }, lastSections2 { 0 };
     size_t lastPeaks1 { 0 }, lastPeaks2 { 0 };
     size_t lastVocal1 { 0 }, lastVocal2 { 0 };

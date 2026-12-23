@@ -12,6 +12,7 @@ namespace AutomixPhaseMath
 
     inline constexpr double kAutomixDeadbandSec      = 0.0012; // ~1.2 ms zona muerta (sin vibración +/- enclavado)
     inline constexpr double kAutomixSilentReanchorSec = 0.002; // 2 ms -> seek silencioso exacto en PreAligning
+    inline constexpr double kAutomixBarReanchorSec   = 0.015;  // 15 ms -> salto silencioso de compás (módulo 4 beats = 1<->1)
     inline constexpr double kAutomixMaxNudge         = 0.05;   // +/-5 % pitchBend exclusivo de Automix
     inline constexpr double kAutomixDriftRearmSec    = 0.010;  // 10 ms -> re-arme rápido durante transición
     inline constexpr double kAutomixConvergenceTauSec = 0.050; // ganancia proporcional suave (48 ms -> <1.2 ms en ~0.95 s)
@@ -59,6 +60,30 @@ namespace AutomixPhaseMath
         if (frac < 0.0)
             frac += 1.0;
         return frac * realBeatIntervalSec;
+    }
+
+    // Normaliza una posición de archivo (segundos) según su propio BPM de archivo hacia el
+    // compás real de 4 tiempos [0, 4 * realBeatIntervalSec) del deck maestro (alineación 1<->1).
+    inline double normalizedBarPhaseInRealInterval(double posSec,
+                                                   double firstBeatOffsetSec,
+                                                   double fileBeatBpm,
+                                                   double realBeatIntervalSec) noexcept
+    {
+        const double barIntervalSec = 4.0 * realBeatIntervalSec;
+        if (barIntervalSec <= 0.0)
+            return 0.0;
+        if (fileBeatBpm <= 0.0)
+        {
+            double phase = std::fmod(posSec - firstBeatOffsetSec, barIntervalSec);
+            if (phase < 0.0)
+                phase += barIntervalSec;
+            return phase;
+        }
+        const double beats = (posSec - firstBeatOffsetSec) * (fileBeatBpm / 60.0);
+        double barBeats = std::fmod(beats, 4.0);
+        if (barBeats < 0.0)
+            barBeats += 4.0;
+        return barBeats * realBeatIntervalSec;
     }
 
     inline double normalizeBeatGridBpmToRef(double deckOriginalBpm, double refOriginalBpm) noexcept

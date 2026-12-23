@@ -133,7 +133,7 @@ AutomixTrackInfo AutomixTransitionEngine::buildTrackInfoForDeck(int deckIndex) c
 
 void AutomixTransitionEngine::startMonitoring(int outDeckIdx, int inDeckIdx, const AutomixTransitionRecipe& aiRecipe)
 {
-    stop();
+    resetTransitionRuntime(false);
 
     outDeck = juce::jlimit(0, 1, outDeckIdx);
     inDeck = (outDeck == 0) ? 1 : 0;
@@ -144,6 +144,16 @@ void AutomixTransitionEngine::startMonitoring(int outDeckIdx, int inDeckIdx, con
     audioEngine.setTempoBlend(false);
     audioEngine.setAutomixSessionActive(true);
 
+    auto& deckA = audioEngine.getDeck(outDeck);
+    auto& deckB = audioEngine.getDeck(inDeck);
+    lastOutFileObserved = deckA.getCurrentFile();
+    lastInFileObserved = deckB.getCurrentFile();
+    lastOutUserSeekSerial = deckA.getUserSeekSerial();
+    lastInUserSeekSerial = deckB.getUserSeekSerial();
+    inDeckManualOverride = false;
+    inDeckManualPitchOverride = false;
+    lastInPitchApplied = deckB.getPitchPercent();
+
     lastInBpmObserved = 0.0;
     lastInStructureObserved = false;
     preCueApplied = false;
@@ -151,16 +161,36 @@ void AutomixTransitionEngine::startMonitoring(int outDeckIdx, int inDeckIdx, con
     stemActivatedOnOutDeck = false;
     automixStemPrewarmRequested = false;
 
-    state = State::MonitoringOutDeck;
-    refreshPlanForMonitoring();
+    state = (deckA.isLoaded() && deckB.isLoaded()) ? State::MonitoringOutDeck : State::Standby;
+    if (state == State::MonitoringOutDeck)
+        refreshPlanForMonitoring();
 }
 
-void AutomixTransitionEngine::stop()
+void AutomixTransitionEngine::setArmedStandby(int currentOutDeckIdx)
+{
+    resetTransitionRuntime(false);
+    outDeck = juce::jlimit(0, 1, currentOutDeckIdx);
+    inDeck = (outDeck == 0) ? 1 : 0;
+    audioEngine.setTempoBlend(false);
+    audioEngine.setAutomixSessionActive(true);
+    activePlan = AutomixTransitionPlan{};
+    lastOutFileObserved = audioEngine.getDeck(outDeck).getCurrentFile();
+    lastInFileObserved = audioEngine.getDeck(inDeck).getCurrentFile();
+    lastOutUserSeekSerial = audioEngine.getDeck(outDeck).getUserSeekSerial();
+    lastInUserSeekSerial = audioEngine.getDeck(inDeck).getUserSeekSerial();
+    inDeckManualOverride = false;
+    inDeckManualPitchOverride = false;
+    preCueApplied = false;
+    state = State::Standby;
+}
+
+void AutomixTransitionEngine::resetTransitionRuntime(bool deactivateSession)
 {
     audioEngine.cancelAtomicSlamCut();
     audioEngine.disarmPhaseAlign();
     audioEngine.setAutomixTransitionActive(false);
-    audioEngine.setAutomixSessionActive(false);
+    if (deactivateSession)
+        audioEngine.setAutomixSessionActive(false);
     audioEngine.resetAutomixManualXfOverride();
     audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
 
@@ -170,12 +200,19 @@ void AutomixTransitionEngine::stop()
         restoreNeutralState(1);
     }
 
-    state = State::Idle;
-    activePlan = AutomixTransitionPlan{};
     echoArmedOnOutDeck = false;
     stemActivatedOnOutDeck = false;
     automixStemPrewarmRequested = false;
+}
+
+void AutomixTransitionEngine::stop()
+{
+    resetTransitionRuntime(true);
+    state = State::Idle;
+    activePlan = AutomixTransitionPlan{};
     preCueApplied = false;
+    inDeckManualOverride = false;
+    inDeckManualPitchOverride = false;
 }
 
 void AutomixTransitionEngine::refreshPlanForMonitoring()
@@ -191,6 +228,8 @@ void AutomixTransitionEngine::refreshPlanForMonitoring()
     recipe.preferredBeats = AudioEngine::getAutomixTransitionBeatsSetting();
     activePlan = planTransition(infoA, infoB, deckB.getPitchRange(), recipe, getMixPointModeSetting());
 
+    lastOutFileObserved = deckA.getCurrentFile();
+    lastInFileObserved = deckB.getCurrentFile();
     lastOutBpmObserved = deckA.getBpm();
     lastOutOffsetObserved = deckA.getFirstBeatOffset();
     lastOutStructureObserved = deckA.hasTrackStructure();
@@ -199,8 +238,12 @@ void AutomixTransitionEngine::refreshPlanForMonitoring()
     lastInStructureObserved = deckB.hasTrackStructure();
 
     // Prohibido modificar pitch/BPM del saliente (outDeck); preparar KeyLock + BPM únicamente en B
-    deckB.setKeylock(true);
-    deckB.setPitchPercent(activePlan.deckBPitchPercent);
+    if (!inDeckManualPitchOverride)
+    {
+        deckB.setKeylock(true);
+        deckB.setPitchPercent(activePlan.deckBPitchPercent);
+        lastInPitchApplied = activePlan.deckBPitchPercent;
+    }
     applyPreCueForIncomingDeck();
 }
 
@@ -253,14 +296,18 @@ bool AutomixTransitionEngine::triggerMixNow()
 
 void AutomixTransitionEngine::applyPreCueForIncomingDeck()
 {
+    if (inDeckManualOverride)
+        return;
+
     auto& deckB = audioEngine.getDeck(inDeck);
     if (!deckB.isLoaded() || deckB.isPlaying() || !activePlan.valid)
         return;
 
     const double targetPos = juce::jlimit(0.0, std::max(0.0, deckB.getLengthInSeconds() - 1.0), activePlan.mixInSeconds);
-    if (!preCueApplied || std::abs(deckB.getPosition() - targetPos) > 0.10)
+    if (!preCueApplied)
     {
         deckB.setPosition(targetPos, false);
+        lastInUserSeekSerial = deckB.getUserSeekSerial();
         preCueApplied = true;
     }
 }
@@ -302,7 +349,8 @@ void AutomixTransitionEngine::finishTransition()
     audioEngine.cancelAtomicSlamCut();
     audioEngine.disarmPhaseAlign();
     audioEngine.setAutomixTransitionActive(false);
-    audioEngine.setAutomixSessionActive(false);
+    // La sesión Automix permanece armada (Standby) hasta pulsar Detener Automix explícitamente
+    audioEngine.setAutomixSessionActive(true);
     audioEngine.resetAutomixManualXfOverride();
     audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
 
@@ -323,8 +371,13 @@ void AutomixTransitionEngine::finishTransition()
     }
 
     const int completedNewActive = inDeck;
-    state = State::Idle;
+    state = State::Standby;
     activePlan = AutomixTransitionPlan{};
+    lastOutFileObserved = deckA.getCurrentFile();
+    lastInFileObserved = deckB.getCurrentFile();
+    inDeckManualOverride = false;
+    inDeckManualPitchOverride = false;
+    preCueApplied = false;
 
     if (onTransitionComplete)
         onTransitionComplete(completedNewActive);
@@ -332,24 +385,111 @@ void AutomixTransitionEngine::finishTransition()
 
 void AutomixTransitionEngine::update()
 {
+    updateAtMs(juce::Time::getMillisecondCounter());
+}
+
+void AutomixTransitionEngine::updateAtMs(juce::uint32 nowMs)
+{
     if (state == State::Idle)
         return;
+
+    // Mantener siempre encendida la sesión Automix mientras no se pulse Detener explícitamente
+    if (!audioEngine.isAutomixActive())
+        audioEngine.setAutomixSessionActive(true);
 
     auto& deckA = audioEngine.getDeck(outDeck);
     auto& deckB = audioEngine.getDeck(inDeck);
 
+    if (state == State::Standby)
+    {
+        if (deckA.isLoaded() && deckB.isLoaded())
+        {
+            const bool outChanged = (deckA.getCurrentFile() != lastOutFileObserved);
+            const bool inChanged = (deckB.getCurrentFile() != lastInFileObserved);
+            if (outChanged || inChanged)
+            {
+                if (inChanged)
+                {
+                    preCueApplied = false;
+                    inDeckManualOverride = false;
+                    inDeckManualPitchOverride = false;
+                    lastInUserSeekSerial = deckB.getUserSeekSerial();
+                    lastInPitchApplied = deckB.getPitchPercent();
+                }
+                if (outChanged)
+                {
+                    lastOutUserSeekSerial = deckA.getUserSeekSerial();
+                    automixStemPrewarmRequested = false;
+                    echoArmedOnOutDeck = false;
+                }
+                state = State::MonitoringOutDeck;
+                refreshPlanForMonitoring();
+            }
+        }
+        return;
+    }
+
     if (!deckA.isLoaded())
     {
-        state = State::Idle;
+        if (state == State::PreAligning || state == State::Crossfading || state == State::PreEchoSlamCut)
+            resetTransitionRuntime(false);
+        state = State::Standby;
+        return;
+    }
+
+    if (state == State::ManualCrossfaderWait)
+    {
+        const float xf = audioEngine.getMixer().getCrossfader();
+        if (deckB.isLoaded() && deckB.isPlaying()
+            && (!deckA.isPlaying() || std::abs(xf - targetCrossfader) <= 0.05f))
+        {
+            finishTransition();
+            return;
+        }
+        if (deckA.isLoaded() && std::abs(xf - startCrossfader) <= 0.05f && !deckB.isPlaying())
+        {
+            state = deckB.isLoaded() ? State::MonitoringOutDeck : State::Standby;
+            if (state == State::MonitoringOutDeck)
+                refreshPlanForMonitoring();
+        }
         return;
     }
 
     if (state == State::MonitoringOutDeck)
     {
         if (!deckB.isLoaded())
+        {
+            state = State::Standby;
             return;
+        }
 
-        // Si el análisis asíncrono (o grid/pitch) de A o B llegó o cambió mientras B espera, replanificar B sin tocar A
+        // Respetar intervención manual en NEXT (CUE, seek, scratch, pitch) sin sobrescribirla
+        const juce::uint32 curInSeek = deckB.getUserSeekSerial();
+        if (curInSeek != lastInUserSeekSerial || deckB.isScratching())
+        {
+            lastInUserSeekSerial = curInSeek;
+            inDeckManualOverride = true;
+        }
+        if (!inDeckManualPitchOverride && std::abs(deckB.getPitchPercent() - lastInPitchApplied) > 0.05f)
+            inDeckManualPitchOverride = true;
+
+        const bool outFileChanged = (deckA.getCurrentFile() != lastOutFileObserved);
+        const bool inFileChanged = (deckB.getCurrentFile() != lastInFileObserved);
+        if (inFileChanged)
+        {
+            preCueApplied = false;
+            inDeckManualOverride = false;
+            inDeckManualPitchOverride = false;
+            lastInUserSeekSerial = deckB.getUserSeekSerial();
+        }
+        if (outFileChanged)
+        {
+            lastOutUserSeekSerial = deckA.getUserSeekSerial();
+            automixStemPrewarmRequested = false;
+            echoArmedOnOutDeck = false;
+        }
+
+        // Si el análisis asíncrono (o grid/pitch/archivo) de A o B llegó o cambió mientras B espera, replanificar B sin tocar A
         const double curOutBpm = deckA.getBpm();
         const double curOutOffset = deckA.getFirstBeatOffset();
         const bool curOutStruct = deckA.hasTrackStructure();
@@ -357,6 +497,8 @@ void AutomixTransitionEngine::update()
         const double curInOffset = deckB.getFirstBeatOffset();
         const bool curInStruct = deckB.hasTrackStructure();
         if (!activePlan.valid
+            || outFileChanged
+            || inFileChanged
             || std::abs(curOutBpm - lastOutBpmObserved) > 0.02
             || std::abs(curOutOffset - lastOutOffsetObserved) > 0.002
             || curOutStruct != lastOutStructureObserved
@@ -366,10 +508,12 @@ void AutomixTransitionEngine::update()
         {
             refreshPlanForMonitoring();
         }
-        else if (!preCueApplied)
+        else if (!preCueApplied && !inDeckManualOverride)
         {
             applyPreCueForIncomingDeck();
         }
+
+        lastOutUserSeekSerial = deckA.getUserSeekSerial();
 
         const double bpmA = (deckA.getOriginalBpm() > 40.0) ? deckA.getOriginalBpm() : 120.0;
         const double beatSec = 60.0 / bpmA;
@@ -407,6 +551,8 @@ void AutomixTransitionEngine::update()
         startCrossfader = (outDeck == 0) ? -1.0f : 1.0f;
         targetCrossfader = (outDeck == 0) ? 1.0f : -1.0f;
 
+        const double chosenMixInSec = inDeckManualOverride ? deckB.getPosition() : activePlan.mixInSeconds;
+
         if (activePlan.type == AutomixTransitionType::SlamCut || outEnded)
         {
             audioEngine.cancelPitchGlide(outDeck);
@@ -424,8 +570,10 @@ void AutomixTransitionEngine::update()
                 echoArmedOnOutDeck = true;
             }
 
-            audioEngine.armAtomicSlamCut(outDeck, inDeck, cutAt, activePlan.mixInSeconds, targetCrossfader);
-            transitionStartMs = juce::Time::getMillisecondCounter();
+            audioEngine.armAtomicSlamCut(outDeck, inDeck, cutAt,
+                                         inDeckManualOverride ? -1.0 : chosenMixInSec,
+                                         targetCrossfader);
+            transitionStartMs = nowMs;
             transitionDurationSec = std::max(0.5, echoPreSec + 1.0);
             state = State::PreEchoSlamCut;
             return;
@@ -457,22 +605,30 @@ void AutomixTransitionEngine::update()
         }
 
         audioEngine.releaseAiBaseLoop(inDeck);
-        deckB.setKeylock(true);
-        deckB.setPitchPercent(activePlan.deckBPitchPercent);
-        // Retroceder 1-2 beats si mixInSeconds lo permite para cruzar el mixIn justo al abrir fader,
-        // siempre con userInitiated = false para no desarmar processPhaseAlign().
-        const double preCuePos = (activePlan.mixInSeconds >= preAlignLeadSec + 0.1)
-                                     ? (activePlan.mixInSeconds - preAlignLeadSec)
-                                     : activePlan.mixInSeconds;
-        if (std::abs(deckB.getPosition() - preCuePos) > 0.04)
-            deckB.setPosition(preCuePos, false);
+        if (!inDeckManualPitchOverride)
+        {
+            deckB.setKeylock(true);
+            deckB.setPitchPercent(activePlan.deckBPitchPercent);
+            lastInPitchApplied = activePlan.deckBPitchPercent;
+        }
 
-        if (!deckB.isPitchClamped())
-            audioEngine.armAutomixPhaseLock(outDeck, inDeck);
+        // Si el usuario buscó el golpe/cue a mano en NEXT, respetar su posición sin pisarle el cursor
+        if (!inDeckManualOverride)
+        {
+            const double preCuePos = (activePlan.mixInSeconds >= preAlignLeadSec + 0.1)
+                                         ? (activePlan.mixInSeconds - preAlignLeadSec)
+                                         : activePlan.mixInSeconds;
+            if (std::abs(deckB.getPosition() - preCuePos) > 0.04)
+                deckB.setPosition(preCuePos, false);
+
+            if (!deckB.isPitchClamped())
+                audioEngine.armAutomixPhaseLock(outDeck, inDeck);
+        }
         deckB.play();
 
-        preAlignStartMs = juce::Time::getMillisecondCounter();
+        preAlignStartMs = nowMs;
         preAlignTriggerSec = triggerAt;
+        lastOutUserSeekSerial = deckA.getUserSeekSerial();
         state = State::PreAligning;
         return;
     }
@@ -486,8 +642,7 @@ void AutomixTransitionEngine::update()
             audioEngine.disarmPhaseAlign();
             restoreNeutralState(outDeck);
             restoreNeutralState(inDeck);
-            state = State::Idle;
-            activePlan = AutomixTransitionPlan{};
+            state = State::ManualCrossfaderWait;
             if (onManualCrossfaderOverride)
                 onManualCrossfaderOverride();
             return;
@@ -499,6 +654,31 @@ void AutomixTransitionEngine::update()
             audioEngine.disarmPhaseAlign();
             restoreNeutralState(outDeck);
             restoreNeutralState(inDeck);
+            state = State::Standby;
+            return;
+        }
+
+        const double bpmA = (deckA.getBpm() > 40.0) ? deckA.getBpm()
+                                                    : ((deckA.getOriginalBpm() > 40.0) ? deckA.getOriginalBpm() : 120.0);
+        const double beatSec = 60.0 / bpmA;
+        const double posA = deckA.getPosition();
+        const double durA = deckA.getLengthInSeconds();
+        const double preAlignLeadSec = juce::jlimit(0.60, 1.50, 2.0 * beatSec);
+        const double enterWindowAt = std::max(0.0, preAlignTriggerSec - preAlignLeadSec);
+
+        // Si el usuario retrocedió ON AIR antes de la ventana o lo pausó manualmente, volver a MonitoringOutDeck sin apagar Automix
+        const bool outRewoundBeforeWindow = (posA < enterWindowAt - 0.35);
+        const bool outManuallyPausedMidTrack = (!deckA.isPlaying() && durA > 0.0 && posA < durA - 0.15);
+        if (outRewoundBeforeWindow || outManuallyPausedMidTrack)
+        {
+            if (deckB.isPlaying() && !inDeckManualOverride)
+                deckB.pause();
+            audioEngine.setAutomixTransitionActive(false);
+            audioEngine.disarmPhaseAlign();
+            restoreNeutralState(outDeck);
+            restoreNeutralState(inDeck);
+            audioEngine.setCrossfader(startCrossfader, true);
+            lastOutUserSeekSerial = deckA.getUserSeekSerial();
             state = State::MonitoringOutDeck;
             return;
         }
@@ -506,24 +686,23 @@ void AutomixTransitionEngine::update()
         // Mantener B inaudible mientras el sincronizador realiza el seek silencioso exacto (< 2 ms)
         audioEngine.setCrossfader(startCrossfader, true);
 
-        const double bpmA = (deckA.getBpm() > 40.0) ? deckA.getBpm()
-                                                    : ((deckA.getOriginalBpm() > 40.0) ? deckA.getOriginalBpm() : 120.0);
-        const double beatSec = 60.0 / bpmA;
-        const double posA = deckA.getPosition();
-        const double durA = deckA.getLengthInSeconds();
         const bool outEnded = !deckA.isPlaying() && durA > 0.0 && posA >= durA - 0.15;
-        const double preAlignElapsed = static_cast<double>(juce::Time::getMillisecondCounter() - preAlignStartMs) * 0.001;
+        const double preAlignElapsed = static_cast<double>(nowMs - preAlignStartMs) * 0.001;
         const double errAbs = std::abs(audioEngine.getCurrentPhaseErrorSeconds(outDeck, inDeck));
 
-        if (!deckB.isPitchClamped() && !audioEngine.isAutomixPhaseLockActive())
+        if (!inDeckManualOverride && !inDeckManualPitchOverride
+            && !deckB.isPitchClamped() && !audioEngine.isAutomixPhaseLockActive())
+        {
             audioEngine.armAutomixPhaseLock(outDeck, inDeck);
+        }
 
         const bool readyToOpenFader = outEnded
-            || (posA >= preAlignTriggerSec && (errAbs < 0.002 || preAlignElapsed >= 1.8 || deckB.isPitchClamped()));
+            || (posA >= preAlignTriggerSec
+                && (inDeckManualOverride || errAbs < 0.002 || preAlignElapsed >= 1.8 || deckB.isPitchClamped()));
         if (!readyToOpenFader)
             return;
 
-        transitionStartMs = juce::Time::getMillisecondCounter();
+        transitionStartMs = nowMs;
         transitionDurationSec = juce::jlimit(2.5, 32.0, activePlan.transitionBeats * beatSec);
         bassSwapDownbeatSec = AutomixCrossfadeMath::computeCentralDownbeatSec(
             posA, deckA.getFirstBeatOffset(), beatSec, activePlan.transitionBeats);
@@ -536,7 +715,7 @@ void AutomixTransitionEngine::update()
     if (state == State::PreEchoSlamCut)
     {
         const bool cutDone = audioEngine.consumeAtomicSlamCutCompleted();
-        const double elapsedSec = static_cast<double>(juce::Time::getMillisecondCounter() - transitionStartMs) * 0.001;
+        const double elapsedSec = static_cast<double>(nowMs - transitionStartMs) * 0.001;
         if (cutDone || !deckA.isPlaying() || elapsedSec > transitionDurationSec + 1.0)
         {
             if (!cutDone)
@@ -544,7 +723,7 @@ void AutomixTransitionEngine::update()
                 deckA.pause();
                 if (deckB.isLoaded())
                 {
-                    if (std::abs(deckB.getPosition() - activePlan.mixInSeconds) > 0.05)
+                    if (!inDeckManualOverride && std::abs(deckB.getPosition() - activePlan.mixInSeconds) > 0.05)
                         deckB.setPosition(activePlan.mixInSeconds, false);
                     deckB.play();
                 }
@@ -556,7 +735,7 @@ void AutomixTransitionEngine::update()
 
     if (state == State::Crossfading)
     {
-        // Prioridad manual absoluta: si el usuario mueve el crossfader, ceder sin pelear y restaurar EQ
+        // Prioridad manual: ceder el control de este fade puntual sin apagar el modo Automix
         if (audioEngine.consumeAutomixManualXfOverride())
         {
             audioEngine.getMixer().setAutomixOrganicCurve(false, outDeck);
@@ -564,14 +743,13 @@ void AutomixTransitionEngine::update()
             audioEngine.disarmPhaseAlign();
             restoreNeutralState(outDeck);
             restoreNeutralState(inDeck);
-            state = State::Idle;
-            activePlan = AutomixTransitionPlan{};
+            state = State::ManualCrossfaderWait;
             if (onManualCrossfaderOverride)
                 onManualCrossfaderOverride();
             return;
         }
 
-        const double elapsedSec = static_cast<double>(juce::Time::getMillisecondCounter() - transitionStartMs) * 0.001;
+        const double elapsedSec = static_cast<double>(nowMs - transitionStartMs) * 0.001;
         const float progress = static_cast<float>(juce::jlimit(0.0, 1.0, elapsedSec / std::max(0.5, transitionDurationSec)));
         const float tSmooth = AutomixCrossfadeMath::smoothstep01(progress);
 

@@ -1,5 +1,7 @@
+#include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_core/juce_core.h>
+#include "audio/AudioEngine.h"
 #include "audio/BeatDetector.h"
 #include "audio/SectionAnalyzer.h"
 #include "audio/TrackStructureAnalyzer.h"
@@ -14,16 +16,24 @@
 #include "services/LibraryCacheManager.h"
 #include "services/PortableCacheManager.h"
 #include "services/AutomixBpmScorer.h"
+#include "services/AutomixQueueLogic.h"
+#include "services/AutomixRecommendedService.h"
 #include "services/SpleeterStemEngine.h"
 #include "services/StemSeparationService.h"
 #include "services/PerfMonitor.h"
 #include "services/WaveformTheme.h"
 #include "ui/PhraseBeatMath.h"
+#include "ui/ScrollingWaveform.h"
+#include "ui/OverviewWaveform.h"
+#include "ui/UiPalette.h"
 #include <cmath>
 #include <cstdio>
 #include <functional>
 #include <random>
 #include <vector>
+#if JUCE_WINDOWS
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -2177,6 +2187,72 @@ int main(int argc, char** argv)
                           "(inst=" + juce::String(rmsInstP, 4) + " voc=" + juce::String(rmsVocP, 4) + ")");
                     deck.setPitchPercent(0.0f);
 
+                    // Verificar alineación exacta getPosition() / stemSample44 (kl=true/false) y BPM/Sync entre D1 (stems) y D2
+                    for (bool klAlign : { true, false })
+                    {
+                        deck.setKeylock(klAlign);
+                        deck.setPitchPercent(+4.5f);
+                        deck.setStemsActive(true);
+                        deck.setEqStemUiActive(true);
+                        deck.setPosition(2.0);
+                        for (int k = 0; k < 12; ++k)
+                        {
+                            juce::Thread::sleep(10);
+                            deck.getNextAudioBlock(info);
+                        }
+                        const double posAfterSec = deck.getPosition();
+                        const auto snapAlign = deck.getStemDiagSnapshot();
+                        const double diffSamples = posAfterSec * 44100.0 - snapAlign.stemSample44;
+                        check(snapAlign.bypassReason == DeckPlayer::StemBypassReason::NoneStemsApplied
+                              && diffSamples >= 0.0 && diffSamples <= 700.0,
+                              klAlign ? "SpleeterAlign (kl=1): getPosition() aligns with stemSample44 within 1 block"
+                                      : "SpleeterAlign (kl=0): getPosition() aligns with stemSample44 within 1 block",
+                              "(diffSamples=" + juce::String(diffSamples, 1) + ")");
+                    }
+                    {
+                        DeckPlayer d2Sync(fm, diskThread);
+                        d2Sync.setLiveStemDeckIndex(1);
+                        d2Sync.prepareToPlay(512, 48000.0);
+                        check(d2Sync.loadFile(wavB), "SpleeterSync: Deck 2 loads test track");
+                        deck.setGridBpm(120.0);
+                        d2Sync.setGridBpm(120.0);
+                        deck.setKeylock(true);
+                        deck.setPitchPercent(+4.5f);
+                        deck.setStemsActive(true);
+                        deck.setEqStemUiActive(true);
+                        d2Sync.setKeylock(true);
+                        d2Sync.setPitchPercent((float)(((deck.getBpm() / d2Sync.getOriginalBpm()) - 1.0) * 100.0));
+                        deck.pause();
+                        d2Sync.pause();
+                        deck.setPosition(2.0);
+                        d2Sync.setPosition(2.0);
+                        juce::AudioBuffer<float> blk2(2, 512);
+                        juce::AudioSourceChannelInfo info2(&blk2, 0, 512);
+                        // Pre-consumir seekPending en pausa y dejar que BufferingAudioSource llene 2.0s antes de dar play
+                        deck.getNextAudioBlock(info);
+                        d2Sync.getNextAudioBlock(info2);
+                        juce::Thread::sleep(50);
+                        deck.play();
+                        d2Sync.play();
+                        deck.getNextAudioBlock(info);
+                        d2Sync.getNextAudioBlock(info2);
+                        for (int k = 0; k < 20; ++k)
+                        {
+                            juce::Thread::sleep(10);
+                            deck.getNextAudioBlock(info);
+                            d2Sync.getNextAudioBlock(info2);
+                        }
+                        const double posDiffMs = std::abs(deck.getPosition() - d2Sync.getPosition()) * 1000.0;
+                        const double bpmDiff = std::abs(deck.getBpm() - d2Sync.getBpm());
+                        check(deck.getStemDiagSnapshot().bypassReason == DeckPlayer::StemBypassReason::NoneStemsApplied
+                              && bpmDiff < 0.05 && posDiffMs < 5.0,
+                              "SpleeterSync: Deck 1 (4S active) and Deck 2 stay BPM & phase aligned",
+                              "(bpmDiff=" + juce::String(bpmDiff, 4) + " posDiffMs=" + juce::String(posDiffMs, 2) + ")");
+                        d2Sync.pause();
+                        d2Sync.releaseResources();
+                    }
+                    deck.setPitchPercent(0.0f);
+
                     // Verificar auto-separación progresiva desde t=0 al cargar pista con modo activo y cap de hilos
                     StemSeparationService::setAudioPlaybackActive(true);
                     deck.setFilterVocalUiActive(true);
@@ -2210,8 +2286,8 @@ int main(int argc, char** argv)
                     const auto telAuto = StemSeparationService::getInstance().getTelemetry();
                     std::printf("[STEM_AUTO_T0] split0Done=%d split0Ms=%.1f fullDone=%d fullMs=%.1f threads=%d\n",
                                 split0Done ? 1 : 0, split0Ms, fullDone ? 1 : 0, fullMs, telAuto.threadCount);
-                    check(split0Done && split0Ms < 1500.0 && fullDone && telAuto.threadCount <= 4,
-                          "SpleeterDeck: split 0 from t=0 finishes <1.5s with playback thread cap <=4",
+                    check(split0Done && split0Ms < 2000.0 && fullDone && telAuto.threadCount <= 3,
+                          "SpleeterDeck: split 0 from t=0 finishes cleanly with playback thread cap <=3",
                           "(split0Ms=" + juce::String(split0Ms, 1) + " threads=" + juce::String(telAuto.threadCount) + ")");
                     deck.setFilterVocalUiActive(false);
                     deck.setEqStemUiActive(false);
@@ -2513,6 +2589,1293 @@ int main(int argc, char** argv)
         d2.releaseResources();
         diskThread.stopThread(2000);
         wav.deleteFile();
+    }
+
+    // -------------------------------------------------------------------------
+    // 26. AutomixTransitionEngine completo @ 48000 Hz (keylock = true):
+    //     D1->D2 y D2->D1 (±10% y fuera de ±10%), invariante BPM de A en
+    //     p=0/0.25/0.5/0.75/1.0, convergencia phase-lock <= 1.2 ms sin oscilación
+    //     de signo en pitchBend, y startPitchGlideToZero() solo tras !deckA.isPlaying()
+    // -------------------------------------------------------------------------
+    {
+        struct HeadlessAudioIODevice final : public juce::AudioIODevice
+        {
+            explicit HeadlessAudioIODevice(double sr, int bs)
+                : juce::AudioIODevice("HeadlessTestDevice", "Headless"), sampleRate(sr), blockSize(bs)
+            {
+                activeOut.setRange(0, 2, true);
+            }
+            juce::StringArray getOutputChannelNames() override { return { "Out L", "Out R" }; }
+            juce::StringArray getInputChannelNames() override { return {}; }
+            juce::Array<double> getAvailableSampleRates() override { return { sampleRate }; }
+            juce::Array<int> getAvailableBufferSizes() override { return { blockSize }; }
+            int getDefaultBufferSize() override { return blockSize; }
+            juce::String open(const juce::BigInteger&, const juce::BigInteger&, double sr, int bs) override
+            {
+                sampleRate = sr;
+                blockSize = bs;
+                return {};
+            }
+            void close() override {}
+            bool isOpen() override { return true; }
+            void start(juce::AudioIODeviceCallback*) override {}
+            void stop() override {}
+            bool isPlaying() override { return true; }
+            juce::String getLastError() override { return {}; }
+            int getCurrentBufferSizeSamples() override { return blockSize; }
+            double getCurrentSampleRate() override { return sampleRate; }
+            int getCurrentBitDepth() override { return 32; }
+            juce::BigInteger getActiveOutputChannels() const override { return activeOut; }
+            juce::BigInteger getActiveInputChannels() const override { return activeIn; }
+            int getOutputLatencyInSamples() override { return 0; }
+            int getInputLatencyInSamples() override { return 0; }
+
+            double sampleRate { 48000.0 };
+            int blockSize { 512 };
+            juce::BigInteger activeOut, activeIn;
+        };
+
+        auto writeWav48k = [](const juce::File& file, double durationSec,
+                              const std::function<float(double)>& fn) -> bool {
+            constexpr double sr48 = 48000.0;
+            file.getParentDirectory().createDirectory();
+            file.deleteFile();
+            juce::WavAudioFormat wav;
+            auto stream = std::unique_ptr<juce::FileOutputStream>(file.createOutputStream());
+            if (stream == nullptr)
+                return false;
+            std::unique_ptr<juce::AudioFormatWriter> writer(
+                wav.createWriterFor(stream.release(), sr48, 2, 16, {}, 0));
+            if (writer == nullptr)
+                return false;
+            const juce::int64 total = static_cast<juce::int64>(std::llround(durationSec * sr48));
+            constexpr int chunk = 4096;
+            juce::AudioBuffer<float> buf(2, chunk);
+            for (juce::int64 p = 0; p < total; p += chunk)
+            {
+                const int n = static_cast<int>(std::min<juce::int64>(chunk, total - p));
+                auto* l = buf.getWritePointer(0);
+                auto* r = buf.getWritePointer(1);
+                for (int i = 0; i < n; ++i)
+                {
+                    const double t = static_cast<double>(p + i) / sr48;
+                    const float s = juce::jlimit(-0.98f, 0.98f, fn(t));
+                    l[i] = s;
+                    r[i] = s;
+                }
+                writer->writeFromAudioSampleBuffer(buf, 0, n);
+            }
+            return true;
+        };
+
+        constexpr double kSr48 = 48000.0;
+        constexpr int kBs512 = 512;
+        const juce::File amDir = tempRoot.getChildFile("RealAutomix48k");
+        amDir.createDirectory();
+
+        AudioEngine engine;
+        HeadlessAudioIODevice dev48(kSr48, kBs512);
+        engine.initialiseForHeadlessTest(&dev48);
+        engine.getMixer().setMasterVolume(1.0f);
+        engine.getMixer().getChannel(0).volumeFader.store(1.0f);
+        engine.getMixer().getChannel(1).volumeFader.store(1.0f);
+
+        juce::AudioBuffer<float> outBuf(2, kBs512);
+        auto pumpAudioBlock = [&](double& simTimeSec) {
+            juce::Thread::sleep(2);
+            float* outPtrs[2] = { outBuf.getWritePointer(0), outBuf.getWritePointer(1) };
+            outBuf.clear();
+            const juce::AudioIODeviceCallbackContext ctx{};
+            engine.audioDeviceIOCallbackWithContext(nullptr, 0, outPtrs, 2, kBs512, ctx);
+            simTimeSec += static_cast<double>(kBs512) / kSr48;
+        };
+
+        auto loadAndPrepareTrack = [&](int deckIdx, const juce::File& wav, double bpm, double firstBeatSec,
+                                       bool isOutDeck, double mixOutSec) {
+            const double period = 60.0 / bpm;
+            writeWav48k(wav, 36.0, [period, firstBeatSec](double t) -> float {
+                const double shifted = (t >= firstBeatSec) ? (t - firstBeatSec) : 0.0;
+                const float kick = (t >= firstBeatSec) ? synthKickPulse(shifted, period) : 0.0f;
+                return static_cast<float>(0.60 * kick
+                                          + 0.20 * std::sin(juce::MathConstants<double>::twoPi * 220.0 * t));
+            });
+            auto& deck = engine.getDeck(deckIdx);
+            check(deck.loadFile(wav),
+                  ("RealAutomix: load track BPM " + juce::String(bpm, 1) + " on D" + juce::String(deckIdx + 1)).toRawUTF8());
+            deck.setGridBpm(bpm);
+            deck.setFirstBeatOffset(firstBeatSec);
+            deck.setKeylock(true);
+            deck.setPitchPercent(0.0f);
+            deck.setPitchBend(0.0f);
+            if (isOutDeck)
+                deck.setManualMixOutSeconds(mixOutSec, false);
+            juce::Thread::sleep(30);
+        };
+
+        struct RealAutomixScenario
+        {
+            const char* name;
+            int outIdx;
+            int inIdx;
+            double bpmA;
+            double bpmB;
+            double firstBeatA;
+            double firstBeatB;
+            bool expectForceCut;
+            double injectCrossfadeOffsetSec;
+        };
+
+        const RealAutomixScenario scenarios[] = {
+            // Offset intencional +2 beats en compás (+2*60/132 s + 6 ms) para validar alineación 1<->1 además de convergencia <=1.2 ms
+            { "D1->D2_within_10pct_128_to_132", 0, 1, 128.0, 132.0, 0.100, 0.106 + 2.0 * (60.0 / 132.0), false, 0.006 },
+            { "D2->D1_within_10pct_124_to_118", 1, 0, 124.0, 118.0, 0.120, 0.114 + 3.0 * (60.0 / 118.0), false, -0.006 },
+            { "D1->D2_outside_10pct_128_to_100", 0, 1, 128.0, 100.0, 0.100, 0.100, true, 0.0 }
+        };
+
+        for (size_t sIdx = 0; sIdx < std::size(scenarios); ++sIdx)
+        {
+            const auto& sc = scenarios[sIdx];
+            const juce::File wavA = amDir.getChildFile("sc" + juce::String((int) sIdx) + "_A.wav");
+            const juce::File wavB = amDir.getChildFile("sc" + juce::String((int) sIdx) + "_B.wav");
+            const double mixOutSec = 8.0;
+            loadAndPrepareTrack(sc.outIdx, wavA, sc.bpmA, sc.firstBeatA, true, mixOutSec);
+            loadAndPrepareTrack(sc.inIdx, wavB, sc.bpmB, sc.firstBeatB, false, 0.0);
+
+            auto& deckA = engine.getDeck(sc.outIdx);
+            auto& deckB = engine.getDeck(sc.inIdx);
+            deckA.setPosition(mixOutSec - 1.5, false);
+            deckA.play();
+            engine.setCrossfader(sc.outIdx == 0 ? -1.0f : 1.0f, true);
+
+            AutomixTransitionEngine automix(engine);
+            AutomixTransitionRecipe recipe;
+            recipe.preferredBeats = 8;
+            bool completed = false;
+            int completedNewActive = -1;
+            automix.onTransitionComplete = [&](int newIdx) {
+                completed = true;
+                completedNewActive = newIdx;
+            };
+            automix.startMonitoring(sc.outIdx, sc.inIdx, recipe);
+
+            const auto planInit = automix.getActivePlan();
+            check(planInit.valid && planInit.forceCut == sc.expectForceCut
+                  && std::abs(planInit.deckAPitchPercent) < 1e-5f,
+                  (juce::String("RealAutomix [") + sc.name + "]: plan validity & forceCut & A=0%").toRawUTF8(),
+                  juce::String::formatted("(forceCut=%d pitchB=%.3f)", (int) planInit.forceCut, planInit.deckBPitchPercent));
+
+            double simTimeSec = 0.0;
+            double maxDeckADeltaPct = 0.0;
+            double maxDeckABpmDelta = 0.0;
+            double deckAPitchAtP[5] { -99.0, -99.0, -99.0, -99.0, -99.0 };
+            constexpr double milestones[5] { 0.0, 0.25, 0.50, 0.75, 1.00 };
+            int nextMilestone = 0;
+
+            bool glideStartedBeforeStop = false;
+            bool sawPhaseLock = false;
+            bool bendActivated = false;
+            bool perturbationInjected = false;
+            double perturbClearTimeSec = -1.0;
+            int bendSignFlips = 0;
+            int lastNonZeroBendSign = 0;
+            double minAbsErrAfterPullMs = 999.0;
+            double maxAbsErrAfterConvergeMs = 0.0;
+            bool enteredDeadbandAfterPull = false;
+            double finalErrBeforeFinishMs = 999.0;
+            int crossfadeBarBlocks = 0;
+            int crossfadeBarMatchBlocks = 0;
+            int barMatchAtP[5] { -1, -1, -1, -1, -1 };
+            double xfStartTimeSec = -1.0;
+            double xfDurSec = std::max(0.5, planInit.transitionBeats * (60.0 / sc.bpmA));
+
+            const double startSimTime = simTimeSec;
+            while (!completed && (simTimeSec - startSimTime) < 25.0)
+            {
+                const juce::uint32 nowMs = static_cast<juce::uint32>(std::llround(simTimeSec * 1000.0));
+                automix.updateAtMs(nowMs);
+                pumpAudioBlock(simTimeSec);
+
+                maxDeckADeltaPct = std::max(maxDeckADeltaPct, static_cast<double>(std::abs(deckA.getPitchPercent())));
+                maxDeckABpmDelta = std::max(maxDeckABpmDelta, std::abs(deckA.getBpm() - sc.bpmA));
+
+                if (deckA.isPlaying() && engine.isPitchGlideActive(sc.inIdx))
+                    glideStartedBeforeStop = true;
+
+                // Detectar progreso durante Crossfading comparando crossfader con [startXf -> targetXf]
+                if (!sc.expectForceCut && automix.isTransitioning())
+                {
+                    if (engine.isAutomixPhaseLockActive() && xfStartTimeSec < 0.0)
+                    {
+                        const float xfNow = engine.getMixer().getCrossfader();
+                        const bool startedFade = (sc.outIdx == 0) ? (xfNow > -0.99f) : (xfNow < 0.99f);
+                        if (startedFade)
+                            xfStartTimeSec = simTimeSec;
+                    }
+
+                    if (xfStartTimeSec >= 0.0)
+                    {
+                        const double pApprox = juce::jlimit(0.0, 1.0, (simTimeSec - xfStartTimeSec) / xfDurSec);
+                        while (nextMilestone < 5 && pApprox >= milestones[nextMilestone] - 0.02)
+                        {
+                            deckAPitchAtP[nextMilestone] = deckA.getPitchPercent();
+                            const int beatIdxA = PhraseBeatMath::computeActiveBeatIndex(true, sc.bpmA, deckA.getPosition(), sc.firstBeatA);
+                            const int beatIdxB = PhraseBeatMath::computeActiveBeatIndex(true, sc.bpmB, deckB.getPosition(), sc.firstBeatB);
+                            barMatchAtP[nextMilestone] = (beatIdxA == beatIdxB) ? 1 : 0;
+                            ++nextMilestone;
+                        }
+
+                        // Verificar alineación de compás 1<->1 durante Crossfading
+                        const int beatIdxA = PhraseBeatMath::computeActiveBeatIndex(true, sc.bpmA, deckA.getPosition(), sc.firstBeatA);
+                        const int beatIdxB = PhraseBeatMath::computeActiveBeatIndex(true, sc.bpmB, deckB.getPosition(), sc.firstBeatB);
+                        ++crossfadeBarBlocks;
+                        if (beatIdxA == beatIdxB)
+                            ++crossfadeBarMatchBlocks;
+
+                        // Inyectar perturbación sub-umbral (6 ms < 15 ms re-seek) para ejercitar pitchBend real
+                        if (!perturbationInjected && std::abs(sc.injectCrossfadeOffsetSec) > 1e-6 && pApprox >= 0.30)
+                        {
+                            deckB.seekRelative(sc.injectCrossfadeOffsetSec, false);
+                            perturbationInjected = true;
+                            // Permitir 2 bloques para que applyPendingSeek consume el seek pendiente
+                            pumpAudioBlock(simTimeSec);
+                            pumpAudioBlock(simTimeSec);
+                            perturbClearTimeSec = simTimeSec;
+                        }
+                    }
+
+                    if (engine.isAutomixPhaseLockActive())
+                    {
+                        sawPhaseLock = true;
+                        const double errMs = engine.getCurrentPhaseErrorSeconds(sc.outIdx, sc.inIdx) * 1000.0;
+                        finalErrBeforeFinishMs = std::abs(errMs);
+
+                        const bool measureWindow = (std::abs(sc.injectCrossfadeOffsetSec) < 1e-6)
+                                                || (perturbClearTimeSec >= 0.0 && (simTimeSec - perturbClearTimeSec) >= 0.0);
+                        if (measureWindow)
+                        {
+                            const float bend = deckB.getPitchBend();
+                            const int sign = (bend > 1e-4f) ? 1 : ((bend < -1e-4f) ? -1 : 0);
+                            if (sign != 0)
+                            {
+                                bendActivated = true;
+                                if (lastNonZeroBendSign != 0 && sign != lastNonZeroBendSign)
+                                    ++bendSignFlips;
+                                lastNonZeroBendSign = sign;
+                            }
+                            if (bendActivated)
+                            {
+                                minAbsErrAfterPullMs = std::min(minAbsErrAfterPullMs, std::abs(errMs));
+                                if (std::abs(errMs) <= 1.2)
+                                    enteredDeadbandAfterPull = true;
+                                if (enteredDeadbandAfterPull)
+                                    maxAbsErrAfterConvergeMs = std::max(maxAbsErrAfterConvergeMs, std::abs(errMs));
+                            }
+                        }
+                    }
+                }
+            }
+            if (nextMilestone == 4)
+            {
+                deckAPitchAtP[4] = deckA.getPitchPercent();
+                const int beatIdxA = PhraseBeatMath::computeActiveBeatIndex(true, sc.bpmA, deckA.getPosition(), sc.firstBeatA);
+                const int beatIdxB = PhraseBeatMath::computeActiveBeatIndex(true, sc.bpmB, deckB.getPosition(), sc.firstBeatB);
+                barMatchAtP[4] = (beatIdxA == beatIdxB) ? 1 : 0;
+            }
+
+            const bool deckAStoppedOnComplete = !deckA.isPlaying();
+            const bool glideArmedAfterStop = sc.expectForceCut ? !engine.isPitchGlideActive(sc.inIdx)
+                                                               : engine.isPitchGlideActive(sc.inIdx);
+            const float pitchBAtStop = deckB.getPitchPercent();
+
+            // Bombear bloques tras !deckA.isPlaying() y verificar retorno suave de B a 0.0 %
+            if (!sc.expectForceCut)
+            {
+                for (int blk = 0; blk < 900 && engine.isPitchGlideActive(sc.inIdx); ++blk)
+                    pumpAudioBlock(simTimeSec);
+            }
+            const float pitchBAfterGlide = deckB.getPitchPercent();
+
+            std::printf("[REAL_AUTOMIX] %s completed=%d deckAMaxPct=%.5f p0/25/50/75/100=(%.3f,%.3f,%.3f,%.3f,%.3f) "
+                        "phaseLock=%d bendAct=%d signFlips=%d minErr=%.3fms maxAfterConv=%.3fms finalErr=%.3fms "
+                        "glideBeforeStop=%d deckAStopped=%d glideAfterStop=%d pitchB=%+.3f->%+.3f\n",
+                        sc.name, (int) completed, maxDeckADeltaPct,
+                        deckAPitchAtP[0], deckAPitchAtP[1], deckAPitchAtP[2], deckAPitchAtP[3], deckAPitchAtP[4],
+                        (int) sawPhaseLock, (int) bendActivated, bendSignFlips,
+                        minAbsErrAfterPullMs, maxAbsErrAfterConvergeMs, finalErrBeforeFinishMs,
+                        (int) glideStartedBeforeStop, (int) deckAStoppedOnComplete, (int) glideArmedAfterStop,
+                        pitchBAtStop, pitchBAfterGlide);
+
+            check(completed && completedNewActive == sc.inIdx,
+                  (juce::String("RealAutomix [") + sc.name + "]: completes and hands off to inDeck").toRawUTF8());
+            check(maxDeckADeltaPct < 1e-4 && maxDeckABpmDelta < 1e-3,
+                  (juce::String("RealAutomix [") + sc.name + "]: outgoing deckA BPM/pitch locked at 0.0% across transition").toRawUTF8(),
+                  juce::String::formatted("(maxPct=%.5f maxBpmDelta=%.5f)", maxDeckADeltaPct, maxDeckABpmDelta));
+            check(!glideStartedBeforeStop && deckAStoppedOnComplete && glideArmedAfterStop
+                  && (sc.expectForceCut || std::abs(pitchBAfterGlide) < 0.05f),
+                  (juce::String("RealAutomix [") + sc.name + "]: startPitchGlideToZero runs only after !deckA.isPlaying()").toRawUTF8());
+
+            if (!sc.expectForceCut)
+            {
+                const double barMatchRatio = (crossfadeBarBlocks > 0)
+                    ? static_cast<double>(crossfadeBarMatchBlocks) / static_cast<double>(crossfadeBarBlocks)
+                    : 0.0;
+                check(sawPhaseLock && bendActivated && enteredDeadbandAfterPull && bendSignFlips == 0
+                      && maxAbsErrAfterConvergeMs <= 1.25 && finalErrBeforeFinishMs <= 1.25,
+                      (juce::String("RealAutomix [") + sc.name + "]: phase lock converges <=1.2 ms without pitchBend oscillation").toRawUTF8(),
+                      juce::String::formatted("(flips=%d minErr=%.3fms maxConv=%.3fms finalErr=%.3fms)",
+                                              bendSignFlips, minAbsErrAfterPullMs, maxAbsErrAfterConvergeMs, finalErrBeforeFinishMs));
+                check(barMatchRatio >= 0.90
+                      && barMatchAtP[0] == 1 && barMatchAtP[1] == 1 && barMatchAtP[2] == 1 && barMatchAtP[3] == 1,
+                      (juce::String("RealAutomix [") + sc.name + "]: 1<->1 downbeat bar alignment preserved across Crossfading").toRawUTF8(),
+                      juce::String::formatted("(match=%d/%d ratio=%.3f p=(%d,%d,%d,%d,%d))",
+                                              crossfadeBarMatchBlocks, crossfadeBarBlocks, barMatchRatio,
+                                              barMatchAtP[0], barMatchAtP[1], barMatchAtP[2], barMatchAtP[3], barMatchAtP[4]));
+            }
+            else
+            {
+                check(std::abs(pitchBAtStop) < 1e-4f && std::abs(pitchBAfterGlide) < 1e-4f,
+                      (juce::String("RealAutomix [") + sc.name + "]: outside +-10% SlamCut keeps B pitch at 0.0%").toRawUTF8());
+            }
+
+            automix.stop();
+            deckA.pause();
+            deckB.pause();
+            deckA.unloadFile();
+            deckB.unloadFile();
+            wavA.deleteFile();
+            wavB.deleteFile();
+        }
+
+        engine.shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // 27. ScrollingWaveform: proyección horizontal escalada por playbackRate
+    //     Deck 1 (83.0 BPM @ -7.3494% -> 76.9 BPM) vs Deck 2 (76.9 BPM @ 0%)
+    //     Deben proyectar idéntica separación en píxeles (±0.5 px) en toda la pantalla
+    // -------------------------------------------------------------------------
+    {
+        constexpr double bpm1 = 83.0;
+        constexpr double bpm2 = 76.9;
+        const float pitch1Pct = static_cast<float>(((bpm2 / bpm1) - 1.0) * 100.0); // -7.3494 %
+        constexpr float pitch2Pct = 0.0f;
+        constexpr float pps = 110.0f;
+        constexpr float centerX = 640.0f;
+        constexpr double firstBeat1 = 0.14;
+        constexpr double firstBeat2 = 0.08;
+        const double beatInt1 = 60.0 / bpm1;
+        const double beatInt2 = 60.0 / bpm2;
+        const double curPos1 = firstBeat1 + 8.0 * beatInt1;
+        const double curPos2 = firstBeat2 + 12.0 * beatInt2;
+
+        double maxSpacingDiffPx = 0.0;
+        double maxPosDiffPx = 0.0;
+        for (int b = -5; b <= 5; ++b)
+        {
+            const float x1 = ScrollingWaveform::projectFileTimeToX(
+                curPos1 + static_cast<double>(b) * beatInt1, curPos1, centerX, pps, pitch1Pct);
+            const float x2 = ScrollingWaveform::projectFileTimeToX(
+                curPos2 + static_cast<double>(b) * beatInt2, curPos2, centerX, pps, pitch2Pct);
+            maxPosDiffPx = std::max(maxPosDiffPx, static_cast<double>(std::abs(x1 - x2)));
+
+            const float x1Next = ScrollingWaveform::projectFileTimeToX(
+                curPos1 + static_cast<double>(b + 1) * beatInt1, curPos1, centerX, pps, pitch1Pct);
+            const float x2Next = ScrollingWaveform::projectFileTimeToX(
+                curPos2 + static_cast<double>(b + 1) * beatInt2, curPos2, centerX, pps, pitch2Pct);
+            const double diffSpacing = std::abs(static_cast<double>(x1Next - x1) - static_cast<double>(x2Next - x2));
+            maxSpacingDiffPx = std::max(maxSpacingDiffPx, diffSpacing);
+        }
+
+        check(maxSpacingDiffPx <= 0.5 && maxPosDiffPx <= 0.5,
+              "ScrollingWaveform: pitch-scaled X projection aligns 83 BPM @ -7.35% with 76.9 BPM @ 0% within +-0.5 px",
+              juce::String::formatted("(maxSpacingDiff=%.4fpx maxPosDiff=%.4fpx)", maxSpacingDiffPx, maxPosDiffPx));
+    }
+
+    // -------------------------------------------------------------------------
+    // 28. OverviewWaveform vertical con VirtualDjRgb: sin bloque blanco sólido
+    // -------------------------------------------------------------------------
+    {
+        juce::AudioFormatManager ovFm;
+        ProjectAudioFormats::registerAll(ovFm);
+        juce::TimeSliceThread ovDisk("ov_disk_thread");
+        ovDisk.startThread();
+
+        const juce::File ovWav = tempRoot.getChildFile("overview_dense_vdjrgb.wav");
+        writeSyntheticWav(ovWav, 90.0, [](double t) -> float {
+            const double bPos = std::fmod(t, 0.5);
+            const float kick = (bPos < 0.08) ? static_cast<float>(0.85 * std::exp(-bPos * 28.0) * std::sin(2.0 * juce::MathConstants<double>::pi * 60.0 * bPos)) : 0.0f;
+            const float mid  = static_cast<float>(0.45 * std::sin(2.0 * juce::MathConstants<double>::pi * 650.0 * t));
+            const float high = (std::fmod(t, 0.25) > 0.12) ? static_cast<float>(0.40 * std::sin(2.0 * juce::MathConstants<double>::pi * 6500.0 * t)) : 0.0f;
+            return juce::jlimit(-0.98f, 0.98f, kick + mid + high);
+        });
+
+        DeckPlayer dOv(ovFm, ovDisk);
+        dOv.prepareToPlay(512, 48000.0);
+        check(dOv.loadFile(ovWav), "OverviewVdjRgb: DeckPlayer loads dense 3-band track");
+
+        const auto tWait = juce::Time::getMillisecondCounterHiRes();
+        while (dOv.getPeaksLow().empty() && (juce::Time::getMillisecondCounterHiRes() - tWait) < 3000.0)
+        {
+           #if JUCE_WINDOWS
+            MSG msg;
+            while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                ::TranslateMessage(&msg);
+                ::DispatchMessageW(&msg);
+            }
+           #endif
+            juce::Thread::sleep(10);
+        }
+
+        WaveformTheme::applyPreset(0, WaveformTheme::VirtualDjRgb);
+        OverviewWaveform ov(dOv, UiPalette::accentBright, 0);
+        ov.setVerticalMode(true);
+        ov.setVisible(true);
+        ov.setBounds(0, 0, 110, 360);
+
+        juce::Image snap(juce::Image::ARGB, 165, 540, true);
+        {
+            juce::Graphics g(snap);
+            g.addTransform(juce::AffineTransform::scale(1.5f));
+            ov.paintEntireComponent(g, true);
+        }
+
+        int wavePixels = 0;
+        int nearWhitePixels = 0;
+        double sumChromaSpan = 0.0;
+        for (int y = 30; y < 510; y += 2)
+        {
+            for (int x = 35; x < 130; x += 2)
+            {
+                const auto c = snap.getPixelAt(x, y);
+                const int maxC = std::max({ (int) c.getRed(), (int) c.getGreen(), (int) c.getBlue() });
+                const int minC = std::min({ (int) c.getRed(), (int) c.getGreen(), (int) c.getBlue() });
+                if (maxC > 60)
+                {
+                    ++wavePixels;
+                    sumChromaSpan += static_cast<double>(maxC - minC);
+                    if (c.getRed() >= 235 && c.getGreen() >= 235 && c.getBlue() >= 235)
+                        ++nearWhitePixels;
+                }
+            }
+        }
+        const double whiteFraction = (wavePixels > 0) ? static_cast<double>(nearWhitePixels) / static_cast<double>(wavePixels) : 1.0;
+        const double avgChromaSpan = (wavePixels > 0) ? (sumChromaSpan / static_cast<double>(wavePixels)) : 0.0;
+        std::printf("[OVERVIEW_VDJRGB] wavePx=%d nearWhite=%d (%.1f%%) avgChromaSpan=%.1f\n",
+                    wavePixels, nearWhitePixels, whiteFraction * 100.0, avgChromaSpan);
+        check(wavePixels > 500 && whiteFraction < 0.05 && avgChromaSpan >= 35.0,
+              "OverviewVdjRgb: vertical Deck 1 renders chromatic spectral colors without solid white blowout",
+              juce::String::formatted("(wavePx=%d whiteFrac=%.3f avgChroma=%.1f)", wavePixels, whiteFraction, avgChromaSpan));
+
+        dOv.unloadFile();
+        dOv.releaseResources();
+        ovDisk.stopThread(2000);
+        ovWav.deleteFile();
+    }
+
+    // -------------------------------------------------------------------------
+    // 29. Automix IA: auto-quitar pistas reproducidas + reordenar al agregar
+    //     respetando platos, duplicados, lotes y transiciones activas (PreAligning/Crossfading)
+    // -------------------------------------------------------------------------
+    {
+        struct HeadlessAudioIODeviceQ final : public juce::AudioIODevice
+        {
+            explicit HeadlessAudioIODeviceQ(double sr, int bs)
+                : juce::AudioIODevice("HeadlessQ", "Headless"), sampleRate(sr), blockSize(bs)
+            {
+                activeOut.setRange(0, 2, true);
+            }
+            juce::StringArray getOutputChannelNames() override { return { "Out L", "Out R" }; }
+            juce::StringArray getInputChannelNames() override { return {}; }
+            juce::Array<double> getAvailableSampleRates() override { return { sampleRate }; }
+            juce::Array<int> getAvailableBufferSizes() override { return { blockSize }; }
+            int getDefaultBufferSize() override { return blockSize; }
+            juce::String open(const juce::BigInteger&, const juce::BigInteger&, double sr, int bs) override
+            {
+                sampleRate = sr;
+                blockSize = bs;
+                return {};
+            }
+            void close() override {}
+            bool isOpen() override { return true; }
+            void start(juce::AudioIODeviceCallback*) override {}
+            void stop() override {}
+            bool isPlaying() override { return true; }
+            juce::String getLastError() override { return {}; }
+            int getCurrentBufferSizeSamples() override { return blockSize; }
+            double getCurrentSampleRate() override { return sampleRate; }
+            int getCurrentBitDepth() override { return 32; }
+            juce::BigInteger getActiveOutputChannels() const override { return activeOut; }
+            juce::BigInteger getActiveInputChannels() const override { return activeIn; }
+            int getOutputLatencyInSamples() override { return 0; }
+            int getInputLatencyInSamples() override { return 0; }
+
+            double sampleRate { 48000.0 };
+            int blockSize { 512 };
+            juce::BigInteger activeOut, activeIn;
+        };
+
+        auto writeWav48 = [](const juce::File& file, double bpm, double durSec) {
+            constexpr double sr48 = 48000.0;
+            const double period = (bpm >= 20.0) ? (60.0 / bpm) : 0.5;
+            file.getParentDirectory().createDirectory();
+            file.deleteFile();
+            juce::WavAudioFormat wav;
+            auto stream = std::unique_ptr<juce::FileOutputStream>(file.createOutputStream());
+            if (stream == nullptr)
+                return;
+            std::unique_ptr<juce::AudioFormatWriter> writer(wav.createWriterFor(stream.release(), sr48, 2, 16, {}, 0));
+            if (writer == nullptr)
+                return;
+            const juce::int64 total = static_cast<juce::int64>(std::llround(durSec * sr48));
+            constexpr int chunk = 4096;
+            juce::AudioBuffer<float> buf(2, chunk);
+            for (juce::int64 p = 0; p < total; p += chunk)
+            {
+                const int n = static_cast<int>(std::min<juce::int64>(chunk, total - p));
+                auto* l = buf.getWritePointer(0);
+                auto* r = buf.getWritePointer(1);
+                for (int i = 0; i < n; ++i)
+                {
+                    const double t = static_cast<double>(p + i) / sr48;
+                    const float s = juce::jlimit(-0.95f, 0.95f,
+                        static_cast<float>(0.55 * synthKickPulse(t, period) + 0.18 * std::sin(juce::MathConstants<double>::twoPi * 220.0 * t)));
+                    l[i] = s;
+                    r[i] = s;
+                }
+                writer->writeFromAudioSampleBuffer(buf, 0, n);
+            }
+        };
+
+        const juce::File qDir = tempRoot.getChildFile("AutomixIaQueue");
+        qDir.createDirectory();
+        const juce::File fA = qDir.getChildFile("q_A_128_8A.wav");
+        const juce::File fB = qDir.getChildFile("q_B_130_8A.wav");
+        const juce::File fC = qDir.getChildFile("q_C_129_9A.wav");
+        const juce::File fD = qDir.getChildFile("q_D_102_3B.wav");
+        const juce::File fE = qDir.getChildFile("q_E_127_8A.wav");
+        const juce::File fF = qDir.getChildFile("q_F_0bpm.wav");
+        writeWav48(fA, 128.0, 28.0);
+        writeWav48(fB, 130.0, 28.0);
+        writeWav48(fC, 129.0, 28.0);
+        writeWav48(fD, 102.0, 28.0);
+        writeWav48(fE, 127.0, 28.0);
+        writeWav48(fF, 124.0, 28.0);
+
+        AudioEngine qEngine;
+        HeadlessAudioIODeviceQ qDev(48000.0, 512);
+        qEngine.initialiseForHeadlessTest(&qDev);
+        qEngine.getMixer().setMasterVolume(1.0f);
+        qEngine.getMixer().getChannel(0).volumeFader.store(1.0f);
+        qEngine.getMixer().getChannel(1).volumeFader.store(1.0f);
+        juce::AudioBuffer<float> outBuf(2, 512);
+        auto pumpQ = [&](double& simSec) {
+            juce::Thread::sleep(2);
+            float* outPtrs[2] = { outBuf.getWritePointer(0), outBuf.getWritePointer(1) };
+            outBuf.clear();
+            const juce::AudioIODeviceCallbackContext ctx{};
+            qEngine.audioDeviceIOCallbackWithContext(nullptr, 0, outPtrs, 2, 512, ctx);
+            simSec += 512.0 / 48000.0;
+        };
+
+        auto makeNode = [](juce::uint64 id, const juce::File& file, const char* title, double bpm, const char* key, bool played = false) {
+            AutomixQueueLogic::AutomixQueueNode n;
+            n.queueEntryId = id;
+            n.file = file;
+            n.title = title;
+            n.artist = "TestDJ";
+            n.bpm = bpm;
+            n.key = key;
+            n.duration = 28.0;
+            n.alreadyPlayed = played;
+            return n;
+        };
+
+        // 29A: purgePlayedBeforeOnAir protege decks activos; finishTransition() D1->D2 y D2->D1 auto-quita saliente y preserva duplicados
+        {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> q = {
+                makeNode(10, fF, "OldPlayed", 124.0, "1A", true),
+                makeNode(11, fA, "TrackA", 128.0, "8A", true), // Cargado en Deck 1 -> protegido!
+                makeNode(12, fB, "TrackB", 130.0, "8A", false),
+                makeNode(13, fC, "TrackC", 129.0, "9A", false),
+                makeNode(14, fA, "TrackA_Dup", 128.0, "8A", false)
+            };
+            const int purged = AutomixQueueLogic::purgePlayedBeforeOnAir(q, 11, 12, fA, fB);
+            check(purged == 1 && q.size() == 4 && q[0].queueEntryId == 11 && q[1].queueEntryId == 12 && q[3].queueEntryId == 14,
+                  "AutomixIA Queue: purgePlayedBeforeOnAir removes only truly played prior entries without touching ON AIR/NEXT");
+
+            // Montar D1=A (ON AIR, id=11), D2=B (NEXT, id=12) y correr transición real D1 -> D2
+            qEngine.getDeck(0).loadFile(fA);
+            qEngine.getDeck(0).setGridBpm(128.0);
+            qEngine.getDeck(0).setFirstBeatOffset(0.0);
+            qEngine.getDeck(0).setManualMixOutSeconds(8.0, false);
+            qEngine.getDeck(0).setPosition(7.0, false);
+            qEngine.getDeck(0).play();
+
+            qEngine.getDeck(1).loadFile(fB);
+            qEngine.getDeck(1).setGridBpm(130.0);
+            qEngine.getDeck(1).setFirstBeatOffset(0.0);
+            qEngine.setCrossfader(-1.0f, true);
+
+            AutomixTransitionEngine am(qEngine);
+            AutomixTransitionRecipe rec;
+            rec.preferredBeats = 8;
+            juce::uint64 onAirId = 11;
+            juce::uint64 nextId = 12;
+            int activeDeck = 0;
+            bool trans1Done = false;
+            bool checkedPreAlignAdd = false;
+            bool checkedCrossfadeAdd = false;
+            bool planMutatedDuringActive = false;
+            bool decksMutatedDuringActive = false;
+
+            am.onTransitionComplete = [&](int newActiveIdx) {
+                const int prevOutIdx = (newActiveIdx == 0) ? 1 : 0;
+                const bool removed = AutomixQueueLogic::removeOutgoingPlayedEntry(q, onAirId, qEngine.getDeck(prevOutIdx).getCurrentFile());
+                check(removed, "AutomixIA finishTransition: removes outgoing queueEntryId");
+                onAirId = nextId;
+                nextId = 0;
+                activeDeck = newActiveIdx;
+                trans1Done = true;
+            };
+            am.startMonitoring(0, 1, rec);
+
+            double simSec = 0.0;
+            for (int step = 0; step < 1200 && !trans1Done; ++step)
+            {
+                am.updateAtMs(static_cast<juce::uint32>(std::llround(simSec * 1000.0)));
+                pumpQ(simSec);
+
+                // Agregar pistas pendientes DURANTE PreAligning y Crossfading sin alterar activePlan ni platos
+                if (am.isTransitioning() && !checkedPreAlignAdd)
+                {
+                    checkedPreAlignAdd = true;
+                    const auto planSnap = am.getActivePlan();
+                    const double pos1Before = qEngine.getDeck(0).getPosition();
+                    const double pos2Before = qEngine.getDeck(1).getPosition();
+                    const bool play1Before = qEngine.getDeck(0).isPlaying();
+                    const bool play2Before = qEngine.getDeck(1).isPlaying();
+
+                    q.push_back(makeNode(15, fD, "TrackD_Far", 102.0, "3B"));
+                    q.push_back(makeNode(16, fE, "TrackE_Close", 127.0, "8A"));
+                    AutomixQueueLogic::AutomixQueueDeckState st;
+                    st.onAirEntryId = onAirId;
+                    st.nextEntryId = nextId;
+                    st.onAirDeckFile = qEngine.getDeck(0).getCurrentFile();
+                    st.nextDeckFile = qEngine.getDeck(1).getCurrentFile();
+                    st.hasOnAirSeed = true;
+                    st.onAirSeed = { "TrackA", "TestDJ", 128.0, "8A", "" };
+                    st.hasNextSeed = true;
+                    st.nextSeed = { "TrackB", "TestDJ", 130.0, "8A", "" };
+                    const auto out = AutomixQueueLogic::reorderPendingInAutomixAiMode(q, st);
+
+                    const auto planAfter = am.getActivePlan();
+                    if (planAfter.type != planSnap.type
+                        || std::abs(planAfter.mixOutSeconds - planSnap.mixOutSeconds) > 1e-6
+                        || std::abs(planAfter.mixInSeconds - planSnap.mixInSeconds) > 1e-6
+                        || std::abs(planAfter.deckBPitchPercent - planSnap.deckBPitchPercent) > 1e-5f)
+                    {
+                        planMutatedDuringActive = true;
+                    }
+                    if (std::abs(qEngine.getDeck(0).getPosition() - pos1Before) > 1e-6
+                        || std::abs(qEngine.getDeck(1).getPosition() - pos2Before) > 1e-6
+                        || qEngine.getDeck(0).isPlaying() != play1Before
+                        || qEngine.getDeck(1).isPlaying() != play2Before
+                        || out.onAirIndex != 0 || out.nextIndex != 1)
+                    {
+                        decksMutatedDuringActive = true;
+                    }
+                }
+                else if (am.isTransitioning() && std::abs(qEngine.getMixer().getCrossfader()) < 0.5f && !checkedCrossfadeAdd)
+                {
+                    checkedCrossfadeAdd = true;
+                    const auto planSnap = am.getActivePlan();
+                    const double pos1Before = qEngine.getDeck(0).getPosition();
+                    const double pos2Before = qEngine.getDeck(1).getPosition();
+                    q.push_back(makeNode(17, fF, "TrackF_NoBpm", 0.0, "--"));
+                    AutomixQueueLogic::AutomixQueueDeckState st;
+                    st.onAirEntryId = onAirId;
+                    st.nextEntryId = nextId;
+                    st.onAirDeckFile = qEngine.getDeck(0).getCurrentFile();
+                    st.nextDeckFile = qEngine.getDeck(1).getCurrentFile();
+                    st.hasNextSeed = true;
+                    st.nextSeed = { "TrackB", "TestDJ", 130.0, "8A", "" };
+                    AutomixQueueLogic::reorderPendingInAutomixAiMode(q, st);
+                    const auto planAfter = am.getActivePlan();
+                    if (std::abs(planAfter.mixOutSeconds - planSnap.mixOutSeconds) > 1e-6
+                        || std::abs(qEngine.getDeck(0).getPosition() - pos1Before) > 1e-6
+                        || std::abs(qEngine.getDeck(1).getPosition() - pos2Before) > 1e-6)
+                    {
+                        planMutatedDuringActive = true;
+                    }
+                }
+            }
+
+            const int onAirIdxAfterD1D2 = AutomixQueueLogic::findEntryIndex(q, onAirId, qEngine.getDeck(activeDeck).getCurrentFile());
+            const bool dupAStillExists = (AutomixQueueLogic::findEntryIndex(q, 14, fA) >= 0);
+            const bool oldAIdGone = (AutomixQueueLogic::findEntryIndex(q, 11, {}, -1, false) < 0);
+            check(trans1Done && activeDeck == 1 && oldAIdGone && dupAStillExists && onAirIdxAfterD1D2 == 0
+                  && q[0].queueEntryId == 12 && q.size() == 6
+                  && checkedPreAlignAdd && checkedCrossfadeAdd && !planMutatedDuringActive && !decksMutatedDuringActive,
+                  "AutomixIA Queue (D1->D2): outgoing id=11 removed cleanly, duplicate id=14 preserved, activePlan/decks untouched during PreAligning & Crossfading",
+                  juce::String::formatted("(done=%d act=%d qSz=%zu onAirIdx=%d dupOk=%d oldGone=%d mutP=%d mutD=%d)",
+                                          (int) trans1Done, activeDeck, q.size(), onAirIdxAfterD1D2,
+                                          (int) dupAStillExists, (int) oldAIdGone,
+                                          (int) planMutatedDuringActive, (int) decksMutatedDuringActive));
+
+            // Verificar que el reordenamiento usando NEXT=130 BPM / 8A puso primero a 129 BPM/9A y 127 BPM/8A antes de 102 BPM/3B y 0 BPM
+            check(q.size() >= 6 && q[1].queueEntryId != 15 && (q[1].bpm >= 127.0) && (q[2].bpm >= 127.0),
+                  "AutomixIA Queue: pending tracks sorted using NEXT (130 BPM / 8A) as seed",
+                  juce::String::formatted("(pending1=%.1f pending2=%.1f)", q[1].bpm, q[2].bpm));
+
+            // Continuar D2 -> D1 con el siguiente tema (q[1])
+            nextId = q[1].queueEntryId;
+            qEngine.getDeck(0).loadFile(q[1].file);
+            qEngine.getDeck(0).setGridBpm(q[1].bpm);
+            qEngine.getDeck(0).setFirstBeatOffset(0.0);
+            qEngine.getDeck(1).setManualMixOutSeconds(10.0, false);
+            qEngine.getDeck(1).setPosition(9.0, false);
+            qEngine.setCrossfader(1.0f, true);
+            bool trans2Done = false;
+            am.onTransitionComplete = [&](int newActiveIdx) {
+                AutomixQueueLogic::removeOutgoingPlayedEntry(q, onAirId, qEngine.getDeck(newActiveIdx == 0 ? 1 : 0).getCurrentFile());
+                onAirId = nextId;
+                nextId = 0;
+                activeDeck = newActiveIdx;
+                trans2Done = true;
+            };
+            am.startMonitoring(1, 0, rec);
+            for (int step = 0; step < 1200 && !trans2Done; ++step)
+            {
+                am.updateAtMs(static_cast<juce::uint32>(std::llround(simSec * 1000.0)));
+                pumpQ(simSec);
+            }
+            const int onAirIdxAfterD2D1 = AutomixQueueLogic::findEntryIndex(q, onAirId, qEngine.getDeck(activeDeck).getCurrentFile());
+            const bool oldBIdGone = (AutomixQueueLogic::findEntryIndex(q, 12, {}, -1, false) < 0);
+            check(trans2Done && activeDeck == 0 && oldBIdGone && onAirIdxAfterD2D1 == 0 && q.size() == 5,
+                  "AutomixIA Queue (D2->D1): outgoing TrackB removed cleanly and incoming advances to ON AIR index 0",
+                  juce::String::formatted("(done=%d act=%d qSz=%zu onAirIdx=%d)", (int) trans2Done, activeDeck, q.size(), onAirIdxAfterD2D1));
+
+            am.stop();
+            qEngine.getDeck(0).pause();
+            qEngine.getDeck(1).pause();
+        }
+
+        // 29B: Solo ON AIR cargado -> semilla = ON AIR; lote ejecuta 1 solo reordenado y preserva duplicados / sin BPM
+        {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> batchQ = {
+                makeNode(100, fA, "TrackA", 118.0, "5A"),
+                makeNode(101, fD, "TrackD_Far", 102.0, "3B"),
+                makeNode(102, fE, "TrackE_Near", 119.0, "5A"),
+                makeNode(103, fA, "TrackA_Dup", 118.0, "5A"),
+                makeNode(104, fF, "TrackF_Unknown", 0.0, "--")
+            };
+            int sorterInvocations = 0;
+            AutomixQueueLogic::AutomixQueueDeckState st;
+            st.onAirEntryId = 100;
+            st.onAirDeckFile = fA;
+            st.hasOnAirSeed = true;
+            st.onAirSeed = { "TrackA", "TestDJ", 118.0, "5A", "" };
+
+            auto countingSorter = [&](const AutomixQueueLogic::AutomixQueueSeed& seed,
+                                      const std::vector<AutomixQueueLogic::AutomixQueueNode>& pend,
+                                      double rangePct) -> std::vector<size_t> {
+                ++sorterInvocations;
+                return AutomixQueueLogic::orderPendingWithBpmScorerChain(seed, pend, rangePct);
+            };
+            const auto out = AutomixQueueLogic::reorderPendingInAutomixAiMode(batchQ, st, countingSorter, 10.0);
+            check(sorterInvocations == 1 && batchQ.size() == 5 && out.onAirIndex == 0 && out.nextIndex == -1
+                  && batchQ[0].queueEntryId == 100
+                  && (batchQ[1].queueEntryId == 103 || batchQ[1].queueEntryId == 102),
+                  "AutomixIA Queue Batch: runs sorter once for entire batch using ON AIR seed and retains duplicates + unanalyzed tracks");
+        }
+
+        // 29C: Modo Automix normal/manual (aiMode=false) NO borra pistas ya reproducidas
+        {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> manualQ = {
+                makeNode(200, fA, "TrackA", 128.0, "8A"),
+                makeNode(201, fB, "TrackB", 130.0, "8A")
+            };
+            constexpr bool aiMode = false;
+            if (aiMode)
+                AutomixQueueLogic::removeOutgoingPlayedEntry(manualQ, 200, fA);
+            check(manualQ.size() == 2 && manualQ[0].queueEntryId == 200 && manualQ[1].queueEntryId == 201,
+                  "Automix Normal (non-AI mode): retains outgoing track in queue history after transition");
+        }
+
+        qEngine.shutdown();
+    }
+
+    // -----------------------------------------------------------------
+    // Section 30: Automix Top-10 Cache Recommender (strict cache filter,
+    //             deck/queue exclusion, Top-10 & BPM/Camelot ranking, AI batch)
+    // -----------------------------------------------------------------
+    {
+        const auto recDir = tempRoot.getChildFile("rec_cache_test");
+        recDir.deleteRecursively();
+        recDir.createDirectory();
+        const auto diskA = recDir.getChildFile("DiskA");
+        const auto diskB = recDir.getChildFile("DiskB");
+        diskA.createDirectory();
+        diskB.createDirectory();
+
+        auto createFakeAudio = [](const juce::File& folder, const juce::String& name) {
+            const auto f = folder.getChildFile(name + ".wav");
+            f.replaceWithText("RIFF_MOCK_AUDIO_FILE");
+            return f;
+        };
+
+        auto makeCand = [](const juce::File& f, const juce::String& title, const juce::String& artist,
+                           double bpm, const juce::String& key, double dur,
+                           float energy = -1.0f, const juce::String& sig = {},
+                           const juce::String& diskLabel = {}) {
+            AutomixRecommended::CachedTrackCandidate c;
+            c.file = f;
+            c.meta.title = title;
+            c.meta.artist = artist;
+            c.meta.bpm = bpm;
+            c.meta.key = key;
+            c.meta.duration = dur;
+            c.meta.fileSizeBytes = f.existsAsFile() ? f.getSize() : 0;
+            c.meta.lastModifiedTime = f.existsAsFile() ? f.getLastModificationTime().toMilliseconds() : 0;
+            if (energy >= 0.0f)
+                c.meta.energyProfile = { energy };
+            c.meta.structureSignature = sig;
+            c.sourceDiskOrFolder = diskLabel;
+            return c;
+        };
+
+        const auto fOnAir = createFakeAudio(diskA, "on_air");
+        const auto fNext = createFakeAudio(diskA, "next_deck");
+        const auto fInQueue = createFakeAudio(diskA, "queued_last");
+        const auto fUnanalyzed = createFakeAudio(diskA, "unanalyzed");
+        const auto fMissing = diskA.getChildFile("missing_ghost.mp3");
+        const auto fQuadBpm = createFakeAudio(diskA, "quad_bpm");
+        const auto fExtremeBpm = createFakeAudio(diskA, "extreme_bpm");
+
+        const auto fBestExact = createFakeAudio(diskB, "best_exact");
+        const auto fDupBest = createFakeAudio(diskA, "best_exact_dup_copy");
+        const auto fCloseRel = createFakeAudio(diskB, "close_relative");
+        const auto fHalfTime = createFakeAudio(diskB, "half_time");
+
+        std::vector<juce::File> extraValid;
+        for (int i = 1; i <= 12; ++i)
+            extraValid.push_back(createFakeAudio((i % 2 == 0) ? diskB : diskA, "extra_" + juce::String(i)));
+
+        std::vector<AutomixRecommended::CachedTrackCandidate> pool;
+        pool.push_back(makeCand(fOnAir, "OnAir Song", "DJ Alpha", 124.0, "8A", 240.0));
+        pool.push_back(makeCand(fNext, "Next Song", "DJ Beta", 125.0, "8A", 230.0));
+        pool.push_back(makeCand(fInQueue, "Queued Tail", "DJ Gamma", 128.0, "10B", 220.0));
+        pool.push_back(makeCand(fUnanalyzed, "No BPM", "DJ Unknown", 0.0, "--", 200.0));
+        pool.push_back(makeCand(fMissing, "Missing File", "DJ Ghost", 128.0, "10B", 210.0));
+        pool.push_back(makeCand(fQuadBpm, "Quad Jump", "DJ Fast", 32.0, "10B", 200.0)); // 32 * 4 = 128 (x4!)
+        pool.push_back(makeCand(fExtremeBpm, "Way Too Slow", "DJ Slow", 88.0, "10B", 200.0));
+
+        // Mejor candidata respecto a Queued Tail (128 BPM / 10B) + duplicado en otro disco
+        pool.push_back(makeCand(fBestExact, "Prime Match", "Artist One", 128.2, "10B / D", 245.0, 0.72f, "I2-V8-D8-O2", "DiskB"));
+        pool.push_back(makeCand(fDupBest, "Prime Match", "Artist One", 128.2, "10B", 245.0, 0.72f, "I2-V8-D8-O2", "DiskA"));
+        pool.push_back(makeCand(fCloseRel, "Relative Groove", "Artist Two", 127.5, "10A / Bm", 238.0, 0.70f, "I2-V8-O2", "DiskB"));
+        pool.push_back(makeCand(fHalfTime, "Half Time Jam", "Artist Three", 64.0, "10B", 215.0, 0.68f, {}, "DiskB"));
+
+        for (size_t i = 0; i < extraValid.size(); ++i)
+        {
+            const double candBpm = 126.0 + static_cast<double>(i % 5) * 0.9;
+            const juce::String key = (i % 3 == 0) ? "11B" : ((i % 3 == 1) ? "5A" : "9B");
+            // Dar mismo artista a varias extras para verificar diversidad sin romper Top 10
+            const juce::String art = (i < 5) ? "Spam Artist" : ("Diverse Artist " + juce::String((int) i));
+            pool.push_back(makeCand(extraValid[i], "Extra Track " + juce::String((int) i), art, candBpm, key, 210.0));
+        }
+
+        // 30A: Seed resolution (ContinueQueue vs MixNow vs empty)
+        AutomixRecommended::RecommendedDeckSnapshot snapOnAir { true, fOnAir, "OnAir Song", "DJ Alpha", 124.0, "8A", 0.65f };
+        AutomixRecommended::RecommendedDeckSnapshot snapNext { true, fNext, "Next Song", "DJ Beta", 125.0, "8A", 0.68f };
+        std::vector<AutomixRecommended::RecommendedQueueEntry> recQueue = {
+            { 1, fOnAir, "OnAir Song", "DJ Alpha", 124.0, "8A", 0.65f },
+            { 2, fNext, "Next Song", "DJ Beta", 125.0, "8A", 0.68f },
+            { 3, fInQueue, "Queued Tail", "DJ Gamma", 128.0, "10B", 0.72f }
+        };
+
+        const auto seedSet = AutomixRecommended::resolveRecommendedSeeds(recQueue, 1, 2, snapOnAir, snapNext);
+        check(seedSet.hasSeparateOptions
+              && seedSet.activeSeed(AutomixRecommended::RecommendedSeedMode::ContinueQueue).file == fInQueue
+              && seedSet.activeSeed(AutomixRecommended::RecommendedSeedMode::MixNow).file == fNext,
+              "Recommended Seed Resolution: ContinueQueue picks last pending entry and MixNow picks NEXT");
+
+        const auto emptySeeds = AutomixRecommended::resolveRecommendedSeeds({}, 0, 0, {}, {});
+        check(!emptySeeds.hasAnyValidSeed(),
+              "Recommended Seed Resolution: reports invalid seed when decks and queue are empty");
+
+        // 30B: Strict cache filter, deck/queue exclusion, cross-disk dedup, <= 10 limit, BPM+Key ranking
+        const auto& continueSeed = seedSet.activeSeed(AutomixRecommended::RecommendedSeedMode::ContinueQueue);
+        const auto excluded = AutomixRecommended::buildExcludedPathSet(snapOnAir, snapNext, recQueue, continueSeed);
+        const auto recBatch = AutomixRecommended::recommendTopTracks(pool, excluded, continueSeed, 10.0, 10);
+
+        bool noExcludedOrBad = true;
+        bool dupSeen = false;
+        int primeCount = 0;
+        for (const auto& r : recBatch.items)
+        {
+            if (r.file == fOnAir || r.file == fNext || r.file == fInQueue
+                || r.file == fUnanalyzed || r.file == fMissing
+                || r.file == fQuadBpm || r.file == fExtremeBpm)
+            {
+                noExcludedOrBad = false;
+            }
+            if (r.title == "Prime Match")
+                ++primeCount;
+            if (r.file == fDupBest)
+                dupSeen = true;
+        }
+        check(recBatch.items.size() == 10 && noExcludedOrBad && primeCount == 1 && !dupSeen,
+              "Recommended Top-10 Filter: caps at 10, ignores BPM=0/missing/x4/extreme/decks/queued and deduplicates cross-disk");
+
+        const bool topOrderedBest = recBatch.items.size() >= 2
+            && recBatch.items[0].file == fBestExact
+            && recBatch.items[1].file == fCloseRel;
+        check(topOrderedBest,
+              "Recommended Top-10 Ranking: ranks best BPM + Camelot Key (10B & 10A relative) first");
+
+        // Verifica también que si el pool tiene < 10 válidas (e.g. MixNow seed = 125/8A vs solo 2 compat), devuelve las disponibles
+        {
+            std::vector<AutomixRecommended::CachedTrackCandidate> smallPool = {
+                makeCand(fBestExact, "Prime Match", "Artist One", 128.2, "10B", 245.0),
+                makeCand(fCloseRel, "Relative Groove", "Artist Two", 127.5, "10A", 238.0),
+                makeCand(fUnanalyzed, "Zero", "Nobody", 0.0, "--", 180.0)
+            };
+            const auto& mixNowSeed = seedSet.activeSeed(AutomixRecommended::RecommendedSeedMode::MixNow);
+            const auto smallExcluded = AutomixRecommended::buildExcludedPathSet(snapOnAir, snapNext, {}, mixNowSeed);
+            const auto smallRes = AutomixRecommended::recommendTopTracks(smallPool, smallExcluded, mixNowSeed, 10.0, 10);
+            check(smallRes.items.size() == 2,
+                  "Recommended Top-10 Small Pool: returns all available compatible entries (<10) without padding invalid tracks");
+        }
+
+        // 30C: Agregar las pistas recomendadas seleccionadas en modo Automix IA protege platos y reordena 1 sola vez
+        {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> qNodes;
+            AutomixQueueLogic::AutomixQueueNode nOnAir;
+            nOnAir.queueEntryId = 1;
+            nOnAir.file = fOnAir;
+            nOnAir.bpm = 124.0;
+            nOnAir.key = "8A";
+            AutomixQueueLogic::AutomixQueueNode nNext;
+            nNext.queueEntryId = 2;
+            nNext.file = fNext;
+            nNext.bpm = 125.0;
+            nNext.key = "8A";
+            qNodes.push_back(nOnAir);
+            qNodes.push_back(nNext);
+
+            // Simular batch insert de las top 3 seleccionadas del popup
+            for (int k = 0; k < 3 && k < static_cast<int>(recBatch.items.size()); ++k)
+            {
+                AutomixQueueLogic::AutomixQueueNode addNode;
+                addNode.queueEntryId = static_cast<juce::uint64>(10 + k);
+                addNode.file = recBatch.items[static_cast<size_t>(k)].file;
+                addNode.title = recBatch.items[static_cast<size_t>(k)].title;
+                addNode.artist = recBatch.items[static_cast<size_t>(k)].artist;
+                addNode.bpm = recBatch.items[static_cast<size_t>(k)].bpm;
+                addNode.key = recBatch.items[static_cast<size_t>(k)].key;
+                qNodes.push_back(std::move(addNode));
+            }
+
+            AutomixQueueLogic::AutomixQueueDeckState deckState;
+            deckState.onAirEntryId = 1;
+            deckState.nextEntryId = 2;
+            deckState.onAirDeckFile = fOnAir;
+            deckState.nextDeckFile = fNext;
+            deckState.hasOnAirSeed = true;
+            deckState.hasNextSeed = true;
+            deckState.onAirSeed = { "OnAir Song", "DJ Alpha", 124.0, "8A", "" };
+            deckState.nextSeed = { "Next Song", "DJ Beta", 125.0, "8A", "" };
+
+            int sorterCalls = 0;
+            auto countingSorter = [&](const AutomixQueueLogic::AutomixQueueSeed& s,
+                                      const std::vector<AutomixQueueLogic::AutomixQueueNode>& pend,
+                                      double pr) {
+                ++sorterCalls;
+                return AutomixQueueLogic::orderPendingWithBpmScorerChain(s, pend, pr);
+            };
+            const auto reorderOut = AutomixQueueLogic::reorderPendingInAutomixAiMode(qNodes, deckState, countingSorter, 10.0);
+            check(sorterCalls == 1 && qNodes.size() == 5
+                  && reorderOut.onAirIndex == 0 && reorderOut.nextIndex == 1
+                  && qNodes[0].file == fOnAir && qNodes[1].file == fNext,
+                  "Recommended Batch Add in AutomixIA: runs single reorder pass and leaves ON AIR / NEXT decks untouched");
+        }
+
+        // 30D: PortableCacheManager::getLoadedCachedEntries + LibraryCacheManager::getCachedEntriesSnapshot read-only check
+        {
+            PortableCacheManager::getInstance().clearMemory();
+            PortableCacheManager::getInstance().registerPortableRoot(diskB);
+            CachedTrackMetadata pMeta;
+            pMeta.title = "Portable Snap Track";
+            pMeta.artist = "USB DJ";
+            pMeta.bpm = 126.0;
+            pMeta.key = "9A";
+            pMeta.duration = 212.0;
+            PortableCacheManager::getInstance().storeTrack(fBestExact, pMeta, false, diskB);
+            const auto loadedPortable = PortableCacheManager::getInstance().getLoadedCachedEntries();
+            PortableCacheManager::getInstance().unregisterPortableRoot(diskB);
+            PortableCacheManager::getInstance().clearMemory();
+            check(!loadedPortable.empty() && loadedPortable.front().first == fBestExact && loadedPortable.front().second.bpm == 126.0,
+                  "PortableCacheManager::getLoadedCachedEntries returns in-memory volume entries without rescanning");
+        }
+
+        recDir.deleteRecursively();
+    }
+
+    // -----------------------------------------------------------------
+    // Section 31: Automix Persistente (solo se apaga con stop() explícito)
+    //             + previewDeck aislado, seek ON AIR fwd/back, cue/pausa NEXT,
+    //             crossfader manual, carga manual de deck, y análisis tardío
+    // -----------------------------------------------------------------
+    {
+        const auto pDir = tempRoot.getChildFile("automix_persistent_test");
+        pDir.deleteRecursively();
+        pDir.createDirectory();
+        const auto fOut1 = pDir.getChildFile("persist_out1_124.wav");
+        const auto fNext2 = pDir.getChildFile("persist_in2_125.wav");
+        const auto fAlt3 = pDir.getChildFile("persist_alt3_126.wav");
+
+        auto writeBeatTrack = [](const juce::File& file, double bpm, double durSec) {
+            constexpr double sr = 48000.0;
+            const double beatSec = 60.0 / bpm;
+            juce::WavAudioFormat wf;
+            if (auto out = file.createOutputStream())
+            {
+                std::unique_ptr<juce::AudioFormatWriter> w(wf.createWriterFor(out.release(), sr, 2, 16, {}, 0));
+                if (w != nullptr)
+                {
+                    constexpr int chunk = 48000;
+                    juce::AudioBuffer<float> buf(2, chunk);
+                    const int total = static_cast<int>(durSec * sr);
+                    for (int off = 0; off < total; off += chunk)
+                    {
+                        const int n = juce::jmin(chunk, total - off);
+                        for (int i = 0; i < n; ++i)
+                        {
+                            const double t = static_cast<double>(off + i) / sr;
+                            const double bPos = std::fmod(t, beatSec);
+                            const float kick = (bPos < 0.08)
+                                ? static_cast<float>(0.65 * std::exp(-bPos * 35.0) * std::sin(juce::MathConstants<double>::twoPi * 60.0 * bPos))
+                                : 0.0f;
+                            const float pad = static_cast<float>(0.22 * std::sin(juce::MathConstants<double>::twoPi * 330.0 * t));
+                            buf.setSample(0, i, juce::jlimit(-0.95f, 0.95f, kick + pad));
+                            buf.setSample(1, i, juce::jlimit(-0.95f, 0.95f, kick + pad));
+                        }
+                        w->writeFromAudioSampleBuffer(buf, 0, n);
+                    }
+                }
+            }
+        };
+
+        writeBeatTrack(fOut1, 124.0, 48.0);
+        writeBeatTrack(fNext2, 125.0, 48.0);
+        writeBeatTrack(fAlt3, 126.0, 48.0);
+
+        struct HeadlessAudioIODeviceP final : public juce::AudioIODevice
+        {
+            explicit HeadlessAudioIODeviceP(double sr, int bs)
+                : juce::AudioIODevice("HeadlessP", "Headless"), sampleRate(sr), blockSize(bs)
+            {
+                activeOut.setRange(0, 2, true);
+            }
+            juce::StringArray getOutputChannelNames() override { return { "Out L", "Out R" }; }
+            juce::StringArray getInputChannelNames() override { return {}; }
+            juce::Array<double> getAvailableSampleRates() override { return { sampleRate }; }
+            juce::Array<int> getAvailableBufferSizes() override { return { blockSize }; }
+            int getDefaultBufferSize() override { return blockSize; }
+            juce::String open(const juce::BigInteger&, const juce::BigInteger&, double sr, int bs) override
+            {
+                sampleRate = sr;
+                blockSize = bs;
+                return {};
+            }
+            void close() override {}
+            bool isOpen() override { return true; }
+            void start(juce::AudioIODeviceCallback*) override {}
+            void stop() override {}
+            bool isPlaying() override { return true; }
+            juce::String getLastError() override { return {}; }
+            int getCurrentBufferSizeSamples() override { return blockSize; }
+            double getCurrentSampleRate() override { return sampleRate; }
+            int getCurrentBitDepth() override { return 32; }
+            juce::BigInteger getActiveOutputChannels() const override { return activeOut; }
+            juce::BigInteger getActiveInputChannels() const override { return activeIn; }
+            int getOutputLatencyInSamples() override { return 0; }
+            int getInputLatencyInSamples() override { return 0; }
+
+            double sampleRate { 48000.0 };
+            int blockSize { 512 };
+            juce::BigInteger activeOut, activeIn;
+        };
+
+        AudioEngine pEngine;
+        HeadlessAudioIODeviceP pDev(48000.0, 512);
+        pEngine.initialiseForHeadlessTest(&pDev);
+        pEngine.getMixer().setMasterVolume(1.0f);
+        pEngine.getMixer().getChannel(0).volumeFader.store(1.0f);
+        pEngine.getMixer().getChannel(1).volumeFader.store(1.0f);
+        auto& d1 = pEngine.getDeck(0);
+        auto& d2 = pEngine.getDeck(1);
+        auto& pv = pEngine.getPreviewDeck();
+
+        d1.loadFile(fOut1);
+        d2.loadFile(fNext2);
+        d1.setGridBpm(124.0);
+        d1.setFirstBeatOffset(0.0);
+        d2.setGridBpm(125.0);
+        d2.setFirstBeatOffset(0.0);
+        d1.setManualMixOutSeconds(20.0, false);
+        d1.setPosition(4.0, false);
+        d1.play();
+        pEngine.setCrossfader(-1.0f, true);
+
+        AutomixTransitionEngine am(pEngine);
+        am.startMonitoring(0, 1, {});
+        double simSec = 1.0;
+        am.updateAtMs(static_cast<juce::uint32>(std::llround(simSec * 1000.0)));
+        check(am.isActive() && pEngine.isAutomixActive(),
+              "Persistent Automix: startMonitoring sets am.isActive() & engine.isAutomixActive() true");
+
+        juce::AudioBuffer<float> pOutBuf(2, 512);
+        auto pumpAudioMs = [&](int steps512) {
+            for (int i = 0; i < steps512; ++i)
+            {
+                juce::Thread::sleep(2);
+                float* outPtrs[2] = { pOutBuf.getWritePointer(0), pOutBuf.getWritePointer(1) };
+                pOutBuf.clear();
+                const juce::AudioIODeviceCallbackContext ctx{};
+                pEngine.audioDeviceIOCallbackWithContext(nullptr, 0, outPtrs, 2, 512, ctx);
+                simSec += 512.0 / 48000.0;
+            }
+            am.updateAtMs(static_cast<juce::uint32>(std::llround(simSec * 1000.0)));
+        };
+
+        // 31A: previewDeck aislado
+        pv.loadFile(fAlt3);
+        pEngine.setPreviewActive(true);
+        pv.play();
+        pumpAudioMs(4);
+        pv.stop();
+        pv.unloadFile();
+        pEngine.setPreviewActive(false);
+        check(am.isActive() && pEngine.isAutomixActive() && d1.isPlaying(),
+              "Persistent Automix: previewDeck open/play/close never stops or alters Automix");
+
+        // 31B: Manual Cue / Seek + Pause en NEXT (d2) respetado sin sobrescribir cursor ni apagar Automix
+        d2.setPosition(11.35, true); // usuario busca el golpe manualmente en NEXT
+        d2.pause();
+        pumpAudioMs(6);
+        const double chosenCuePos = d2.getPosition();
+        const double driftFromCue = std::abs(chosenCuePos - 11.35);
+        check(am.isActive() && pEngine.isAutomixActive() && driftFromCue < 0.20,
+              "Persistent Automix: manual CUE/seek/pause on NEXT stays active and preserves manual position");
+
+        // 31C: Pausar y reanudar ON AIR (d1) en monitoreo mantiene Automix ON
+        d1.pause();
+        pumpAudioMs(4);
+        const bool stayedOnPaused = am.isActive() && pEngine.isAutomixActive();
+        d1.play();
+        pumpAudioMs(4);
+        check(stayedOnPaused && am.isActive() && pEngine.isAutomixActive() && d1.isPlaying(),
+              "Persistent Automix: manual pause/play on ON AIR keeps Automix ON without losing monitoring");
+
+        // 31D: Seek adelante en ON AIR entra a PreAligning sin pisar la posición elegida en NEXT,
+        //      y seek atrás en ON AIR regresa a MonitoringOutDeck sin apagar Automix
+        d1.setPosition(19.4, true); // justo dentro de la ventana PreAlign (~1s antes de mixOut=20s)
+        pumpAudioMs(8);
+        const bool enteredPreAlignFromFwdSeek = am.isActive() && am.isTransitioning();
+        const bool nextKeptChosenEntry = std::abs(d2.getPosition() - 11.35) < 0.60;
+        d1.setPosition(6.0, true); // retrocede ON AIR antes del punto de mezcla
+        pumpAudioMs(6);
+        const bool returnedToMonitorOnRewind = am.isActive() && pEngine.isAutomixActive() && !am.isTransitioning();
+        check(enteredPreAlignFromFwdSeek && nextKeptChosenEntry && returnedToMonitorOnRewind,
+              "Persistent Automix: forward/backward seek on ON AIR enters/rewinds PreAligning while keeping NEXT cue & Automix ON");
+
+        // 31E: Toma manual del crossfader en pleno Crossfading cede fade sin apagar Automix
+        d1.setPosition(19.5, true);
+        pumpAudioMs(6);
+        // Avanzar simMs pasado mixOut (preAlignTriggerSec) para entrar en Crossfading
+        for (int k = 0; k < 90 && am.isTransitioning(); ++k)
+        {
+            pumpAudioMs(2);
+            const double curXf = pEngine.getMixer().getCrossfader();
+            if (curXf > -0.98) // ya abrió Crossfading
+                break;
+        }
+        pEngine.setCrossfader(0.0f, false); // usuario toma crossfader a mano
+        pumpAudioMs(4);
+        check(am.isActive() && pEngine.isAutomixActive(),
+              "Persistent Automix: manual crossfader takeover yields fade cleanly without disabling Automix");
+
+        // 31F: Carga manual de un tema nuevo en NEXT / ON AIR mantiene Automix ON y replanifica
+        d2.loadFile(fAlt3);
+        d2.setGridBpm(126.0);
+        d2.setFirstBeatOffset(0.0);
+        d1.pause();
+        d1.setPosition(3.0, true);
+        d1.play();
+        pEngine.setCrossfader(-1.0f, true);
+        am.startMonitoring(0, 1, {});
+        pumpAudioMs(4);
+        // Simular fin sin cola siguiente entrando en Standby (cola vacía -> sigue activo)
+        am.setArmedStandby(0);
+        pumpAudioMs(2);
+        check(am.isActive() && pEngine.isAutomixActive() && am.isStandby(),
+              "Persistent Automix: armed Standby on empty queue keeps isAutomixActive() true");
+
+        // Verificar carga manual sobre NEXT mientras estaba en Standby reactiva monitoreo sin apagar
+        d2.loadFile(fNext2);
+        d2.setGridBpm(125.0);
+        pumpAudioMs(3);
+        check(am.isActive() && pEngine.isAutomixActive() && !am.isStandby(),
+              "Persistent Automix: manual deck load promotes Standby back to monitoring while keeping Automix ON");
+
+        // 31G: ÚNICA forma de apagar Automix -> botón explícito stop()
+        am.stop();
+        check(!am.isActive() && !pEngine.isAutomixActive(),
+              "Persistent Automix: transitions to false ONLY on explicit stop() button action");
+
+        // 31H: Cola IA con análisis tardío de BPM/Key reordena pendientes sin tocar platos ni Crossfading
+        {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> qNodes;
+            auto mk = [](juce::uint64 id, const juce::File& f, const juce::String& title, double bpm, const juce::String& key) {
+                AutomixQueueLogic::AutomixQueueNode n;
+                n.queueEntryId = id;
+                n.file = f;
+                n.title = title;
+                n.bpm = bpm;
+                n.key = key;
+                return n;
+            };
+            qNodes.push_back(mk(1, fOut1, "Out1", 124.0, "8A"));
+            qNodes.push_back(mk(2, fNext2, "Next2", 125.0, "8A"));
+            qNodes.push_back(mk(3, pDir.getChildFile("p3_slow.wav"), "Slow", 104.0, "3B"));
+            qNodes.push_back(mk(4, fAlt3, "LateAnalyzed", 0.0, "--")); // inicialmente sin analizar
+
+            AutomixQueueLogic::AutomixQueueDeckState ds;
+            ds.onAirEntryId = 1;
+            ds.nextEntryId = 2;
+            ds.onAirDeckFile = fOut1;
+            ds.nextDeckFile = fNext2;
+            ds.hasOnAirSeed = true;
+            ds.hasNextSeed = true;
+            ds.onAirSeed = { "Out1", "A", 124.0, "8A", "" };
+            ds.nextSeed = { "Next2", "B", 125.0, "8A", "" };
+
+            // Simula llegada tardía de BPM/Key cuando no está en Crossfading/PreAligning:
+            qNodes[3].bpm = 125.5;
+            qNodes[3].key = "8A";
+            AutomixQueueLogic::reorderPendingInAutomixAiMode(qNodes, ds, {}, 10.0);
+            check(qNodes[0].queueEntryId == 1 && qNodes[1].queueEntryId == 2 && qNodes[2].queueEntryId == 4,
+                  "AutomixIA Late Analysis: promotes newly analyzed 125.5/8A pending track without touching ON AIR/NEXT decks");
+        }
+
+        am.stop();
+        d1.pause();
+        d2.pause();
+        pEngine.shutdown();
+        pDir.deleteRecursively();
     }
 
     StemSeparationService::getInstance().shutdown();

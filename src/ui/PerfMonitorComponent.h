@@ -27,6 +27,8 @@ public:
     void resized() override;
     void timerCallback() override;
     void languageChanged() override;
+    juce::String buildClipboardReport() const;
+    void refreshTelemetry();
 
 private:
     class MetricsTableBody;
@@ -46,10 +48,8 @@ private:
         juce::String statusText;
     };
 
-    void refreshTelemetry();
     void refreshLanguage();
     AlertLevel evaluateAlert(const PerfMetricSnapshot& s, juce::String& outStatus) const;
-    juce::String buildClipboardReport() const;
 
     AudioEngine& audioEngine;
     LibraryComponent& library;

@@ -264,6 +264,22 @@ public:
             return;
         }
 
+        if (commandLineParameters.contains("--diag-live-perf"))
+        {
+            auto reportFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                                  .getSiblingFile("live-perf-report.txt");
+            reportFile.deleteFile();
+            juce::Timer::callAfterDelay(600, [this, reportFile]()
+            {
+                if (mainWindow != nullptr)
+                {
+                    if (auto* mc = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+                        mc->runLivePerfDiagnostic(reportFile, [this]() { quit(); });
+                }
+            });
+            return;
+        }
+
         // Arrancar en pantalla completa (modo kiosco): tapa la barra de tareas.
         if (commandLineParameters.contains("--fullscreen"))
             juce::Desktop::getInstance().setKioskModeComponent (mainWindow.get(), false);
@@ -279,8 +295,42 @@ public:
             if (path.isEmpty())
                 path = "/tmp/discnativepro_snap.png";
 
-            if (commandLineParameters.contains("--snap-1280"))
+            if (commandLineParameters.contains("--snap-1600"))
+                mainWindow->centreWithSize(1600, 920);
+            else if (commandLineParameters.contains("--snap-1280"))
                 mainWindow->centreWithSize(1280, 720);
+
+            if (commandLineParameters.contains("--snap-recommended"))
+            {
+                juce::Timer::callAfterDelay(250, [this, path]() {
+                    if (mainWindow != nullptr)
+                    {
+                        if (auto* mc = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+                        {
+                            mc->runRecommendedDialogSnapshotDiagnostic(juce::File(path), [this]() { quit(); });
+                            return;
+                        }
+                    }
+                    quit();
+                });
+                return;
+            }
+
+            if (commandLineParameters.contains("--snap-automix"))
+            {
+                juce::Timer::callAfterDelay(250, [this, path]() {
+                    if (mainWindow != nullptr)
+                    {
+                        if (auto* mc = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+                        {
+                            mc->runAutomixVisualSnapshotDiagnostic(juce::File(path), [this]() { quit(); });
+                            return;
+                        }
+                    }
+                    quit();
+                });
+                return;
+            }
 
             juce::Timer::callAfterDelay(500, [this, path]() {
                 if (mainWindow != nullptr && mainWindow->getContentComponent() != nullptr)

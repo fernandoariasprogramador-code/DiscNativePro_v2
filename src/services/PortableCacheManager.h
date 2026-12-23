@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 /**
@@ -70,6 +71,9 @@ public:
     // Persiste de inmediato los volúmenes sucios (all o uno específico).
     void flushVolume(const juce::File& volumeRoot);
     void flushAll();
+
+    // Instantánea en memoria de los volúmenes cargados sin escanear carpetas ni leer audio.
+    std::vector<std::pair<juce::File, CachedTrackMetadata>> getLoadedCachedEntries();
 
     // Limpia el estado en memoria (útil entre tests o al desmontar).
     void clearMemory();
