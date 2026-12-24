@@ -7,9 +7,8 @@
 #include <functional>
 
 /**
- * Reusable table cell button for the "AUTOMIX IA" / "AI MIX" column.
- * Tracks the bound row key so TableListBox cell recycling never leaks visual
- * feedback or stale callbacks across scroll/sort operations.
+ * Compact square cell button for the "COLA" / "QUEUE" column.
+ * Shows "+" when idle and violet "✓" when already in the AutoMix queue.
  */
 class AiMixCellButton : public juce::Component
 {
@@ -18,8 +17,8 @@ public:
 
     AiMixCellButton()
     {
-        btn.setFontSize(10.0f);
-        btn.setCornerRadius(3.0f);
+        btn.setFontSize(12.0f);
+        btn.setCornerRadius(4.0f);
         btn.onClick = [this]() {
             if (onTrigger)
                 onTrigger();
@@ -43,21 +42,14 @@ public:
 
     void setTemporaryAddedFeedback()
     {
-        const juce::String expectedKey = trackKey;
         applyVisualState(VisualState::Added);
-        juce::Timer::callAfterDelay(800,
-            [safe = juce::Component::SafePointer<AiMixCellButton>(this), expectedKey]() {
-                if (safe != nullptr && safe->trackKey == expectedKey && safe->currentState == VisualState::Added)
-                    safe->applyVisualState(VisualState::Idle);
-            });
     }
 
     void resized() override
     {
         auto area = getLocalBounds();
-        const int btnH = juce::jmin(24, area.getHeight() - 4);
-        const int y = (area.getHeight() - btnH) / 2;
-        btn.setBounds(area.getX() + 4, y, juce::jmax(20, area.getWidth() - 8), btnH);
+        const int side = juce::jlimit(20, 26, juce::jmin(area.getWidth() - 6, area.getHeight() - 6));
+        btn.setBounds(area.withSizeKeepingCentre(side, side));
     }
 
 private:
@@ -68,10 +60,15 @@ private:
             btn.setTooltip(LanguageManager::trUtf8("Descargando audio a caché temporal...",
                                                    "Downloading audio to temp cache..."));
         }
+        else if (currentState == VisualState::Added)
+        {
+            btn.setTooltip(LanguageManager::trUtf8("Ya está en la cola de AutoMix",
+                                                   "Already in the AutoMix queue"));
+        }
         else
         {
-            btn.setTooltip(LanguageManager::trUtf8("Enviar a la cola de Automix IA",
-                                                   "Send to AI Automix queue"));
+            btn.setTooltip(LanguageManager::trUtf8("Agregar a la cola de AutoMix",
+                                                   "Add to AutoMix queue"));
         }
     }
 
@@ -81,30 +78,33 @@ private:
         switch (state)
         {
             case VisualState::Idle:
-                btn.setFontSize(10.0f);
-                btn.setText("+ AI MIX");
-                btn.setCustomColours(UiPalette::accent.withAlpha(0.18f),
-                                     UiPalette::accentBright,
-                                     UiPalette::accentBright,
-                                     UiPalette::accent.withAlpha(0.45f));
+                btn.setFontSize(13.0f);
+                btn.setText("+");
+                btn.setBorderWidth(1.0f);
+                btn.setCustomColours(UiPalette::hwKeyBg,
+                                     UiPalette::hwKeyText,
+                                     UiPalette::hwActiveLed,
+                                     UiPalette::hwKeyBorder);
                 break;
 
             case VisualState::Downloading:
-                btn.setFontSize(9.0f);
-                btn.setText(LanguageManager::trUtf8("Bajando...", "Downloading..."));
+                btn.setFontSize(10.0f);
+                btn.setText("...");
+                btn.setBorderWidth(1.0f);
                 btn.setCustomColours(juce::Colour::fromRGB(245, 158, 11).withAlpha(0.20f),
                                      juce::Colour::fromRGB(251, 191, 36),
                                      juce::Colour::fromRGB(251, 191, 36),
-                                     juce::Colour::fromRGB(245, 158, 11).withAlpha(0.45f));
+                                     juce::Colour::fromRGB(245, 158, 11).withAlpha(0.55f));
                 break;
 
             case VisualState::Added:
-                btn.setFontSize(10.0f);
+                btn.setFontSize(12.5f);
                 btn.setText(juce::String::fromUTF8("\xE2\x9C\x93"));
-                btn.setCustomColours(juce::Colour::fromRGB(16, 185, 129).withAlpha(0.24f),
-                                     juce::Colour::fromRGB(52, 211, 153),
-                                     juce::Colour::fromRGB(52, 211, 153),
-                                     juce::Colour::fromRGB(16, 185, 129).withAlpha(0.50f));
+                btn.setBorderWidth(1.5f);
+                btn.setCustomColours(UiPalette::hwActiveBg,
+                                     UiPalette::hwActiveLed,
+                                     UiPalette::hwActiveLed,
+                                     UiPalette::hwActiveBorder);
                 break;
         }
         updateTooltip();

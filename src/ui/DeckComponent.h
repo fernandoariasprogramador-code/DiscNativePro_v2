@@ -68,6 +68,7 @@ public:
     // P55: en modo ONDA el disco (jog wheel) se oculta; el resto del deck sigue.
     void setOndaMode(bool active);
     void applyWaveformRefreshRate(int fps);
+    void applyUiScale();
     void setVideoVolume(float effectiveVolume);
     void playVideo();
     void pauseVideo();

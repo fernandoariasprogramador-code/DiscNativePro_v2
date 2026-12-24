@@ -78,19 +78,18 @@ void resolveMirrorWaveColours(int deckIndex, bool mirrorMode,
         return;
     }
 
-    // Paleta de 3 capas tonales del mismo matiz por deck (azul/cian Deck 1, rojo Deck 2)
-    // para alto contraste sobre fondo oscuro #101115 y lectura clara de golpes graves.
+    // Paleta equilibrada en luminancia y contraste entre Deck 1 (cian) y Deck 2 (coral)
     if (deckIndex == 0)
     {
-        outOuter = juce::Colour::fromRGB(11, 70, 96);
-        outBody  = juce::Colour::fromRGB(16, 151, 206);
-        outKick  = juce::Colour::fromRGB(140, 228, 255);
+        outOuter = juce::Colour::fromRGB(13, 75, 99);
+        outBody  = juce::Colour::fromRGB(14, 165, 211);
+        outKick  = juce::Colour::fromRGB(94, 224, 250);
     }
     else
     {
-        outOuter = juce::Colour::fromRGB(93, 16, 24);
-        outBody  = juce::Colour::fromRGB(214, 40, 57);
-        outKick  = juce::Colour::fromRGB(255, 154, 164);
+        outOuter = juce::Colour::fromRGB(110, 36, 28);
+        outBody  = juce::Colour::fromRGB(232, 89, 60);
+        outKick  = juce::Colour::fromRGB(255, 155, 130);
     }
 }
 
@@ -201,11 +200,15 @@ const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRender
         if (!low.empty())
         {
             const float height = static_cast<float>(laneHeight);
-            const float centerY = height * 0.5f;
+            const float rulerPad = mirrorMode ? 12.0f : 0.0f;
+            const float centerY = mirrorMode
+                ? (deckIndex == 0 ? (rulerPad + (height - rulerPad) * 0.5f)
+                                  : ((height - rulerPad) * 0.5f))
+                : (height * 0.5f);
             const float baselineY = invert ? 0.0f : height;
             const double invPps = 1.0 / static_cast<double>(pixelsPerSecond);
             const double tileStartSec = static_cast<double>(tileIdx * kTileWidthPx) * invPps;
-            const float maxExtent = mirrorMode ? (height * 0.45f) : (height * 0.86f);
+            const float maxExtent = mirrorMode ? ((height - rulerPad) * 0.43f) : (height * 0.84f);
             const float dir = invert ? 1.0f : -1.0f;
             const bool rgbBlended = WaveformTheme::isRgbBlended(deckIndex);
 
@@ -250,8 +253,10 @@ const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRender
 
                 if (rgbBlended)
                 {
-                    const juce::Colour col = WaveformTheme::computeBlendedRgbColour(lowV, midV, highV);
-                    tg.setColour(col.withAlpha(0.94f));
+                    const juce::Colour rawCol = WaveformTheme::computeBlendedRgbColour(lowV, midV, highV);
+                    const juce::Colour outerCol = rawCol.withMultipliedSaturation(1.12f).withMultipliedBrightness(0.74f);
+                    const juce::Colour coreCol  = rawCol.withMultipliedSaturation(1.06f).withMultipliedBrightness(0.88f);
+                    tg.setColour(outerCol.withAlpha(0.94f));
                     if (mirrorMode)
                         tg.fillRect(x, centerY - envAmp, 1.0f, envAmp * 2.0f);
                     else if (dir > 0.0f)
@@ -261,7 +266,7 @@ const ScrollingWaveform::WaveTile* ScrollingWaveform::DeckTileCache::getOrRender
 
                     if (coreAmp >= 1.0f)
                     {
-                        tg.setColour(col.brighter(0.35f).withAlpha(0.96f));
+                        tg.setColour(coreCol.withAlpha(0.96f));
                         if (mirrorMode)
                             tg.fillRect(x, centerY - coreAmp, 1.0f, coreAmp * 2.0f);
                         else if (dir > 0.0f)
@@ -381,10 +386,10 @@ void ScrollingWaveform::resized()
         zoomInitialised = true;
     }
 
-    constexpr int keeperW = 70;
-    constexpr int keeperH = 20;
+    constexpr int keeperW = 74;
+    constexpr int keeperH = 14;
     beatKeeper.setVisible(getWidth() >= 140 && getHeight() >= 48);
-    beatKeeper.setBounds((getWidth() - keeperW) / 2, 2, keeperW, keeperH);
+    beatKeeper.setBounds((getWidth() - keeperW) / 2, 0, keeperW, keeperH);
 }
 
 void ScrollingWaveform::timerCallback()
@@ -582,7 +587,11 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
     const float width = area.getWidth();
     const float height = area.getHeight();
     const float centerX = std::floor(area.getCentreX());
-    const float centerY = area.getCentreY();
+    const float rulerPad = centeredMirrorMode ? 12.0f : 0.0f;
+    const float centerY = centeredMirrorMode
+        ? (deckIndex == 0 ? (area.getY() + rulerPad + (height - rulerPad) * 0.5f)
+                          : (area.getY() + (height - rulerPad) * 0.5f))
+        : area.getCentreY();
 
     double bpm = player.getOriginalBpm();
     if (bpm <= 20.0) bpm = player.getBpm();
@@ -742,29 +751,30 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
             g.fillRect(runStart, lineY, area.getRight() - runStart, 2.0f);
     }
 
-    // Regla de sección y compás sin superposiciones
+    // Regla de sección y compás sin superposiciones con la onda ni con la línea central
     const float minTextX = area.getX() + 26.0f;
-    const bool avoidPhaseHeader = (deckIndex == 0 && deck1.isLoaded() && deck2.isLoaded());
-    const float phaseLeft = centerX - 118.0f;
-    const float phaseRight = centerX + 80.0f;
 
-    g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
     for (const auto& section : player.getSections())
     {
-        const float left = juce::jmax(minTextX, centerX + static_cast<float>((section.startSec - currentPos) * effPps));
+        const float rawLeft = centerX + static_cast<float>((section.startSec - currentPos) * effPps);
+        const float left = juce::jmax(minTextX, rawLeft);
         const float right = juce::jmin(area.getRight(), centerX + static_cast<float>((section.endSec - currentPos) * effPps));
-        if (right - left < 78.0f) continue;
+        if (right - left < 68.0f) continue;
+        // Evitar que la etiqueta pise la zona central donde está la aguja / BeatBarKeeper
+        if (left >= centerX - 58.0f && left <= centerX + 42.0f)
+            continue;
         g.setColour(sectionColour(section.type));
-        const float y = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 2.0f) : (area.getBottom() - 13.0f))
+        const float y = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 1.0f) : (area.getBottom() - 12.0f))
                                            : (invert ? area.getBottom() - 14.0f : area.getY() + 2.0f);
         g.drawText(sectionName(section.type, LanguageManager::getInstance().isSpanish()),
-                   static_cast<int>(left) + 4, static_cast<int>(y), static_cast<int>(right - left) - 8, 12,
+                   static_cast<int>(left) + 4, static_cast<int>(y), static_cast<int>(right - left) - 8, 11,
                    juce::Justification::centredLeft, true);
     }
 
-    g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
-    g.setColour(juce::Colours::white.withAlpha(0.78f));
-    const float textY = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 14.0f) : (area.getBottom() - 25.0f))
+    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+    g.setColour(UiPalette::textSecondary);
+    const float textY = centeredMirrorMode ? (deckIndex == 0 ? (area.getY() + 1.0f) : (area.getBottom() - 12.0f))
                                            : (invert ? area.getY() + 2.0f : area.getBottom() - 13.0f);
     for (int b = firstBeat; b <= lastBeat; ++b)
     {
@@ -773,14 +783,17 @@ void ScrollingWaveform::drawDeckWaveform(juce::Graphics& g, DeckPlayer& player,
 
         const double beatTime = firstBeatOffset + (double)b * beatInterval;
         const float x = centerX + (float)((beatTime - currentPos) * effPps);
-        if (x < minTextX || x > area.getRight() - 4.0f)
+        if (x < minTextX || x > area.getRight() - 34.0f)
             continue;
-        if (avoidPhaseHeader && deckIndex == 0 && x >= phaseLeft - 36.0f && x <= phaseRight)
+        // Evitar que la línea central o BeatBarKeeper tapen números de compás (8.1, 40.1, etc.)
+        if (x >= centerX - 48.0f && x <= centerX + 46.0f && deckIndex == 0 && beatKeeper.isVisible())
+            continue;
+        if (x >= centerX - 38.0f && x <= centerX + 8.0f)
             continue;
 
         const int measureNum = (b >= 0 ? b : b - 3) / 4 + 1;
         g.drawText(juce::String(measureNum) + ".1",
-                   juce::roundToInt(x) + 3, static_cast<int>(textY), 34, 12,
+                   juce::roundToInt(x) + 3, static_cast<int>(textY), 34, 11,
                    juce::Justification::centredLeft, false);
     }
 
@@ -871,6 +884,15 @@ void ScrollingWaveform::paint(juce::Graphics& g)
     const double renderPos2 = (dragDeck == 1) ? deck2.getPosition() : smoother2.step(deck2);
 
     float dividerY = std::floor(bounds.getHeight() * 0.5f);
+    const float seamTopOffset = beatKeeper.isVisible() ? 10.0f : 0.0f;
+    if (seamTopOffset > 0.0f)
+    {
+        g.setColour(UiPalette::bgBase);
+        g.fillRect(bounds.removeFromTop(seamTopOffset));
+        g.setColour(UiPalette::borderSubtle);
+        g.drawHorizontalLine(static_cast<int>(seamTopOffset), 0.0f, bounds.getWidth());
+    }
+
     if (centeredMirrorMode && bounds.getHeight() >= 48.0f)
     {
         constexpr float kBeatStripH = 12.0f;
@@ -889,19 +911,20 @@ void ScrollingWaveform::paint(juce::Graphics& g)
         const float halfH = std::floor(bounds.getHeight() * 0.5f);
         drawDeckWaveform(g, deck1, bounds.removeFromTop(halfH), 0, true, renderPos1);
         drawDeckWaveform(g, deck2, bounds, 1, false, renderPos2);
-        dividerY = halfH;
+        dividerY = seamTopOffset + halfH;
 
         g.setColour(juce::Colour::fromRGB(36, 40, 52));
         g.drawHorizontalLine(static_cast<int>(dividerY), 0.0f, static_cast<float>(getWidth()));
     }
 
-    // Aguja fija al centro (fina y nítida sobre la onda y los ticks de beat)
+    // Aguja fija al centro (empieza justo debajo de BeatBarKeeper para nunca chocar con él)
     const float centerX = std::floor(static_cast<float>(getWidth()) * 0.5f);
+    const float needleTop = beatKeeper.isVisible() ? static_cast<float>(beatKeeper.getBottom() + 1) : 0.0f;
     const float totalH = static_cast<float>(getHeight());
     g.setColour(juce::Colours::white.withAlpha(0.18f));
-    g.drawLine(centerX, 0.0f, centerX, totalH, 3.5f);
+    g.drawLine(centerX, needleTop, centerX, totalH, 3.5f);
     g.setColour(juce::Colours::white.withAlpha(0.92f));
-    g.drawLine(centerX, 0.0f, centerX, totalH, 1.3f);
+    g.drawLine(centerX, needleTop, centerX, totalH, 1.3f);
 
     // Badges de deck en el borde izquierdo de cada lane
     juce::Colour o1, b1, k1, o2, b2, k2;
@@ -909,7 +932,7 @@ void ScrollingWaveform::paint(juce::Graphics& g)
     resolveMirrorWaveColours(1, centeredMirrorMode, o2, b2, k2);
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     g.setColour(b1.brighter(0.20f));
-    g.drawText("1", 6, 4, 20, 14, juce::Justification::centredLeft, false);
+    g.drawText("1", 6, static_cast<int>(seamTopOffset) + 3, 20, 14, juce::Justification::centredLeft, false);
     g.setColour(b2.brighter(0.20f));
     g.drawText("2", 6, static_cast<int>(dividerY) + (centeredMirrorMode ? 14 : 4), 20, 14, juce::Justification::centredLeft, false);
 }

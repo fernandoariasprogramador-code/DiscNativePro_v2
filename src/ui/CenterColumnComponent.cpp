@@ -1,4 +1,5 @@
 #include "CenterColumnComponent.h"
+#include "UiPalette.h"
 
 CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     : audioEngine(engine),
@@ -21,9 +22,9 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     phonesKnob.onValueChange = [this]() { mixer.setPhonesVolume((float)phonesKnob.getValue()); };
     addAndMakeVisible(phonesKnob);
 
-    loudnessLabel.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+    loudnessLabel.setFont(juce::FontOptions(10.5f, juce::Font::bold));
     loudnessLabel.setJustificationType(juce::Justification::centred);
-    loudnessLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
+    loudnessLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
     addAndMakeVisible(loudnessLabel);
 
     // Middle: Dual Vertical Waveform & AI MIX toggle/panel
@@ -31,11 +32,12 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     addChildComponent(aiMixPanel);
     addAndMakeVisible(phraseRing);
 
+    aiMixButton.setText(LanguageManager::trUtf8("CURVA MIX", "MIX CURVE"));
     aiMixButton.setFontSize(9.0f);
     aiMixButton.setCornerRadius(3.5f);
     aiMixButton.setTooltip(LanguageManager::trUtf8(
-        "Alterna el panel central entre EQ/Forma de Onda y el control en vivo AI MIX",
-        "Toggle center panel between EQ/Waveform and live AI MIX control"));
+        "Alterna el panel central entre Forma de Onda y Curva de Mezcla AutoMix",
+        "Toggle center panel between Waveform and AutoMix Mix Curve"));
     aiMixButton.onClick = [this]() {
         setAiMixMode(!aiMixMode);
         if (onAiMixModeChanged)
@@ -46,12 +48,12 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     // Bottom: Crossfader header controls
     deck1Label.setText("1", juce::dontSendNotification);
     deck1Label.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-    deck1Label.setColour(juce::Label::textColourId, juce::Colour::fromRGB(59, 130, 246));
+    deck1Label.setColour(juce::Label::textColourId, UiPalette::deck1Bright);
     deck1Label.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(deck1Label);
 
-    curveButton.setColour(juce::TextButton::buttonColourId, juce::Colour::fromRGB(24, 27, 35));
-    curveButton.setColour(juce::TextButton::textColourOffId, juce::Colour::fromRGB(142, 149, 165));
+    curveButton.setColour(juce::TextButton::buttonColourId, UiPalette::bgCard);
+    curveButton.setColour(juce::TextButton::textColourOffId, UiPalette::textSecondary);
     curveButton.onClick = [this]() {
         if (curveButton.getButtonText() == "SMOOTH") curveButton.setButtonText("SCRATCH");
         else if (curveButton.getButtonText() == "SCRATCH") curveButton.setButtonText("LINEAR");
@@ -59,8 +61,8 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
     };
     addAndMakeVisible(curveButton);
 
-    tempoBlendButton.setColour(juce::TextButton::buttonColourId, juce::Colour::fromRGB(24, 27, 35));
-    tempoBlendButton.setColour(juce::TextButton::textColourOffId, juce::Colour::fromRGB(142, 149, 165));
+    tempoBlendButton.setColour(juce::TextButton::buttonColourId, UiPalette::bgCard);
+    tempoBlendButton.setColour(juce::TextButton::textColourOffId, UiPalette::textSecondary);
     tempoBlendButton.setClickingTogglesState(true);
     tempoBlendButton.onClick = [this]() {
         // El boton solo ordena al motor; la parte visual la resuelve syncTempoBlendState()
@@ -72,7 +74,7 @@ CenterColumnComponent::CenterColumnComponent(AudioEngine& engine)
 
     deck2Label.setText("2", juce::dontSendNotification);
     deck2Label.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-    deck2Label.setColour(juce::Label::textColourId, juce::Colour::fromRGB(203, 213, 225));
+    deck2Label.setColour(juce::Label::textColourId, UiPalette::deck2Bright);
     deck2Label.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(deck2Label);
 
@@ -142,13 +144,14 @@ void CenterColumnComponent::setAiMixMode(bool active)
     aiMixPanel.setVisible(active);
     verticalWaveform.setVisible(!ondaMode && !active);
     aiMixButton.setCustomColours(
-        active ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f)
-               : juce::Colour::fromRGB(24, 27, 35),
-        active ? juce::Colour::fromRGB(110, 231, 183)
-               : juce::Colour::fromRGB(180, 188, 204),
-        juce::Colours::white,
-        active ? juce::Colour::fromRGB(16, 185, 129)
-               : juce::Colour::fromRGB(52, 58, 72));
+        active ? UiPalette::hwActiveBg
+               : UiPalette::hwKeyBg,
+        UiPalette::hwKeyText,
+        UiPalette::hwActiveLed,
+        active ? UiPalette::hwActiveBorder
+               : UiPalette::hwKeyBorder);
+    aiMixButton.setBorderWidth(active ? 1.5f : 1.0f);
+    aiMixButton.setIndicatorDot(active, UiPalette::hwActiveLed);
     if (active)
         aiMixPanel.syncFromEngine();
     resized();
@@ -330,7 +333,7 @@ void CenterColumnComponent::resized()
             phraseRing.setVisible(false);
             masterMeter.setBounds(knobRow.reduced(8, 4));
         }
-        aiMixButton.setBounds(topArea.removeFromRight(56).reduced(1, 0));
+        aiMixButton.setBounds(topArea.removeFromRight(68).reduced(1, 0));
         topArea.removeFromRight(4);
         loudnessLabel.setBounds(topArea.reduced(2, 0));
     }

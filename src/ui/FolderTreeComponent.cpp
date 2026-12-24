@@ -125,21 +125,21 @@ void FolderTreeComponent::TreeViewInternal::paint(juce::Graphics& g)
         }
         indent += 19;
 
-        // 3. Count badge
+        // 3. Count badge (with generous right padding so numbers never touch the scrollbar)
         int count = row.isSystem ? row.totalCount : row.directCount;
         juce::String countStr = (count > 0) ? juce::String(count) : juce::String();
-        int badgeWidth = countStr.isNotEmpty() ? 30 : 0;
+        int badgeWidth = countStr.isNotEmpty() ? 34 : 0;
 
         if (countStr.isNotEmpty())
         {
-            auto badgeRect = juce::Rectangle<int>(rowRect.getRight() - badgeWidth - 4, y, badgeWidth, getRowHeight());
-            g.setColour(isSelected ? juce::Colour::fromRGB(200, 205, 215) : juce::Colour::fromRGB(100, 108, 125));
-            g.setFont(juce::FontOptions("Menlo", 10.0f, juce::Font::plain));
+            auto badgeRect = juce::Rectangle<int>(rowRect.getRight() - badgeWidth - 10, y, badgeWidth, getRowHeight());
+            g.setColour(isSelected ? UiPalette::textPrimary : UiPalette::textSecondary);
+            g.setFont(juce::FontOptions("JetBrains Mono", 10.5f, juce::Font::plain));
             g.drawText(countStr, badgeRect, juce::Justification::centredRight, false);
         }
 
         // 4. Folder Name
-        int textWidth = (rowRect.getRight() - badgeWidth - 6) - indent;
+        int textWidth = (rowRect.getRight() - badgeWidth - 14) - indent;
         if (textWidth > 10)
         {
             auto textRect = juce::Rectangle<int>(indent, y, textWidth, getRowHeight());
@@ -248,7 +248,7 @@ void FolderTreeComponent::TreeViewInternal::mouseDown(const juce::MouseEvent& e)
         }
         owner.playlistRowsVisible = !owner.playlistRowsVisible;
         owner.rebuildFlatRows();
-        setSize(owner.viewport.getWidth(), getTotalContentHeight());
+        setSize(juce::jmax(10, owner.viewport.getWidth() - owner.viewport.getScrollBarThickness() - 2), getTotalContentHeight());
         repaint();
         return;
     }
@@ -322,7 +322,7 @@ void FolderTreeComponent::TreeViewInternal::mouseDown(const juce::MouseEvent& e)
                 owner.expandedFolders.insert(row.fullPath);
 
             owner.rebuildFlatRows();
-            setSize(owner.viewport.getWidth(), getTotalContentHeight());
+            setSize(juce::jmax(10, owner.viewport.getWidth() - owner.viewport.getScrollBarThickness() - 2), getTotalContentHeight());
             repaint();
             return;
         }
@@ -403,7 +403,8 @@ void FolderTreeComponent::resized()
     viewport.setBounds(area);
     if (treeView != nullptr)
     {
-        treeView->setSize(viewport.getWidth(), treeView->getTotalContentHeight());
+        const int innerW = juce::jmax(10, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+        treeView->setSize(innerW, treeView->getTotalContentHeight());
     }
 }
 
@@ -422,7 +423,8 @@ void FolderTreeComponent::expandFolder(const juce::String& folderPath)
     rebuildFlatRows();
     if (treeView != nullptr)
     {
-        treeView->setSize(viewport.getWidth(), treeView->getTotalContentHeight());
+        const int innerW = juce::jmax(10, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+        treeView->setSize(innerW, treeView->getTotalContentHeight());
         treeView->repaint();
     }
 }
@@ -476,7 +478,8 @@ bool FolderTreeComponent::toggleExpandCurrentFolder()
                 rebuildFlatRows();
                 if (treeView != nullptr)
                 {
-                    treeView->setSize(viewport.getWidth(), treeView->getTotalContentHeight());
+                    const int innerW = juce::jmax(10, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+                    treeView->setSize(innerW, treeView->getTotalContentHeight());
                     treeView->repaint();
                 }
                 return true;
@@ -618,7 +621,8 @@ void FolderTreeComponent::updateTree(const std::vector<TrackItem>& tracks)
 
     if (treeView != nullptr)
     {
-        treeView->setSize(viewport.getWidth(), treeView->getTotalContentHeight());
+        const int innerW = juce::jmax(10, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+        treeView->setSize(innerW, treeView->getTotalContentHeight());
         treeView->repaint();
     }
 }
@@ -681,7 +685,8 @@ void FolderTreeComponent::setPlaylists(const std::vector<PlaylistRowInfo>& playl
     rebuildFlatRows();
     if (treeView != nullptr)
     {
-        treeView->setSize(viewport.getWidth(), treeView->getTotalContentHeight());
+        const int innerW = juce::jmax(10, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+        treeView->setSize(innerW, treeView->getTotalContentHeight());
         treeView->repaint();
     }
 }

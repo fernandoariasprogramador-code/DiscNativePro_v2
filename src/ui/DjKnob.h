@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "UiPalette.h"
+#include "UiTypeScale.h"
 
 class DjKnob : public juce::Slider
 {
@@ -81,9 +82,9 @@ public:
         g.strokePath(pointer, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
                      juce::AffineTransform::rotation(currentAngle, center.x, center.y));
 
-        // Label below knob
-        g.setColour(juce::Colour::fromRGB(142, 149, 165));
-        g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+        // Label below knob (WCAG AA >= 4.5:1)
+        g.setColour(UiPalette::textSecondary);
+        g.setFont(juce::FontOptions(juce::jlimit(9.5f, 13.5f, UiScale::px(11.0f)), juce::Font::bold));
         g.drawText(label, bounds, juce::Justification::centred, false);
     }
 

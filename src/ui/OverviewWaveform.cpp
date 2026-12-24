@@ -39,13 +39,13 @@ void OverviewWaveform::updateZoomButtonUi()
         "Zoom de onda lateral (1x / 2x / 4x)",
         "Overview waveform zoom (1x / 2x / 4x)"));
     zoomBtn.setCustomColours(
-        zoomed ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.28f)
-               : juce::Colour::fromRGB(20, 23, 30).withAlpha(0.88f),
-        zoomed ? juce::Colour::fromRGB(110, 231, 183)
-               : juce::Colour::fromRGB(165, 173, 190),
-        juce::Colours::white,
-        zoomed ? juce::Colour::fromRGB(16, 185, 129)
-               : juce::Colour::fromRGB(52, 58, 72));
+        zoomed ? UiPalette::aiVioletBg
+               : UiPalette::bgCard.withAlpha(0.88f),
+        zoomed ? UiPalette::aiVioletBright
+               : UiPalette::textSecondary,
+        UiPalette::textPrimary,
+        zoomed ? UiPalette::aiViolet
+               : UiPalette::borderSubtle);
 }
 
 void OverviewWaveform::setZoomFactor(int factor)
@@ -71,8 +71,8 @@ void OverviewWaveform::resized()
     if (b.isEmpty())
         return;
 
-    const int btnW = juce::jmin(26, juce::jmax(18, b.getWidth() - 4));
-    const int btnH = juce::jmin(14, juce::jmax(11, b.getHeight() - 2));
+    const int btnW = juce::jmin(24, juce::jmax(18, b.getWidth() - 4));
+    const int btnH = juce::jmin(13, juce::jmax(11, b.getHeight() - 2));
     zoomBtn.setBounds(b.getRight() - btnW - 2, b.getY() + 2, btnW, btnH);
 }
 
@@ -184,8 +184,8 @@ void OverviewWaveform::mouseDown(const juce::MouseEvent& e)
         if (e.mods.isPopupMenu())
         {
             juce::PopupMenu menu;
-            menu.addItem(1, LanguageManager::trUtf8("Restablecer punto AI MIX automático",
-                                                    "Reset AI MIX point to auto"));
+            menu.addItem(1, LanguageManager::trUtf8("Restablecer punto MIX automático",
+                                                    "Reset auto MIX point"));
             menu.showMenuAsync(juce::PopupMenu::Options(),
                                [safe = juce::Component::SafePointer<OverviewWaveform>(this)](int res) {
                 if (safe != nullptr && res == 1)
@@ -315,15 +315,15 @@ void OverviewWaveform::paint(juce::Graphics& g)
     mixOutHandleBounds = {};
     mixOutLineCoord = -100.0f;
 
-    // Background #111317
-    g.setColour(juce::Colour::fromRGB(17, 19, 23));
+    // Background #101115
+    g.setColour(UiPalette::bgPanel);
     g.fillRoundedRectangle(bounds, 3.0f);
 
-    g.setColour(juce::Colour::fromRGB(36, 40, 50));
+    g.setColour(UiPalette::borderSubtle);
     g.drawRoundedRectangle(bounds, 3.0f, 1.0f);
 
-    // Center baseline
-    g.setColour(juce::Colour::fromRGB(35, 39, 48));
+    // Subtle center baseline
+    g.setColour(UiPalette::borderSubtle.withAlpha(0.55f));
     if (verticalMode)
         g.drawVerticalLine((int) halfWidth, bounds.getY(), bounds.getBottom());
     else
@@ -453,7 +453,17 @@ void OverviewWaveform::paint(juce::Graphics& g)
 
             constexpr float kSilenceThreshold = 0.008f;
             const double invDurPeaks = static_cast<double>(numPeaks) / dur;
+            // 12–15% dark breathing margin on left/right in vertical mode so peaks never hit card walls
+            const float maxAxis = verticalMode ? (halfWidth * 0.80f) : (halfHeight * 0.86f);
 
+            // First pass: collect normalized musical envelope (RMS + peak blend) for smooth silhouette
+            std::vector<float> envArr(static_cast<size_t>(pxCount), 0.0f);
+            std::vector<float> coreArr(static_cast<size_t>(pxCount), 0.0f);
+            std::vector<float> avgLArr(static_cast<size_t>(pxCount), 0.0f);
+            std::vector<float> avgMArr(static_cast<size_t>(pxCount), 0.0f);
+            std::vector<float> avgHArr(static_cast<size_t>(pxCount), 0.0f);
+
+            float maxPeakTrack = 0.05f;
             for (int px = 0; px < pxCount; ++px)
             {
                 const double t0 = visStart + static_cast<double>(px) * secPerPx;
@@ -465,58 +475,103 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 float mVal = (idx0 < mid.size()) ? mid[idx0] : 0.0f;
                 float hVal = (idx0 < high.size()) ? high[idx0] : 0.0f;
                 float tVal = hasTotal ? total[idx0] : std::max({ lVal, mVal, hVal });
-                double sumL = lVal;
-                double sumM = mVal;
-                double sumH = hVal;
+                double sumL = lVal, sumM = mVal, sumH = hVal, sumSq = static_cast<double>(tVal) * tVal;
                 for (size_t k = idx0 + 1; k <= idx1; ++k)
                 {
                     const float lk = low[k];
                     const float mk = (k < mid.size()) ? mid[k] : 0.0f;
                     const float hk = (k < high.size()) ? high[k] : 0.0f;
+                    const float tk = hasTotal ? total[k] : std::max({ lk, mk, hk });
                     if (lk > lVal) lVal = lk;
                     if (mk > mVal) mVal = mk;
                     if (hk > hVal) hVal = hk;
-                    if (hasTotal && total[k] > tVal) tVal = total[k];
+                    if (tk > tVal) tVal = tk;
                     sumL += lk;
                     sumM += mk;
                     sumH += hk;
+                    sumSq += static_cast<double>(tk) * tk;
                 }
-                if (!hasTotal)
-                    tVal = std::max({ lVal, mVal, hVal });
-
-                if (tVal < kSilenceThreshold)
-                    continue;
 
                 const double invCount = 1.0 / static_cast<double>(idx1 - idx0 + 1);
-                const float avgL = static_cast<float>(sumL * invCount);
-                const float avgM = static_cast<float>(sumM * invCount);
-                const float avgH = static_cast<float>(sumH * invCount);
+                const float rms = static_cast<float>(std::sqrt(sumSq * invCount));
+                const float musicalEnv = 0.58f * tVal + 0.42f * rms;
+                if (musicalEnv > maxPeakTrack)
+                    maxPeakTrack = musicalEnv;
 
+                const size_t sPx = static_cast<size_t>(px);
+                envArr[sPx] = musicalEnv;
+                coreArr[sPx] = 0.52f * rms + 0.25f * static_cast<float>(sumM * invCount);
+                avgLArr[sPx] = static_cast<float>(sumL * invCount);
+                avgMArr[sPx] = static_cast<float>(sumM * invCount);
+                avgHArr[sPx] = static_cast<float>(sumH * invCount);
+            }
+
+            // Normalize consistently across both decks (intros/breaks/drops stay proportional)
+            const float normGain = (maxPeakTrack > 0.05f) ? juce::jlimit(0.82f, 1.75f, 0.90f / maxPeakTrack) : 1.0f;
+            juce::Colour prevRgbCol = WaveformTheme::mid(deckIdx);
+            bool hasPrevRgb = false;
+
+            for (int px = 0; px < pxCount; ++px)
+            {
+                const size_t sPx = static_cast<size_t>(px);
+                const float ePrev = (px > 0) ? envArr[sPx - 1] : envArr[sPx];
+                const float eNext = (px + 1 < pxCount) ? envArr[sPx + 1] : envArr[sPx];
+                const float normEnv = juce::jlimit(0.0f, 1.0f, (0.25f * ePrev + 0.50f * envArr[sPx] + 0.25f * eNext) * normGain);
+                if (normEnv < kSilenceThreshold)
+                    continue;
+
+                // Curva musical de contraste para silueta con dinámica real (intros/breaks vs drops)
+                const float shapedEnv = std::pow(normEnv, 1.32f);
                 const float fpx = static_cast<float>(px);
-                const float maxAxis = verticalMode ? halfWidth : halfHeight;
-                const float envAmp = tVal * maxAxis * 0.94f;
-                const float coreAmp = std::min(envAmp, std::max(mVal * 0.72f, tVal * 0.46f) * maxAxis);
+                const float envAmp = shapedEnv * maxAxis;
+                const float cPrev = (px > 0) ? coreArr[sPx - 1] : coreArr[sPx];
+                const float cNext = (px + 1 < pxCount) ? coreArr[sPx + 1] : coreArr[sPx];
+                const float rawCore = juce::jlimit(0.0f, normEnv, (0.25f * cPrev + 0.50f * coreArr[sPx] + 0.25f * cNext) * normGain);
+                const float shapedCore = std::min(shapedEnv, std::pow(std::max(rawCore, normEnv * 0.42f), 1.18f) * 0.92f);
+                const float coreAmp = std::min(envAmp, shapedCore * maxAxis);
+                const float innerBrightAmp = std::min(coreAmp, envAmp * 0.28f);
 
                 if (rgbBlended)
                 {
-                    const juce::Colour col = WaveformTheme::computeOverviewBlendedRgbColour(avgL, avgM, avgH, tVal);
-                    wg.setColour(col.withAlpha(0.90f));
+                    const juce::Colour rawCol = WaveformTheme::computeOverviewBlendedRgbColour(
+                        avgLArr[sPx], avgMArr[sPx], avgHArr[sPx], normEnv);
+                    const juce::Colour baseCol = hasPrevRgb ? prevRgbCol.interpolatedWith(rawCol, 0.48f) : rawCol;
+                    prevRgbCol = baseCol;
+                    hasPrevRgb = true;
+
+                    // 3 capas RGB reales con contraste oscuro (sin masa verde lima pastel)
+                    const juce::Colour outerDarkCol = baseCol.withMultipliedSaturation(1.22f).withMultipliedBrightness(0.44f);
+                    const juce::Colour bodyRgbCol   = baseCol.withMultipliedSaturation(1.18f).withMultipliedBrightness(0.76f);
+                    const juce::Colour coreRgbCol   = baseCol.withMultipliedSaturation(1.06f).withMultipliedBrightness(0.94f);
+
                     if (verticalMode)
                     {
+                        wg.setColour(outerDarkCol.withAlpha(0.92f));
                         wg.fillRect(halfWidth - envAmp, fpx, envAmp * 2.0f, 1.0f);
                         if (coreAmp >= 1.0f)
                         {
-                            wg.setColour(col.brighter(0.12f).withAlpha(0.95f));
+                            wg.setColour(bodyRgbCol.withAlpha(0.96f));
                             wg.fillRect(halfWidth - coreAmp, fpx, coreAmp * 2.0f, 1.0f);
+                        }
+                        if (innerBrightAmp >= 0.8f)
+                        {
+                            wg.setColour(coreRgbCol.withAlpha(0.98f));
+                            wg.fillRect(halfWidth - innerBrightAmp, fpx, innerBrightAmp * 2.0f, 1.0f);
                         }
                     }
                     else
                     {
+                        wg.setColour(outerDarkCol.withAlpha(0.92f));
                         wg.fillRect(fpx, halfHeight - envAmp, 1.0f, envAmp * 2.0f);
                         if (coreAmp >= 1.0f)
                         {
-                            wg.setColour(col.brighter(0.12f).withAlpha(0.95f));
+                            wg.setColour(bodyRgbCol.withAlpha(0.96f));
                             wg.fillRect(fpx, halfHeight - coreAmp, 1.0f, coreAmp * 2.0f);
+                        }
+                        if (innerBrightAmp >= 0.8f)
+                        {
+                            wg.setColour(coreRgbCol.withAlpha(0.98f));
+                            wg.fillRect(fpx, halfHeight - innerBrightAmp, 1.0f, innerBrightAmp * 2.0f);
                         }
                     }
                 }
@@ -525,24 +580,16 @@ void OverviewWaveform::paint(juce::Graphics& g)
                     lowRects.addWithoutMerging({ halfWidth - envAmp, fpx, envAmp * 2.0f, 1.0f });
                     if (coreAmp >= 0.5f)
                         midRects.addWithoutMerging({ halfWidth - coreAmp, fpx, coreAmp * 2.0f, 1.0f });
-                    if (lVal >= 0.50f || hVal >= 0.50f)
-                    {
-                        const float hAmp = std::min(envAmp, std::max(lVal, hVal) * halfWidth * 0.56f);
-                        if (hAmp >= 0.5f)
-                            highRects.addWithoutMerging({ halfWidth - hAmp, fpx, hAmp * 2.0f, 1.0f });
-                    }
+                    if (innerBrightAmp >= 0.5f)
+                        highRects.addWithoutMerging({ halfWidth - innerBrightAmp, fpx, innerBrightAmp * 2.0f, 1.0f });
                 }
                 else
                 {
                     lowRects.addWithoutMerging({ fpx, halfHeight - envAmp, 1.0f, envAmp * 2.0f });
                     if (coreAmp >= 0.5f)
                         midRects.addWithoutMerging({ fpx, halfHeight - coreAmp, 1.0f, coreAmp * 2.0f });
-                    if (lVal >= 0.50f || hVal >= 0.50f)
-                    {
-                        const float hAmp = std::min(envAmp, std::max(lVal, hVal) * halfHeight * 0.56f);
-                        if (hAmp >= 0.5f)
-                            highRects.addWithoutMerging({ fpx, halfHeight - hAmp, 1.0f, hAmp * 2.0f });
-                    }
+                    if (innerBrightAmp >= 0.5f)
+                        highRects.addWithoutMerging({ fpx, halfHeight - innerBrightAmp, 1.0f, innerBrightAmp * 2.0f });
                 }
             }
 
@@ -550,7 +597,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
             {
                 if (!lowRects.isEmpty())
                 {
-                    wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.92f));
+                    wg.setColour(WaveformTheme::low(deckIdx).withAlpha(0.82f));
                     wg.fillRectList(lowRects);
                 }
                 if (!midRects.isEmpty())
@@ -560,7 +607,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 }
                 if (!highRects.isEmpty())
                 {
-                    wg.setColour(WaveformTheme::high(deckIdx).brighter(0.22f).withAlpha(0.95f));
+                    wg.setColour(WaveformTheme::high(deckIdx).brighter(0.18f).withAlpha(0.96f));
                     wg.fillRectList(highRects);
                 }
             }
@@ -668,7 +715,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
         }
     }
 
-    // Marca visual arrastrable AI MIX (mixOutSeconds + franja de transición)
+    // Marca visual arrastrable MIX (mixOutSeconds + franja de transición violeta/ámbar en el borde)
     if (deck.hasTrackStructure() || isDraggingMixOut)
     {
         const double activeOut = isDraggingMixOut ? dragPreviewMixOutSec : deck.getActiveMixOutSeconds();
@@ -681,8 +728,8 @@ void OverviewWaveform::paint(juce::Graphics& g)
             const double bandEnd = std::min(dur, activeOut + transDurSec);
 
             const juce::Colour markerCol = isManual
-                ? juce::Colour::fromRGB(245, 158, 11)   // Ámbar brillante = punto manual
-                : juce::Colour::fromRGB(16, 185, 129);  // Esmeralda = punto automático
+                ? juce::Colour::fromRGB(245, 158, 11)   // Ámbar = punto manual
+                : UiPalette::aiVioletBright;            // Violeta = punto automático AutoMix
 
             if (bandEnd > visStart && activeOut < visEnd)
             {
@@ -690,7 +737,7 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 const float b1 = juce::jlimit(0.0f, spanPx, timeToCoord(bandEnd, visStart, visSpan, spanPx));
                 if (b1 > b0)
                 {
-                    g.setColour(markerCol.withAlpha(isManual ? 0.24f : 0.16f));
+                    g.setColour(markerCol.withAlpha(isManual ? 0.16f : 0.11f));
                     if (verticalMode)
                         g.fillRect(0.0f, b0, width, b1 - b0);
                     else
@@ -704,30 +751,31 @@ void OverviewWaveform::paint(juce::Graphics& g)
                 mixOutMarkerVisible = true;
                 mixOutLineCoord = lineC;
 
-                g.setColour(markerCol);
+                g.setColour(markerCol.withAlpha(0.90f));
                 if (verticalMode)
                 {
-                    g.drawLine(0.0f, lineC, width, lineC, isManual ? 2.2f : 1.7f);
-                    const float hw = std::min(width - 4.0f, 36.0f);
-                    const float hy = juce::jlimit(1.0f, std::max(1.0f, height - 13.0f), lineC - 6.0f);
-                    mixOutHandleBounds = { 2.0f, hy, hw, 12.0f };
+                    g.drawLine(0.0f, lineC, width, lineC, isManual ? 1.8f : 1.4f);
+                    const float hw = 24.0f;
+                    const float hy = juce::jlimit(1.0f, std::max(1.0f, height - 11.0f), lineC - 5.0f);
+                    // Micro-etiqueta en el borde para no tapar la señal de audio
+                    mixOutHandleBounds = { 1.0f, hy, hw, 10.0f };
                 }
                 else
                 {
-                    g.drawLine(lineC, 0.0f, lineC, height, isManual ? 2.2f : 1.7f);
-                    const float hw = 38.0f;
+                    g.drawLine(lineC, 0.0f, lineC, height, isManual ? 1.8f : 1.4f);
+                    const float hw = 26.0f;
                     const float hx = juce::jlimit(1.0f, std::max(1.0f, width - hw - 28.0f), lineC - hw * 0.5f);
-                    mixOutHandleBounds = { hx, 1.0f, hw, 12.0f };
+                    mixOutHandleBounds = { hx, 1.0f, hw, 10.0f };
                 }
 
-                g.setColour(markerCol.withAlpha(isManual ? 0.95f : 0.85f));
-                g.fillRoundedRectangle(mixOutHandleBounds, 2.5f);
-                g.setColour(juce::Colours::black.withAlpha(0.75f));
-                g.drawRoundedRectangle(mixOutHandleBounds, 2.5f, 0.8f);
+                g.setColour(UiPalette::bgBase.withAlpha(0.88f));
+                g.fillRoundedRectangle(mixOutHandleBounds, 2.0f);
+                g.setColour(markerCol.withAlpha(0.90f));
+                g.drawRoundedRectangle(mixOutHandleBounds, 2.0f, 0.9f);
 
-                g.setColour(juce::Colours::black);
-                g.setFont(juce::FontOptions(7.6f, juce::Font::bold));
-                g.drawText(isManual ? "AI MIX*" : "AI MIX", mixOutHandleBounds, juce::Justification::centred);
+                g.setColour(markerCol);
+                g.setFont(juce::FontOptions(7.2f, juce::Font::bold));
+                g.drawText(isManual ? "MIX*" : "MIX", mixOutHandleBounds, juce::Justification::centred);
             }
         }
     }

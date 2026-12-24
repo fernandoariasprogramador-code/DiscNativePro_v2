@@ -47,7 +47,8 @@ public:
         Radio,
         Mic,
         Star,
-        Activity
+        Activity,
+        ArrowLeftRight
     };
 
     // Draw the icon vector scaled into the destination rectangle

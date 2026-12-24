@@ -213,6 +213,7 @@ target_sources(DiscNativePro
         src/ui/Ddj200ConsoleComponent.h
         src/ui/Ddj200ConsoleComponent.cpp
         src/ui/BpmFormat.h
+        src/ui/TimeFormat.h
         src/ui/DjKnob.h
         src/ui/VuMeter.h
         src/ui/PlatterRotationTracker.h

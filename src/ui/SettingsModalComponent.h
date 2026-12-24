@@ -11,6 +11,7 @@
 #include "LucideIcons.h"
 #include "DjButton.h"
 #include "TopBarComponent.h"
+#include "UiTypeScale.h"
 #include "MidiMappingTableComponent.h"
 #include "QrCodeDjHistoryComponent.h"
 
@@ -37,6 +38,8 @@ public:
     std::function<void()> onShowWelcome;
     std::function<void(TopBarComponent::LayoutMode)> onLayoutModeSelected;
     std::function<void(int fps)> onWaveformFpsChanged;
+    std::function<void(int scalePercent)> onUiScaleChanged;
+    std::function<void(ResponsiveProfile)> onResponsiveProfileChanged;
 
 private:
     void setupGeneralTab();
@@ -298,10 +301,14 @@ private:
     juce::Label donateHintLabel;
     juce::Label donateInfoCard;
 
-    // --- Tab 8: Diseño (colores de waveforms + modo consola) Controls ---
+    // --- Tab 8: Diseño (colores de waveforms + modo consola + escala/perfil) Controls ---
     juce::Label viewModeSectionLabel;
     juce::Label viewModeLabel;
     juce::ComboBox viewModeCombo;
+    juce::Label uiScaleLabel;
+    juce::ComboBox uiScaleCombo;
+    juce::Label responsiveProfileLabel;
+    juce::ComboBox responsiveProfileCombo;
     juce::Label designTitleLabel;
     juce::Label designDescLabel;
     juce::Label deckThemeLabel;

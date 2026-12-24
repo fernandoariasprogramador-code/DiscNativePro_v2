@@ -4,6 +4,7 @@
 #include "../audio/DjMixer.h"
 #include "FxSlotComponent.h"
 #include "DjButton.h"
+#include <functional>
 
 class FxPanelComponent : public juce::Component
 {
@@ -14,6 +15,10 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
+    bool isExpanded() const noexcept { return expanded; }
+    int getPreferredHeight() const noexcept { return expanded ? 88 : 44; }
+    std::function<void()> onExpandedChanged;
+
 private:
     DjMixer& mixer;
 
@@ -22,11 +27,13 @@ private:
     FxSlotComponent slot1_2;
     FxSlotComponent slot1_3;
 
-    // Center divider: Mode selector
+    // Center divider: Mode selector + "+ FX" expand button
     juce::Label fxTitleLabel;
     DjButton manualBtn;
     DjButton instantBtn;
+    DjButton expandBtn;
     bool isInstantMode { false };
+    bool expanded { false };
 
     // Deck 2 FX slots
     FxSlotComponent slot2_1;
@@ -34,6 +41,7 @@ private:
     FxSlotComponent slot2_3;
 
     void updateModeButtons();
+    void updateExpandState();
     // F9: persistencia del macro de filtro (settings.json «fxMacro»).
     void applyMacroSettings();
     void saveMacroSettings();

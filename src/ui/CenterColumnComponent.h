@@ -48,11 +48,11 @@ private:
     DjKnob phonesKnob { "PHONES", juce::Colour::fromRGB(156, 163, 175) };
     juce::Label loudnessLabel;
 
-    // Middle section: Dual Vertical Waveform & AI MIX Panel
+    // Middle section: Dual Vertical Waveform & CURVA MIX Panel
     VerticalWaveform verticalWaveform;
     AiMixControlPanel aiMixPanel;
     PhraseRingComponent phraseRing;
-    DjButton aiMixButton { "AI MIX" };
+    DjButton aiMixButton { "CURVA MIX" };
     bool aiMixMode { false };
 
     // Bottom section: Crossfader Controls

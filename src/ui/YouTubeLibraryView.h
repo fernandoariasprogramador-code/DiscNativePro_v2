@@ -57,6 +57,7 @@ public:
     std::function<int()> resolveIdleDeck;
     std::function<void()> onOpenSettings;
     std::function<void(const std::vector<TrackItem>&)> onAddTracksToAutomix;
+    std::function<bool(const juce::String& videoId, const juce::File& file)> isInAutomixQueue;
 
 private:
     void sendCachedResultsToAutomix();

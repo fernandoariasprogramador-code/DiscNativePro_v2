@@ -1,7 +1,9 @@
 #include "Ddj200ConsoleComponent.h"
 #include "PlatterRotationTracker.h"
 #include "UiPalette.h"
+#include "UiTypeScale.h"
 #include "BpmFormat.h"
+#include "TimeFormat.h"
 #include "LucideIcons.h"
 #include "../services/YouTubeService.h"
 #include "../services/WaveformTheme.h"
@@ -25,12 +27,7 @@ constexpr float kTwoPi = juce::MathConstants<float>::twoPi;
 
 juce::String formatTrackTime(double seconds)
 {
-    if (!std::isfinite(seconds) || seconds < 0.0)
-        seconds = 0.0;
-    const int total = static_cast<int>(seconds);
-    const int mins = total / 60;
-    const int secs = total % 60;
-    return juce::String::formatted("%02d:%02d", mins, secs);
+    return TimeFormat::formatMmSs(seconds);
 }
 
 const char* transitionPresetName(int presetIdx)
@@ -108,7 +105,7 @@ public:
             repaint();
     }
 
-    static constexpr float kCenterPlatterFactor = 0.51f;
+    static constexpr float kCenterPlatterFactor = 0.54f;
 
     static void resolveOledTrackLabels(const DeckPlayer& srcDeck, juce::String& outTitle, juce::String& outArtist)
     {
@@ -158,7 +155,13 @@ public:
         resolveOledTrackLabels(deck, curTitle, curArtist);
         const double curBpm = deck.getBpm();
         const juce::String curBpmTxt = (curBpm > 0.0) ? formatBpm(curBpm) : juce::String("--");
-        return curTitle != cachedOledTitle || curArtist != cachedOledArtist || curBpmTxt != cachedOledBpm;
+        const juce::String curKeyTxt = deck.getDisplayCamelot();
+        const juce::String curRemTxt = TimeFormat::formatRemainingMmSs(deck.getPosition(), deck.getLengthInSeconds());
+        return curTitle != cachedOledTitle
+            || curArtist != cachedOledArtist
+            || curBpmTxt != cachedOledBpm
+            || curKeyTxt != cachedOledKey
+            || curRemTxt != cachedOledRem;
     }
 
     void ensureCaches(int width, int height, float scale, bool activeGlow)
@@ -179,7 +182,7 @@ public:
         const float cx = w * 0.5f;
         const float cy = h * 0.5f;
         const float outerR = size * 0.485f;
-        const float platterR = outerR * 0.80f;
+        const float platterR = outerR * 0.81f;
         const float centerR = platterR * kCenterPlatterFactor;
 
         if (baseDirty && (sizeChanged || glowChanged || accentChanged || !backdropCache.isValid()))
@@ -191,61 +194,95 @@ public:
             const auto circle = juce::Rectangle<float>(cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
 
             // Sombra profunda del plato
-            bg.setColour(juce::Colours::black.withAlpha(0.65f));
-            bg.fillEllipse(circle.translated(0.0f, 3.0f).expanded(2.5f));
+            bg.setColour(juce::Colours::black.withAlpha(0.72f));
+            bg.fillEllipse(circle.translated(0.0f, 3.5f).expanded(3.0f));
 
-            // Borde exterior metálico dentado (zona Pitch Bend - / +)
-            juce::ColourGradient outerBezel(juce::Colour::fromRGB(40, 44, 54), cx, cy - outerR,
-                                            juce::Colour::fromRGB(20, 22, 28), cx, cy + outerR, false);
+            // Aro exterior elevado con bisel radial + gradiente
+            juce::ColourGradient outerBezel(juce::Colour::fromRGB(54, 60, 74), cx, cy - outerR,
+                                            juce::Colour::fromRGB(14, 16, 22), cx, cy + outerR, false);
             bg.setGradientFill(outerBezel);
             bg.fillEllipse(circle);
+            bg.setColour(juce::Colours::white.withAlpha(0.11f));
+            bg.drawEllipse(circle.reduced(0.6f), 1.0f);
+            bg.setColour(juce::Colours::black.withAlpha(0.55f));
+            bg.drawEllipse(circle.reduced(outerR * 0.085f), 1.2f);
 
-            // Muescas del aro exterior
-            bg.setColour(juce::Colour::fromRGB(76, 84, 102).withAlpha(0.75f));
-            for (int i = 0; i < 48; ++i)
+            // 54 muescas táctiles con caras opuestas luz / sombra (biselado real)
+            for (int i = 0; i < 54; ++i)
             {
-                const float a = static_cast<float>(i) * (kTwoPi / 48.0f);
-                const float r0 = outerR * 0.93f;
-                const float r1 = outerR * 0.99f;
-                bg.drawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
-                            cx + std::cos(a) * r1, cy + std::sin(a) * r1, 1.2f);
+                const float a = static_cast<float>(i) * (kTwoPi / 54.0f);
+                const float r0 = outerR * 0.922f;
+                const float r1 = outerR * 0.986f;
+                const float cosA = std::cos(a);
+                const float sinA = std::sin(a);
+                const float tx = -sinA * 0.9f;
+                const float ty = cosA * 0.9f;
+                const float x0 = cx + cosA * r0;
+                const float y0 = cy + sinA * r0;
+                const float x1 = cx + cosA * r1;
+                const float y1 = cy + sinA * r1;
+
+                bg.setColour(juce::Colours::black.withAlpha(0.60f));
+                bg.drawLine(x0 + tx, y0 + ty, x1 + tx, y1 + ty, 1.4f);
+                bg.setColour(juce::Colours::white.withAlpha(0.14f));
+                bg.drawLine(x0 - tx * 0.6f, y0 - ty * 0.6f, x1 - tx * 0.6f, y1 - ty * 0.6f, 1.0f);
             }
 
-            // Aro blanco luminoso Pioneer DDJ-200 + halo sutil de deck al reproducir
-            const float whiteRingR = outerR * 0.86f;
-            if (activeGlow)
-            {
-                bg.setColour(accent.withAlpha(0.26f));
-                bg.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
-                               juce::jmax(5.0f, outerR * 0.075f));
-            }
-            bg.setColour(juce::Colours::white.withAlpha(activeGlow ? 0.30f : 0.12f));
-            bg.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
-                           juce::jmax(3.5f, outerR * 0.055f));
-            bg.setColour(juce::Colour::fromRGB(244, 248, 255).withAlpha(activeGlow ? 0.98f : 0.88f));
-            bg.drawEllipse(cx - whiteRingR, cy - whiteRingR, whiteRingR * 2.0f, whiteRingR * 2.0f,
-                           juce::jmax(1.8f, outerR * 0.028f));
+            // Anillo luminoso multi-paso (4 trazos difusos + núcleo brillante)
+            const float ringR = outerR * 0.875f;
+            const auto ringRect = juce::Rectangle<float>(cx - ringR, cy - ringR, ringR * 2.0f, ringR * 2.0f);
+            const float glowGain = activeGlow ? 1.0f : 0.74f;
+            bg.setColour(accent.withAlpha(0.08f * glowGain));
+            bg.drawEllipse(ringRect, 11.0f);
+            bg.setColour(accent.withAlpha(0.16f * glowGain));
+            bg.drawEllipse(ringRect, 7.0f);
+            bg.setColour(accent.withAlpha(0.36f * glowGain));
+            bg.drawEllipse(ringRect, 4.2f);
+            bg.setColour(accent.withAlpha(0.88f * glowGain));
+            bg.drawEllipse(ringRect, 2.6f);
+            bg.setColour(accent.interpolatedWith(juce::Colours::white, 0.56f).withAlpha(activeGlow ? 0.95f : 0.72f));
+            bg.drawEllipse(ringRect, 1.3f);
 
-            // Plato capacitivo interno oscuro
-            juce::ColourGradient platterGrad(juce::Colour::fromRGB(36, 40, 50), cx, cy - platterR * 0.5f,
-                                             juce::Colour::fromRGB(13, 15, 20), cx, cy + platterR, true);
+            // Superficie interior negro mate radial (#1A1D24 -> #0B0D11)
+            juce::ColourGradient platterGrad(juce::Colour::fromRGB(26, 29, 36), cx, cy,
+                                             juce::Colour::fromRGB(11, 13, 17), cx, cy + platterR, true);
             bg.setGradientFill(platterGrad);
             bg.fillEllipse(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f);
 
-            // Surcos concéntricos estilo aluminio cepillado (alrededor del nuevo OLED)
-            bg.setColour(juce::Colours::white.withAlpha(0.055f));
-            for (float frac : { 0.72f, 0.64f, 0.56f })
+            // Microsurcos concéntricos suaves (alpha 0.04–0.07) irradiando alrededor del OLED
+            const float grooveAlphas[7] = { 0.065f, 0.042f, 0.060f, 0.045f, 0.058f, 0.042f, 0.055f };
+            for (int gIdx = 0; gIdx < 7; ++gIdx)
             {
+                const float frac = 0.94f - static_cast<float>(gIdx) * 0.075f;
                 const float r = platterR * frac;
-                bg.drawEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f, 0.85f);
+                if (r > centerR + 3.0f)
+                {
+                    bg.setColour(juce::Colours::white.withAlpha(grooveAlphas[gIdx]));
+                    bg.drawEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f, 0.8f);
+                }
             }
 
-            // Círculo base OLED central
+            // Discretos "-" y "+" en el borde exterior estriado (pitch bend)
+            if (outerR >= 44.0f)
+            {
+                const float signR = outerR * 0.93f;
+                const float signFs = juce::jlimit(8.5f, 11.5f, outerR * 0.11f);
+                bg.setFont(juce::FontOptions(signFs, juce::Font::bold));
+                bg.setColour(UiPalette::textSecondary.withAlpha(0.88f));
+                bg.drawText("-", juce::Rectangle<float>(cx - signR - 7.0f, cy - 7.0f, 14.0f, 14.0f), juce::Justification::centred);
+                bg.drawText("+", juce::Rectangle<float>(cx + signR - 7.0f, cy - 7.0f, 14.0f, 14.0f), juce::Justification::centred);
+            }
+
+            // Sombra interna profunda alrededor del OLED
             const auto oledCircle = juce::Rectangle<float>(cx - centerR, cy - centerR, centerR * 2.0f, centerR * 2.0f);
+            bg.setColour(juce::Colours::black.withAlpha(0.75f));
+            bg.fillEllipse(oledCircle.expanded(3.5f));
+            bg.setColour(juce::Colours::black.withAlpha(0.45f));
+            bg.drawEllipse(oledCircle.expanded(5.0f), 2.5f);
             bg.setColour(juce::Colour::fromRGB(8, 10, 14));
             bg.fillEllipse(oledCircle);
-            bg.setColour(juce::Colour::fromRGB(58, 66, 82));
-            bg.drawEllipse(oledCircle, 1.2f);
+            bg.setColour(juce::Colours::white.withAlpha(0.09f));
+            bg.drawEllipse(oledCircle, 1.0f);
         }
 
         if (baseDirty && (sizeChanged || accentChanged || !rotorCache.isValid()))
@@ -254,58 +291,66 @@ public:
             juce::Graphics rg(rotorCache);
             rg.addTransform(juce::AffineTransform::scale(scale));
 
-            // Cuñas especulares rotatorias estilo vinilo/CDJ (en ángulo base 0)
+            // Dos cuñas de brillo especular opuestas (~-45° y ~+135°, white @ 0.06 -> 0.0)
             for (int s = 0; s < 2; ++s)
             {
-                const float baseA = static_cast<float>(s) * kPi;
-                juce::Path sheen;
-                sheen.addPieSegment(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f,
-                                    baseA - 0.28f, baseA + 0.28f, kCenterPlatterFactor);
-                rg.setColour(juce::Colours::white.withAlpha(0.035f));
-                rg.fillPath(sheen);
+                const float centerA = (s == 0) ? (-kPi * 0.25f) : (kPi * 0.75f);
+                constexpr int steps = 5;
+                for (int k = 0; k < steps; ++k)
+                {
+                    const float t = static_cast<float>(k) / static_cast<float>(steps);
+                    const float halfSpan = 0.42f * (1.0f - t * 0.72f);
+                    const float alpha = 0.06f * (1.0f - t) * (1.0f - t);
+                    juce::Path sheen;
+                    sheen.addPieSegment(cx - platterR, cy - platterR, platterR * 2.0f, platterR * 2.0f,
+                                        centerA - halfSpan, centerA + halfSpan, kCenterPlatterFactor);
+                    rg.setColour(juce::Colours::white.withAlpha(alpha / static_cast<float>(steps) * 2.2f));
+                    rg.fillPath(sheen);
+                }
             }
 
-            // Corona estroboscópica rotatoria (36 marcas en ángulo base 0)
-            for (int i = 0; i < 36; ++i)
-            {
-                const float a = static_cast<float>(i) * (kTwoPi / 36.0f);
-                const bool major = (i % 9 == 0);
-                const float r0 = platterR * (major ? 0.75f : 0.85f);
-                const float r1 = platterR * 0.95f;
-                rg.setColour((major ? accent : juce::Colours::white).withAlpha(major ? 0.80f : 0.20f));
-                rg.drawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
-                            cx + std::cos(a) * r1, cy + std::sin(a) * r1, major ? 1.8f : 1.0f);
-            }
-
-            // Aguja blanca giratoria desde el aro OLED hacia el plato (arriba a las 12 en ángulo 0)
+            // Única aguja blanca afilada con sutil sombra y punta cian/coral hasta el anillo luminoso
             const float markerAngle = -kPi * 0.5f;
-            rg.setColour(accent.withAlpha(0.55f));
-            rg.drawLine(cx + std::cos(markerAngle) * (centerR * 0.96f),
-                        cy + std::sin(markerAngle) * (centerR * 0.96f),
-                        cx + std::cos(markerAngle) * (platterR * 0.92f),
-                        cy + std::sin(markerAngle) * (platterR * 0.92f), 4.0f);
-            rg.setColour(juce::Colours::white);
-            rg.drawLine(cx + std::cos(markerAngle) * (centerR * 0.96f),
-                        cy + std::sin(markerAngle) * (centerR * 0.96f),
-                        cx + std::cos(markerAngle) * (platterR * 0.92f),
-                        cy + std::sin(markerAngle) * (platterR * 0.92f), 2.0f);
+            const float rStart = centerR * 1.04f;
+            const float rTipStart = centerR + (platterR * 0.96f - centerR) * 0.68f;
+            const float rEnd = platterR * 0.96f;
+            const float cosA = std::cos(markerAngle);
+            const float sinA = std::sin(markerAngle);
+
+            rg.setColour(juce::Colours::black.withAlpha(0.55f));
+            rg.drawLine(cx + cosA * rStart + 1.0f, cy + sinA * rStart + 1.0f,
+                        cx + cosA * rEnd + 1.0f, cy + sinA * rEnd + 1.0f, 3.0f);
+
+            rg.setColour(juce::Colours::white.withAlpha(0.96f));
+            rg.drawLine(cx + cosA * rStart, cy + sinA * rStart,
+                        cx + cosA * rTipStart, cy + sinA * rTipStart, 2.2f);
+            rg.setColour(accent);
+            rg.drawLine(cx + cosA * rTipStart, cy + sinA * rTipStart,
+                        cx + cosA * rEnd, cy + sinA * rEnd, 2.6f);
         }
 
-        // Caché del contenido OLED (título + artista opcional + BPM)
+        // Caché del contenido OLED (artista opcional, título centrado, BPM grande, Key y tiempo restante)
         const bool loaded = deck.isLoaded();
-        juce::String curTitle, curArtist, curBpmTxt;
+        juce::String curTitle, curArtist, curBpmTxt, curKeyTxt, curRemTxt;
+        juce::Colour curKeyCol = UiPalette::textSecondary;
         if (loaded)
         {
             resolveOledTrackLabels(deck, curTitle, curArtist);
             const double bpm = deck.getBpm();
             curBpmTxt = (bpm > 0.0) ? formatBpm(bpm) : juce::String("--");
+            curKeyTxt = deck.getDisplayCamelot();
+            if (curKeyTxt.isEmpty()) curKeyTxt = "--";
+            curKeyCol = (curKeyTxt != "--") ? deck.getDisplayKeyColour() : UiPalette::textSecondary;
+            curRemTxt = TimeFormat::formatRemainingMmSs(deck.getPosition(), deck.getLengthInSeconds());
         }
 
         const bool oledDirty = sizeChanged || accentChanged || !oledTextCache.isValid()
                             || loaded != cachedOledLoaded
                             || curTitle != cachedOledTitle
                             || curArtist != cachedOledArtist
-                            || curBpmTxt != cachedOledBpm;
+                            || curBpmTxt != cachedOledBpm
+                            || curKeyTxt != cachedOledKey
+                            || curRemTxt != cachedOledRem;
 
         if (oledDirty)
         {
@@ -313,7 +358,7 @@ public:
             juce::Graphics tg(oledTextCache);
             tg.addTransform(juce::AffineTransform::scale(scale));
 
-            const float innerR = centerR - 5.5f;
+            const float innerR = centerR - 6.0f;
             if (centerR >= 16.0f && innerR > 6.0f)
             {
                 juce::Path clipOled;
@@ -323,8 +368,8 @@ public:
 
                 if (!loaded)
                 {
-                    tg.setFont(juce::FontOptions("Menlo", juce::jlimit(8.0f, 12.0f, centerR * 0.34f), juce::Font::bold));
-                    tg.setColour(juce::Colour::fromRGB(110, 120, 138));
+                    tg.setFont(juce::FontOptions("Menlo", juce::jlimit(9.0f, 13.0f, centerR * 0.34f), juce::Font::bold));
+                    tg.setColour(UiPalette::textMuted);
                     tg.drawText("--",
                                 juce::Rectangle<float>(cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f),
                                 juce::Justification::centred, false);
@@ -332,60 +377,70 @@ public:
                 else
                 {
                     const bool hasArtist = curArtist.isNotEmpty();
-                    const float titleSize = juce::jlimit(7.5f, 12.0f, innerR * 0.265f);
-                    const float artistSize = juce::jlimit(6.8f, 9.5f, innerR * 0.21f);
-                    const float bpmSize = juce::jlimit(7.0f, 10.0f, innerR * 0.225f);
+                    const float artistSize = juce::jlimit(7.5f, 10.5f, innerR * 0.18f);
+                    const float titleSize  = juce::jlimit(9.5f, 14.0f, innerR * 0.25f);
+                    const float bpmSize    = juce::jlimit(12.0f, 20.0f, innerR * 0.34f);
+                    const float subSize    = juce::jlimit(8.0f, 11.5f, innerR * 0.21f);
 
                     if (hasArtist)
                     {
                         tg.setFont(juce::FontOptions(artistSize, juce::Font::plain));
-                        tg.setColour(accent.interpolatedWith(juce::Colours::white, 0.40f).withAlpha(0.95f));
+                        tg.setColour(UiPalette::textSecondary);
                         tg.drawFittedText(
                             curArtist,
-                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.72f),
-                                                 juce::roundToInt(cy - innerR * 0.74f),
-                                                 juce::roundToInt(innerR * 1.44f),
-                                                 juce::roundToInt(innerR * 0.34f)),
+                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.70f),
+                                                 juce::roundToInt(cy - innerR * 0.80f),
+                                                 juce::roundToInt(innerR * 1.40f),
+                                                 juce::roundToInt(innerR * 0.24f)),
                             juce::Justification::centred, 1, 0.85f);
 
                         tg.setFont(juce::FontOptions(titleSize, juce::Font::bold));
-                        tg.setColour(juce::Colour::fromRGB(244, 247, 255));
+                        tg.setColour(UiPalette::textPrimary);
                         tg.drawFittedText(
                             curTitle,
-                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.90f),
-                                                 juce::roundToInt(cy - innerR * 0.36f),
-                                                 juce::roundToInt(innerR * 1.80f),
-                                                 juce::roundToInt(innerR * 0.74f)),
-                            juce::Justification::centred, 2, 0.80f);
-
-                        tg.setFont(juce::FontOptions("Menlo", bpmSize, juce::Font::bold));
-                        tg.setColour(juce::Colour::fromRGB(178, 188, 206));
-                        const juce::String bpmFull = (curBpmTxt != "--" && innerR >= 30.0f) ? (curBpmTxt + " BPM") : curBpmTxt;
-                        tg.drawText(bpmFull,
-                                    juce::Rectangle<float>(cx - innerR * 0.68f, cy + innerR * 0.42f,
-                                                           innerR * 1.36f, innerR * 0.34f),
-                                    juce::Justification::centred, false);
+                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.86f),
+                                                 juce::roundToInt(cy - innerR * 0.54f),
+                                                 juce::roundToInt(innerR * 1.72f),
+                                                 juce::roundToInt(innerR * 0.52f)),
+                            juce::Justification::centred, 2, 0.82f);
                     }
                     else
                     {
+                        // Sin artista: centrar verticalmente el título automáticamente en la zona superior-media
                         tg.setFont(juce::FontOptions(titleSize, juce::Font::bold));
-                        tg.setColour(juce::Colour::fromRGB(244, 247, 255));
+                        tg.setColour(UiPalette::textPrimary);
                         tg.drawFittedText(
                             curTitle,
-                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.88f),
-                                                 juce::roundToInt(cy - innerR * 0.60f),
-                                                 juce::roundToInt(innerR * 1.76f),
-                                                 juce::roundToInt(innerR * 0.92f)),
-                            juce::Justification::centred, 2, 0.80f);
-
-                        tg.setFont(juce::FontOptions("Menlo", bpmSize, juce::Font::bold));
-                        tg.setColour(juce::Colour::fromRGB(178, 188, 206));
-                        const juce::String bpmFull = (curBpmTxt != "--" && innerR >= 30.0f) ? (curBpmTxt + " BPM") : curBpmTxt;
-                        tg.drawText(bpmFull,
-                                    juce::Rectangle<float>(cx - innerR * 0.70f, cy + innerR * 0.38f,
-                                                           innerR * 1.40f, innerR * 0.34f),
-                                    juce::Justification::centred, false);
+                            juce::Rectangle<int>(juce::roundToInt(cx - innerR * 0.86f),
+                                                 juce::roundToInt(cy - innerR * 0.72f),
+                                                 juce::roundToInt(innerR * 1.72f),
+                                                 juce::roundToInt(innerR * 0.66f)),
+                            juce::Justification::centred, 2, 0.82f);
                     }
+
+                    // Fila central-baja: BPM grande (18–20 px Bold tabular) + sufijo pequeño "BPM"
+                    const float bpmY = cy - innerR * 0.02f;
+                    const float bpmH = innerR * 0.42f;
+                    const juce::String bpmFull = curBpmTxt + " BPM";
+                    juce::ignoreUnused(bpmFull);
+                    auto bpmRow = juce::Rectangle<float>(cx - innerR * 0.82f, bpmY, innerR * 1.64f, bpmH);
+                    const float suffixW = juce::jmax(20.0f, innerR * 0.38f);
+                    const float numW = juce::jmin(bpmRow.getWidth() - suffixW, innerR * 0.96f);
+                    auto bpmCluster = bpmRow.withSizeKeepingCentre(numW + suffixW, bpmH);
+                    tg.setFont(juce::FontOptions("JetBrains Mono", bpmSize, juce::Font::bold));
+                    tg.setColour(UiPalette::textPrimary);
+                    tg.drawText(curBpmTxt, bpmCluster.removeFromLeft(numW), juce::Justification::centredRight, false);
+                    tg.setFont(juce::FontOptions(juce::jlimit(6.5f, 8.8f, innerR * 0.16f), juce::Font::bold));
+                    tg.setColour(UiPalette::textSecondary);
+                    tg.drawText(" BPM", bpmCluster, juce::Justification::centredLeft, false);
+
+                    // Fila inferior limpia: 9B  ·  -03:34
+                    auto botRow = juce::Rectangle<float>(cx - innerR * 0.76f, cy + innerR * 0.42f,
+                                                         innerR * 1.52f, innerR * 0.32f);
+                    tg.setFont(juce::FontOptions("JetBrains Mono", subSize, juce::Font::bold));
+                    tg.setColour(curKeyCol.interpolatedWith(UiPalette::textPrimary, 0.25f));
+                    tg.drawText(curKeyTxt + juce::String::fromUTF8(" \xC2\xB7 ") + curRemTxt,
+                                botRow, juce::Justification::centred, false);
                 }
             }
 
@@ -393,6 +448,8 @@ public:
             cachedOledTitle = std::move(curTitle);
             cachedOledArtist = std::move(curArtist);
             cachedOledBpm = std::move(curBpmTxt);
+            cachedOledKey = std::move(curKeyTxt);
+            cachedOledRem = std::move(curRemTxt);
         }
 
         cachedW = width;
@@ -414,7 +471,7 @@ public:
         const float cx = bounds.getCentreX();
         const float cy = bounds.getCentreY();
         const float outerR = size * 0.485f;
-        const float platterR = outerR * 0.80f;
+        const float platterR = outerR * 0.81f;
         const float centerR = platterR * kCenterPlatterFactor;
         const auto oledCircle = juce::Rectangle<float>(cx - centerR, cy - centerR, centerR * 2.0f, centerR * 2.0f);
 
@@ -430,6 +487,23 @@ public:
                         0, 0, backdropCache.getWidth(), backdropCache.getHeight());
         }
 
+        // Halo suave de feedback al hacer hover o arrastre + pulso sutil al beat
+        if (deck.isPlaying() && deck.getOriginalBpm() > 20.0)
+        {
+            const double beatInterval = 60.0 / deck.getOriginalBpm();
+            const double beatPhase = std::fmod(std::max(0.0, deck.getPosition() - deck.getFirstBeatOffset()), beatInterval) / beatInterval;
+            const float pulse = static_cast<float>(std::exp(-beatPhase * 5.0));
+            const float ringR = outerR * 0.875f;
+            g.setColour(accent.withAlpha(0.14f + 0.24f * pulse));
+            g.drawEllipse(cx - ringR, cy - ringR, ringR * 2.0f, ringR * 2.0f, 3.0f);
+        }
+        else if (isHovered || scratching || bending)
+        {
+            const float ringR = outerR * 0.875f;
+            g.setColour(accent.withAlpha((scratching || bending) ? 0.35f : 0.16f));
+            g.drawEllipse(cx - ringR, cy - ringR, ringR * 2.0f, ringR * 2.0f, 2.5f);
+        }
+
         if (rotorCache.isValid())
         {
             g.setOpacity(1.0f);
@@ -439,19 +513,49 @@ public:
                                        .rotated(angleRad, cx, cy));
         }
 
-        // Redibujar aro interior OLED limpio sobre la base del marcador rotatorio y progreso de pista
+        // Redibujar aro interior OLED limpio sobre la base de la aguja
         g.setColour(juce::Colour::fromRGB(8, 10, 14));
         g.fillEllipse(oledCircle.reduced(1.0f));
+
+        // Pista circular completa 360° gris tenue (white @ 0.10) + progreso + micro-marcas Hot Cue / AutoMix MIX
+        const float trackR = centerR - 2.8f;
+        g.setColour(juce::Colours::white.withAlpha(0.10f));
+        g.drawEllipse(cx - trackR, cy - trackR, trackR * 2.0f, trackR * 2.0f, 2.0f);
 
         const double dur = deck.getLengthInSeconds();
         if (deck.isLoaded() && dur > 0.0)
         {
             const float prog = juce::jlimit(0.0f, 1.0f, static_cast<float>(deck.getPosition() / dur));
             juce::Path progArc;
-            progArc.addCentredArc(cx, cy, centerR - 2.5f, centerR - 2.5f, 0.0f,
+            progArc.addCentredArc(cx, cy, trackR, trackR, 0.0f,
                                   0.0f, prog * kTwoPi, true);
-            g.setColour(accent.withAlpha(0.92f));
+            g.setColour(accent.withAlpha(0.95f));
             g.strokePath(progArc, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+            auto drawRingTick = [&](double timeSec, juce::Colour tickCol, float thickness)
+            {
+                if (timeSec <= 0.0 || timeSec > dur)
+                    return;
+                const float frac = juce::jlimit(0.0f, 1.0f, static_cast<float>(timeSec / dur));
+                const float ang = frac * kTwoPi - kPi * 0.5f;
+                const float rIn = trackR - 2.8f;
+                const float rOut = trackR + 2.5f;
+                g.setColour(tickCol);
+                g.drawLine(cx + std::cos(ang) * rIn, cy + std::sin(ang) * rIn,
+                           cx + std::cos(ang) * rOut, cy + std::sin(ang) * rOut, thickness);
+            };
+
+            for (int c = 0; c < DeckPlayer::numHotCues; ++c)
+            {
+                if (deck.hasHotCue(c))
+                    drawRingTick(deck.getHotCue(c), DeckPlayer::hotCueColour(c), 1.8f);
+            }
+
+            if (deck.hasTrackStructure())
+            {
+                drawRingTick(deck.getMixInSeconds(), UiPalette::aiVioletBright, 2.2f);
+                drawRingTick(deck.getActiveMixOutSeconds(), UiPalette::aiVioletBright, 2.4f);
+            }
         }
 
         if (oledTextCache.isValid())
@@ -462,26 +566,41 @@ public:
                         0, 0, oledTextCache.getWidth(), oledTextCache.getHeight());
         }
 
-        // Serigrafías superiores e inferiores fijas (centradas en la franja entre OLED y marcas mayores)
-        if (outerR >= 44.0f)
+        // Indicador sutil SCRATCH únicamente al pasar el mouse sobre la zona de scratch
+        if (isHovered && !scratching && !bending && deck.getJogMode() == 0 && !isEdgeZone(hoverPos)
+            && hoverPos.getDistanceFrom({ cx, cy }) > centerR && outerR >= 44.0f)
         {
-            const float fontSize = juce::jlimit(7.0f, 9.5f, outerR * 0.105f);
-            const float labelH = fontSize + 2.0f;
-            const float bandYOffset = platterR * 0.63f;
-            g.setFont(juce::FontOptions(fontSize, juce::Font::bold));
-            g.setColour(juce::Colour::fromRGB(215, 222, 234).withAlpha(0.82f));
-            g.drawText("- SEARCH +",
-                       juce::Rectangle<float>(cx - outerR * 0.55f, cy - bandYOffset - labelH * 0.5f,
-                                              outerR * 1.10f, labelH),
-                       juce::Justification::centred);
-
-            g.setFont(juce::FontOptions(fontSize * 1.05f, juce::Font::bold));
-            g.setColour(juce::Colour::fromRGB(185, 194, 210).withAlpha(0.75f));
-            g.drawText("-        +",
-                       juce::Rectangle<float>(cx - outerR * 0.55f, cy + bandYOffset - labelH * 0.5f,
-                                              outerR * 1.10f, labelH),
-                       juce::Justification::centred);
+            const float pillW = juce::jmin(56.0f, platterR * 0.60f);
+            const float pillY = cy + centerR + (platterR - centerR) * 0.5f - 7.0f;
+            const auto pill = juce::Rectangle<float>(cx - pillW * 0.5f, pillY, pillW, 13.0f);
+            g.setColour(UiPalette::bgBase.withAlpha(0.84f));
+            g.fillRoundedRectangle(pill, 4.0f);
+            g.setColour(accent.withAlpha(0.65f));
+            g.drawRoundedRectangle(pill, 4.0f, 0.9f);
+            g.setFont(juce::FontOptions(7.6f, juce::Font::bold));
+            g.setColour(UiPalette::textPrimary);
+            g.drawText("SCRATCH", pill, juce::Justification::centred);
         }
+    }
+
+    void mouseEnter(const juce::MouseEvent& e) override
+    {
+        isHovered = true;
+        hoverPos = e.position;
+        repaint();
+    }
+
+    void mouseMove(const juce::MouseEvent& e) override
+    {
+        hoverPos = e.position;
+        if (isHovered)
+            repaint();
+    }
+
+    void mouseExit(const juce::MouseEvent&) override
+    {
+        isHovered = false;
+        repaint();
     }
 
     void mouseDown(const juce::MouseEvent& e) override
@@ -606,6 +725,8 @@ private:
     bool bending { false };
     bool auditioning { false };
     bool searching { false };
+    bool isHovered { false };
+    juce::Point<float> hoverPos;
 
     juce::Image backdropCache;
     juce::Image rotorCache;
@@ -619,6 +740,8 @@ private:
     juce::String cachedOledTitle;
     juce::String cachedOledArtist;
     juce::String cachedOledBpm;
+    juce::String cachedOledKey;
+    juce::String cachedOledRem;
 };
 
 class Ddj200ConsoleComponent::KnobWidget : public juce::Component
@@ -649,6 +772,7 @@ public:
 
 private:
     bool stemHighlight { false };
+    float labelRightReserve { 0.0f };
 
 public:
 
@@ -683,11 +807,20 @@ public:
         }
     }
 
+    void setLabelRightReserve(float px)
+    {
+        if (std::abs(labelRightReserve - px) > 0.1f)
+        {
+            labelRightReserve = px;
+            repaint();
+        }
+    }
+
     void paint(juce::Graphics& g) override
     {
         const auto b = getLocalBounds().toFloat();
         const bool showSub = b.getHeight() >= 40.0f;
-        const float labelH = showSub ? 11.0f : 9.5f;
+        const float labelH = showSub ? 11.5f : 10.0f;
         const float subH = showSub ? 9.0f : 0.0f;
         const auto knobArea = b.withTrimmedTop(labelH).withTrimmedBottom(subH).reduced(1.0f);
         const float diameter = juce::jmin(knobArea.getWidth(), knobArea.getHeight());
@@ -698,10 +831,14 @@ public:
         const float cy = knobArea.getCentreY();
         const float r = diameter * 0.43f;
 
-        // Etiqueta superior (HI / MID / LOW / CFX o HIHAT / MELO / KICK / VOCALS)
-        g.setFont(juce::FontOptions(showSub ? 9.0f : 8.0f, juce::Font::bold));
-        g.setColour(stemHighlight ? UiPalette::accentBright : juce::Colour::fromRGB(220, 224, 232));
-        g.drawText(label, b.withHeight(labelH), juce::Justification::centred);
+        // Etiqueta superior reservando espacio a la derecha si convive con botón [▼]
+        const float labelFs = juce::jlimit(8.0f, 12.0f, UiScale::px(labelRightReserve > 1.0f ? 8.8f : (showSub ? 9.8f : 8.6f)));
+        g.setFont(juce::FontOptions(labelFs, juce::Font::bold));
+        g.setColour(stemHighlight ? UiPalette::accentBright : UiPalette::textPrimary);
+        auto labelBounds = b.withHeight(labelH);
+        if (labelRightReserve > 1.0f)
+            labelBounds = labelBounds.withTrimmedRight(labelRightReserve);
+        g.drawFittedText(label, labelBounds.toNearestInt(), juce::Justification::centred, 1, 0.85f);
 
         const float norm = (value - minValue) / juce::jmax(0.0001f, maxValue - minValue);
         const float startAng = -kPi * 0.75f;
@@ -767,9 +904,9 @@ public:
         // Sub-etiquetas inferiores (-26 / +6, LOW / HI, o MIN / MAX) ajustadas al contorno del dial
         if (showSub)
         {
-            g.setFont(juce::FontOptions(7.2f, juce::Font::plain));
-            g.setColour(juce::Colour::fromRGB(145, 152, 168));
-            const float span = juce::jmin(b.getWidth(), (r + 14.0f) * 2.0f);
+            g.setFont(juce::FontOptions(juce::jlimit(8.0f, 11.5f, UiScale::px(8.8f)), juce::Font::plain));
+            g.setColour(UiPalette::textSecondary);
+            const float span = juce::jmin(b.getWidth() - 4.0f, (r + 10.0f) * 2.0f);
             auto subRow = juce::Rectangle<float>(cx - span * 0.5f, b.getBottom() - subH, span, subH);
             const juce::String leftTxt = subLeft.isNotEmpty() ? subLeft : (bipolar ? "LOW" : "-26");
             const juce::String rightTxt = subRight.isNotEmpty() ? subRight : (bipolar ? "HI" : "+6");
@@ -858,6 +995,7 @@ public:
 
 private:
     bool stemHighlight { false };
+    float labelRightReserve { 0.0f };
 
 public:
 
@@ -894,8 +1032,9 @@ public:
             g.drawText("+", juce::Rectangle<float>(b.getX(), b.getBottom() - 11.0f, b.getWidth(), 11.0f), juce::Justification::centred);
         }
 
-        // Ranura vertical del fader
-        const auto slot = juce::Rectangle<float>(cx - 2.0f, trackTop, 4.0f, trackH);
+        // Ranura vertical del fader (desplazada ligeramente a la izq en canal para dejar espacio a 10/0)
+        const float faderCx = tempoMode ? cx : (cx - 4.0f);
+        const auto slot = juce::Rectangle<float>(faderCx - 2.0f, trackTop, 4.0f, trackH);
         g.setColour(juce::Colour::fromRGB(8, 9, 12));
         g.fillRoundedRectangle(slot, 2.0f);
         g.setColour(juce::Colour::fromRGB(42, 46, 56));
@@ -909,24 +1048,26 @@ public:
             const float y = trackTop + t * trackH;
             const bool isMajor = tempoMode ? (i == numTicks / 2 || i == 0 || i == numTicks)
                                            : (i == 0 || i == numTicks / 2 || i == numTicks);
-            const float tickLen = isMajor ? 8.5f : 5.0f;
-            g.setColour(isMajor ? juce::Colours::white.withAlpha(0.8f)
+            const float tickLen = isMajor ? 7.0f : 4.5f;
+            g.setColour(isMajor ? UiPalette::textSecondary
                                 : juce::Colour::fromRGB(130, 138, 152).withAlpha(0.65f));
-            g.drawLine(cx - 5.0f - tickLen, y, cx - 5.0f, y, isMajor ? 1.3f : 0.9f);
-            g.drawLine(cx + 5.0f, y, cx + 5.0f + tickLen, y, isMajor ? 1.3f : 0.9f);
+            g.drawLine(faderCx - 4.5f - tickLen, y, faderCx - 4.5f, y, isMajor ? 1.3f : 0.9f);
+            g.drawLine(faderCx + 4.5f, y, faderCx + 4.5f + tickLen, y, isMajor ? 1.3f : 0.9f);
 
             if (!tempoMode && (i == 0 || i == numTicks))
             {
-                g.setFont(juce::FontOptions(7.5f, juce::Font::plain));
+                g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
+                g.setColour(UiPalette::textSecondary);
                 g.drawText(i == 0 ? "10" : "0",
-                           juce::Rectangle<float>(cx + 14.0f, y - 5.0f, 14.0f, 10.0f),
+                           juce::Rectangle<float>(faderCx + 13.0f, y - 6.0f, 16.0f, 12.0f),
                            juce::Justification::centredLeft);
             }
             else if (tempoMode && i == numTicks / 2)
             {
-                g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+                g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+                g.setColour(UiPalette::textSecondary);
                 g.drawText("0",
-                           juce::Rectangle<float>(cx + 14.0f, y - 5.0f, 12.0f, 10.0f),
+                           juce::Rectangle<float>(faderCx + 13.0f, y - 5.5f, 12.0f, 11.0f),
                            juce::Justification::centredLeft);
             }
         }
@@ -938,9 +1079,10 @@ public:
         const float yFrac = tempoMode ? norm : (1.0f - norm);
         const float capY = trackTop + yFrac * trackH;
 
-        const float capW = juce::jmin(26.0f, b.getWidth() - 4.0f);
+        const float capW = tempoMode ? juce::jmin(26.0f, b.getWidth() - 4.0f)
+                                     : juce::jmin(20.0f, b.getWidth() - 16.0f);
         const float capH = 14.0f;
-        const auto capRect = juce::Rectangle<float>(cx - capW * 0.5f, capY - capH * 0.5f, capW, capH);
+        const auto capRect = juce::Rectangle<float>(faderCx - capW * 0.5f, capY - capH * 0.5f, capW, capH);
 
         g.setColour(juce::Colours::black.withAlpha(0.65f));
         g.fillRoundedRectangle(capRect.translated(0.0f, 2.0f), 2.5f);
@@ -954,6 +1096,7 @@ public:
         // Línea central blanca del fader Pioneer
         g.setColour(juce::Colours::white);
         g.drawLine(capRect.getX() + 2.5f, capY, capRect.getRight() - 2.5f, capY, 2.0f);
+        juce::ignoreUnused(cx);
     }
 
     void mouseDown(const juce::MouseEvent& e) override
@@ -1135,6 +1278,15 @@ public:
         }
     }
 
+    void setDeckAccent(juce::Colour c)
+    {
+        if (deckAccent != c)
+        {
+            deckAccent = c;
+            repaint();
+        }
+    }
+
     void setPulsePhase(float p)
     {
         if (pulsing)
@@ -1159,6 +1311,45 @@ public:
             g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
             g.setColour(lit ? juce::Colours::black : juce::Colour::fromRGB(220, 224, 232));
             g.drawText(label, r, juce::Justification::centred);
+            return;
+        }
+
+        if (style == Style::BeatSync)
+        {
+            const float subH = shiftLabel.isNotEmpty() ? 10.0f : 0.0f;
+            const auto area = b.withTrimmedBottom(subH);
+            const float pillW = juce::jlimit(46.0f, 74.0f, area.getWidth() - 2.0f);
+            const float pillH = juce::jlimit(22.0f, 28.0f, area.getHeight() - 2.0f);
+            const auto pill = area.withSizeKeepingCentre(pillW, pillH);
+            const float corner = pillH * 0.5f;
+
+            if (lit)
+            {
+                g.setColour(deckAccent.withAlpha(0.24f));
+                g.fillRoundedRectangle(pill.expanded(1.5f), corner + 1.0f);
+            }
+
+            const auto fillTop = lit ? deckAccent.withMultipliedBrightness(0.32f)
+                                     : (pressed ? juce::Colour::fromRGB(24, 28, 36) : juce::Colour::fromRGB(32, 36, 46));
+            const auto fillBot = lit ? deckAccent.withMultipliedBrightness(0.18f) : juce::Colour::fromRGB(16, 18, 24);
+            juce::ColourGradient pillGrad(fillTop, pill.getTopLeft(), fillBot, pill.getBottomLeft(), false);
+            g.setGradientFill(pillGrad);
+            g.fillRoundedRectangle(pill, corner);
+
+            g.setColour(deckAccent.withAlpha(lit ? 0.98f : 0.72f));
+            g.drawRoundedRectangle(pill, corner, lit ? 1.8f : 1.3f);
+
+            g.setFont(juce::FontOptions(juce::jlimit(9.5f, 11.5f, UiScale::px(10.5f)), juce::Font::bold));
+            g.setColour(lit ? juce::Colours::white : UiPalette::textPrimary);
+            g.drawText(label, pill, juce::Justification::centred, false);
+
+            if (subH > 0.0f)
+            {
+                const auto subRect = juce::Rectangle<float>(b.getX(), b.getBottom() - subH, b.getWidth(), subH);
+                g.setFont(juce::FontOptions(7.5f, shiftOverlay ? juce::Font::bold : juce::Font::plain));
+                g.setColour(shiftOverlay ? juce::Colour::fromRGB(251, 191, 36) : UiPalette::textSecondary);
+                g.drawText(shiftLabel, subRect, juce::Justification::centred);
+            }
             return;
         }
 
@@ -1252,6 +1443,7 @@ private:
     Style style;
     juce::String label;
     juce::String shiftLabel;
+    juce::Colour deckAccent { UiPalette::deck1Bright };
     bool lit { false };
     bool pulsing { false };
     bool shiftOverlay { false };
@@ -1264,11 +1456,12 @@ class Ddj200ConsoleComponent::PadButton : public juce::Component
 public:
     PadButton() { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
 
-    void setVisualState(const juce::String& text, juce::Colour col, bool isActive, bool hasData, bool shiftHint)
+    void setVisualState(const juce::String& text, juce::Colour col, bool isActive, bool hasData, bool shiftHint, const juce::String& sub = {})
     {
-        if (label != text || ledColour != col || active != isActive || assigned != hasData || showShiftHint != shiftHint)
+        if (label != text || subLabel != sub || ledColour != col || active != isActive || assigned != hasData || showShiftHint != shiftHint)
         {
             label = text;
+            subLabel = sub;
             ledColour = col;
             active = isActive;
             assigned = hasData;
@@ -1289,28 +1482,47 @@ public:
         if (active || assigned)
         {
             g.setColour(ledColour.withAlpha(active ? 0.34f : 0.14f));
-            g.fillRoundedRectangle(r.expanded(1.2f), 5.0f);
+            g.fillRoundedRectangle(r.expanded(1.2f), 7.0f);
         }
 
-        // Cuerpo de pad goma negra
-        const auto fillCol = active ? ledColour.withAlpha(0.24f)
-                                    : (pressed ? juce::Colour::fromRGB(36, 40, 48) : juce::Colour::fromRGB(22, 24, 30));
-        g.setColour(fillCol);
-        g.fillRoundedRectangle(r, 4.0f);
+        // Cuerpo de pad goma negra con relieve sutil
+        const auto topCol = active ? ledColour.withAlpha(0.28f)
+                                   : (pressed ? juce::Colour::fromRGB(36, 40, 48) : juce::Colour::fromRGB(27, 30, 38));
+        const auto botCol = active ? ledColour.withAlpha(0.16f)
+                                   : juce::Colour::fromRGB(17, 19, 25);
+        juce::ColourGradient padGrad(topCol, r.getTopLeft(), botCol, r.getBottomLeft(), false);
+        g.setGradientFill(padGrad);
+        g.fillRoundedRectangle(r, 6.0f);
 
-        // Borde LED estilo DDJ-200 rojo/coral
+        // Borde LED estilo DDJ-200 + sutil bisel superior
         g.setColour(ledColour.withAlpha(active ? 0.98f : (assigned ? 0.72f : 0.28f)));
-        g.drawRoundedRectangle(r, 4.0f, active ? 1.8f : 1.1f);
+        g.drawRoundedRectangle(r, 6.0f, active ? 1.8f : 1.1f);
+        g.setColour(juce::Colours::white.withAlpha(0.08f));
+        g.drawLine(r.getX() + 5.0f, r.getY() + 0.8f, r.getRight() - 5.0f, r.getY() + 0.8f, 0.8f);
 
         // Barra LED superior del pad
-        const auto bar = juce::Rectangle<float>(r.getX() + 4.0f, r.getY() + 2.5f, r.getWidth() - 8.0f, 3.0f);
-        g.setColour(ledColour.withAlpha(active ? 1.0f : (assigned ? 0.85f : 0.25f)));
-        g.fillRoundedRectangle(bar, 1.5f);
+        const auto bar = juce::Rectangle<float>(r.getX() + 6.0f, r.getY() + 3.0f, r.getWidth() - 12.0f, 2.5f);
+        g.setColour(ledColour.withAlpha(active ? 1.0f : (assigned ? 0.85f : 0.28f)));
+        g.fillRoundedRectangle(bar, 1.25f);
 
-        // Etiqueta
-        g.setFont(juce::FontOptions(juce::jlimit(8.0f, 10.5f, r.getHeight() * 0.30f), juce::Font::bold));
-        g.setColour(active ? juce::Colours::white : juce::Colour::fromRGB(205, 212, 224).withAlpha(assigned ? 0.95f : 0.65f));
-        g.drawText(label, r.withTrimmedTop(5.0f), juce::Justification::centred);
+        auto textArea = r.withTrimmedTop(4.5f);
+        if (subLabel.isNotEmpty() && r.getHeight() >= 24.0f)
+        {
+            auto top = textArea.removeFromTop(textArea.getHeight() * 0.54f);
+            g.setFont(juce::FontOptions(juce::jlimit(7.5f, 9.5f, r.getHeight() * 0.30f), juce::Font::bold));
+            g.setColour(active ? juce::Colours::white : UiPalette::textPrimary);
+            g.drawText(label, top, juce::Justification::centred);
+
+            g.setFont(juce::FontOptions("JetBrains Mono", juce::jlimit(7.0f, 8.8f, r.getHeight() * 0.26f), juce::Font::plain));
+            g.setColour(UiPalette::textSecondary);
+            g.drawText(subLabel, textArea, juce::Justification::centred);
+        }
+        else
+        {
+            g.setFont(juce::FontOptions(juce::jlimit(8.0f, 10.0f, r.getHeight() * 0.32f), juce::Font::bold));
+            g.setColour(active ? juce::Colours::white : juce::Colour::fromRGB(205, 212, 224).withAlpha(assigned ? 0.95f : 0.65f));
+            g.drawText(label, textArea, juce::Justification::centred);
+        }
 
         if (showShiftHint && assigned)
         {
@@ -1338,6 +1550,7 @@ public:
 
 private:
     juce::String label;
+    juce::String subLabel;
     juce::Colour ledColour { juce::Colour::fromRGB(255, 68, 58) };
     bool active { false };
     bool assigned { false };
@@ -1402,8 +1615,8 @@ void Ddj200ConsoleComponent::refreshLanguage()
                                                        "Tempo Range (\xC2\xB1" "6% / \xC2\xB1" "10% / \xC2\xB1" "16% / WIDE)"));
         ui.shiftBtn->setTooltip(LanguageManager::trUtf8("SHIFT: funciones secundarias (Shift+Sync = Modo Pads, Shift+Cue = Inicio, Shift+Transition FX = Phrase Sync)",
                                                         "SHIFT: secondary layer (Shift+Sync = Pad Mode, Shift+Cue = Start, Shift+Transition FX = Phrase Sync)"));
-        ui.beatSyncBtn->setTooltip(LanguageManager::trUtf8("BEAT SYNC (con SHIFT: cambia al siguiente modo de Pads)",
-                                                           "BEAT SYNC (with SHIFT: cycles next Pad Mode)"));
+        ui.beatSyncBtn->setTooltip(LanguageManager::trUtf8("SYNC: sincronizar BPM y fase al otro plato",
+                                                           "SYNC: match BPM and phase to the other deck"));
         ui.cueBtn->setTooltip(LanguageManager::trUtf8("CUE (con SHIFT: volver al inicio)", "CUE (with SHIFT: return to start)"));
         ui.playBtn->setTooltip(LanguageManager::trUtf8("Reproducir / Pausar", "Play / Pause"));
         ui.modeTabs[0].setText("HOT CUE");
@@ -1418,13 +1631,15 @@ void Ddj200ConsoleComponent::refreshLanguage()
     transitionFxBtn->setTooltip(LanguageManager::trUtf8("TRANSITION FX ON/OFF (con SHIFT: PHRASE SYNC)",
                                                         "TRANSITION FX ON/OFF (with SHIFT: PHRASE SYNC)"));
     transitionFxPresetBtn.setTooltip(LanguageManager::trUtf8("Elegir efecto de transición", "Select Transition FX preset"));
-    aiHookBtn.setTooltip(LanguageManager::trUtf8("Enganche Automático IA: activa un loop de 4 tiempos sobre una base del tema entrante hasta desactivarlo",
-                                                 "AI Auto-Hook: locks a 4-beat loop on an incoming track groove until turned off"));
+    aiHookBtn.setText(LanguageManager::trUtf8("\xE2\x9C\xA6 Loop IA", "\xE2\x9C\xA6 AI Loop"));
+    aiHookBtn.setTooltip(LanguageManager::trUtf8("Loop IA: activa un loop de 4 tiempos sobre una base del tema entrante hasta desactivarlo",
+                                                 "AI Loop: locks a 4-beat loop on an incoming track groove until turned off"));
     splitMonoBtn.setTooltip(LanguageManager::trUtf8("Salida Splitter Mono (L = Master, R = Auriculares Cue) para cable Pioneer DDJ-200",
                                                     "Mono Splitter Output (L = Master, R = Headphones Cue) for Pioneer DDJ-200 cable"));
+    aiMixModeBtn.setText(LanguageManager::trUtf8("CURVA MIX", "MIX CURVE"));
     aiMixModeBtn.setTooltip(LanguageManager::trUtf8(
-        "Alterna entre los controles EQ/CFX/FX del mezclador y el panel en vivo AI MIX (conserva MASTER, PHONES, Crossfader y Faders 1/2)",
-        "Toggle between mixer EQ/CFX/FX controls and live AI MIX panel (preserves MASTER, PHONES, Crossfader & Faders 1/2)"));
+        "Alterna la columna central entre controles FX/Cue y el panel compacto CURVA MIX (mantiene visibles los 8 controles de Stems/EQ, MASTER, PHONES y Faders)",
+        "Toggle center column between FX/Cue controls and compact MIX CURVE panel (keeps all 8 Stems/EQ knobs, MASTER, PHONES & Faders visible)"));
 }
 
 void Ddj200ConsoleComponent::setupDeck(int d)
@@ -1433,32 +1648,32 @@ void Ddj200ConsoleComponent::setupDeck(int d)
     auto& player = audioEngine.getDeck(d);
     const juce::Colour accent = (d == 0) ? juce::Colour::fromRGB(0, 212, 255) : juce::Colour::fromRGB(255, 107, 74);
 
-    ui.titleLabel.setFont(juce::FontOptions(12.0f, juce::Font::bold));
-    ui.titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    ui.titleLabel.setFont(juce::FontOptions(14.0f, juce::Font::bold));
+    ui.titleLabel.setColour(juce::Label::textColourId, UiPalette::textPrimary);
     ui.titleLabel.setText(LanguageManager::trUtf8("Deck ", "Deck ") + juce::String(d + 1)
                           + LanguageManager::trUtf8(" — Arrastra una pista", " — Drop a track"),
                           juce::dontSendNotification);
     addAndMakeVisible(ui.titleLabel);
 
-    ui.artistLabel.setFont(juce::FontOptions(10.0f, juce::Font::plain));
-    ui.artistLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(150, 158, 175));
+    ui.artistLabel.setFont(juce::FontOptions(11.5f, juce::Font::plain));
+    ui.artistLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
     addAndMakeVisible(ui.artistLabel);
 
-    ui.bpmLabel.setFont(juce::FontOptions("Menlo", 11.5f, juce::Font::bold));
+    ui.bpmLabel.setFont(juce::FontOptions("JetBrains Mono", 15.5f, juce::Font::bold));
     ui.bpmLabel.setColour(juce::Label::textColourId, accent);
     ui.bpmLabel.setText("-- BPM", juce::dontSendNotification);
     ui.bpmLabel.setJustificationType(juce::Justification::centredRight);
     addAndMakeVisible(ui.bpmLabel);
 
-    ui.keyBadge.setFont(juce::FontOptions("Menlo", 10.0f, juce::Font::bold));
-    ui.keyBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(220, 226, 238));
-    ui.keyBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(24, 28, 38));
+    ui.keyBadge.setFont(juce::FontOptions("JetBrains Mono", 11.5f, juce::Font::bold));
+    ui.keyBadge.setColour(juce::Label::textColourId, UiPalette::textPrimary);
+    ui.keyBadge.setColour(juce::Label::backgroundColourId, UiPalette::bgElevated);
     ui.keyBadge.setJustificationType(juce::Justification::centred);
     ui.keyBadge.setText("--", juce::dontSendNotification);
     addAndMakeVisible(ui.keyBadge);
 
-    ui.timeLabel.setFont(juce::FontOptions("Menlo", 10.5f, juce::Font::plain));
-    ui.timeLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(205, 212, 226));
+    ui.timeLabel.setFont(juce::FontOptions("JetBrains Mono", 15.5f, juce::Font::bold));
+    ui.timeLabel.setColour(juce::Label::textColourId, UiPalette::textPrimary);
     ui.timeLabel.setJustificationType(juce::Justification::centredRight);
     ui.timeLabel.setText("00:00", juce::dontSendNotification);
     addAndMakeVisible(ui.timeLabel);
@@ -1517,7 +1732,8 @@ void Ddj200ConsoleComponent::setupDeck(int d)
     };
     addAndMakeVisible(*ui.shiftBtn);
 
-    ui.beatSyncBtn = std::make_unique<RoundLedButton>(RoundLedButton::Style::BeatSync, "BEAT\nSYNC", "PAD MODE");
+    ui.beatSyncBtn = std::make_unique<RoundLedButton>(RoundLedButton::Style::BeatSync, "SYNC");
+    ui.beatSyncBtn->setDeckAccent(accent);
     ui.beatSyncBtn->onPress = [this, d](bool modShift) {
         if (isShiftActive() || modShift)
         {
@@ -1567,6 +1783,8 @@ void Ddj200ConsoleComponent::setupDeck(int d)
     ui.tempoFader = std::make_unique<VerticalFaderWidget>(-initRange, initRange, 0.0f, true);
     ui.tempoFader->onValueChange = [this, d](float pct) {
         audioEngine.getDeck(d).setPitchPercent(pct);
+        decks[static_cast<size_t>(d)].lastTempoPct = pct;
+        repaint(decks[static_cast<size_t>(d)].tempoScaleArea);
     };
     addAndMakeVisible(*ui.tempoFader);
 
@@ -1636,6 +1854,7 @@ void Ddj200ConsoleComponent::setupMixer()
         }
 
         cfxKnobs[ch] = std::make_unique<KnobWidget>("CFX", -1.0f, 1.0f, 0.0f, true);
+        cfxKnobs[ch]->setLabelRightReserve(17.0f);
         cfxKnobs[ch]->onValueChange = [this, ch](float val) {
             auto& strip = audioEngine.getMixer().getChannel(ch);
             if (cfxVocalMode[static_cast<size_t>(ch)])
@@ -1669,11 +1888,11 @@ void Ddj200ConsoleComponent::setupMixer()
         addAndMakeVisible(cfxBtn);
 
         auto& sepBadge = eqSepBadges[static_cast<size_t>(ch)];
-        sepBadge.setText("4S", juce::dontSendNotification);
+        sepBadge.setText("STEM", juce::dontSendNotification);
         sepBadge.setFont(juce::FontOptions(7.5f, juce::Font::bold));
-        sepBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(251, 191, 36));
-        sepBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(40, 28, 12));
-        sepBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(180, 110, 18));
+        sepBadge.setColour(juce::Label::textColourId, UiPalette::stemSlateText);
+        sepBadge.setColour(juce::Label::backgroundColourId, UiPalette::stemSlateBg);
+        sepBadge.setColour(juce::Label::outlineColourId, UiPalette::stemSlateBorder);
         sepBadge.setJustificationType(juce::Justification::centred);
         sepBadge.setTooltip(LanguageManager::trUtf8(
             "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
@@ -1712,7 +1931,8 @@ void Ddj200ConsoleComponent::setupMixer()
 
     for (int d = 0; d < 2; ++d)
     {
-        cueDeckBtns[static_cast<size_t>(d)].setFontSize(10.0f);
+        cueDeckBtns[static_cast<size_t>(d)].setFontSize(9.5f);
+        cueDeckBtns[static_cast<size_t>(d)].setIcon(LucideIcons::IconType::Headphones, 10.0f);
         cueDeckBtns[static_cast<size_t>(d)].setCornerRadius(4.0f);
         cueDeckBtns[static_cast<size_t>(d)].onClick = [this, d]() {
             auto& strip = audioEngine.getMixer().getChannel(d);
@@ -1721,7 +1941,7 @@ void Ddj200ConsoleComponent::setupMixer()
         addAndMakeVisible(cueDeckBtns[static_cast<size_t>(d)]);
     }
 
-    transitionFxBtn = std::make_unique<RoundLedButton>(RoundLedButton::Style::TransitionFx, "TRANSITION\nFX ON", "PHRASE SYNC");
+    transitionFxBtn = std::make_unique<RoundLedButton>(RoundLedButton::Style::TransitionFx, "FX AUTO", "PHRASE SYNC");
     transitionFxBtn->onPress = [this](bool modShift) {
         if (isShiftActive() || modShift)
         {
@@ -2156,7 +2376,13 @@ void Ddj200ConsoleComponent::updatePadAppearance(int d)
         {
             const bool has = deck.hasHotCue(p);
             const juce::Colour col = has ? DeckPlayer::hotCueColour(p) : coralLed;
-            ui.pads[static_cast<size_t>(p)]->setVisualState("CUE " + juce::String(p + 1), col, false, has, shiftOn);
+            juce::String ts;
+            if (has)
+            {
+                const int sec = juce::jmax(0, static_cast<int>(std::floor(deck.getHotCue(p) + 0.05)));
+                ts = juce::String::formatted("%d:%02d", sec / 60, sec % 60);
+            }
+            ui.pads[static_cast<size_t>(p)]->setVisualState("CUE " + juce::String(p + 1), col, false, has, shiftOn, ts);
         }
     }
     else if (ui.activePadMode == PadMode::BeatLoop)
@@ -2200,10 +2426,10 @@ void Ddj200ConsoleComponent::updateDeckHeader(int d)
     if (deck.isLoaded())
     {
         const auto title = deck.getTrackTitle();
-        const auto artist = deck.getTrackArtist();
-        ui.titleLabel.setText(title.isNotEmpty() ? title : deck.getCurrentFile().getFileNameWithoutExtension(),
-                              juce::dontSendNotification);
-        ui.artistLabel.setText(artist, juce::dontSendNotification);
+        const auto cleanTitle = title.isNotEmpty() ? title : deck.getCurrentFile().getFileNameWithoutExtension();
+        const auto displayArtist = TimeFormat::sanitizeDisplayArtist(deck.getTrackArtist(), cleanTitle);
+        ui.titleLabel.setText(cleanTitle, juce::dontSendNotification);
+        ui.artistLabel.setText(displayArtist, juce::dontSendNotification);
 
         const double bpm = deck.getBpm();
         ui.bpmLabel.setText(bpm > 0.0 ? formatBpm(bpm) + " BPM" : "-- BPM", juce::dontSendNotification);
@@ -2213,8 +2439,8 @@ void Ddj200ConsoleComponent::updateDeckHeader(int d)
         ui.keyBadge.setColour(juce::Label::textColourId,
                               keyTxt != "--" ? deck.getDisplayKeyColour() : juce::Colour::fromRGB(160, 168, 182));
 
-        const double rem = juce::jmax(0.0, deck.getLengthInSeconds() - deck.getPosition());
-        ui.timeLabel.setText("-" + formatTrackTime(rem), juce::dontSendNotification);
+        ui.timeLabel.setText(TimeFormat::formatRemainingMmSs(deck.getPosition(), deck.getLengthInSeconds()),
+                             juce::dontSendNotification);
     }
     else
     {
@@ -2228,12 +2454,13 @@ void Ddj200ConsoleComponent::updateDeckHeader(int d)
         ui.timeLabel.setText("00:00", juce::dontSendNotification);
     }
 
-    const bool kl = deck.isKeylock();
+    const bool loaded = deck.isLoaded();
+    const bool klActive = loaded && deck.isKeylock();
     ui.keyLockBtn.setCustomColours(
-        kl ? UiPalette::accent.withAlpha(0.24f) : juce::Colour::fromRGB(24, 27, 35),
-        kl ? UiPalette::accentBright : juce::Colour::fromRGB(145, 152, 168),
-        UiPalette::accentBright,
-        kl ? UiPalette::accent.withAlpha(0.75f) : juce::Colour::fromRGB(48, 54, 70));
+        klActive ? UiPalette::accent.withAlpha(0.24f) : UiPalette::bgCard,
+        klActive ? UiPalette::accentBright : (loaded ? UiPalette::textSecondary : UiPalette::textMuted),
+        loaded ? UiPalette::accentBright : UiPalette::textSecondary,
+        klActive ? UiPalette::accent.withAlpha(0.75f) : UiPalette::borderSubtle);
 }
 
 void Ddj200ConsoleComponent::syncFromEngineToUi()
@@ -2252,7 +2479,13 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
         if (ui.sideOverview && ui.sideOverview->isVisible())
             ui.sideOverview->updateWaveform();
         updateRangeLabel(d);
-        ui.tempoFader->setValueFromEngine(deck.getPitchPercent());
+        const float pitchPct = deck.getPitchPercent();
+        ui.tempoFader->setValueFromEngine(pitchPct);
+        if (std::abs(pitchPct - ui.lastTempoPct) > 0.04f)
+        {
+            ui.lastTempoPct = pitchPct;
+            repaint(ui.tempoScaleArea);
+        }
 
         const bool playing = deck.isPlaying();
         const bool loaded = deck.isLoaded();
@@ -2299,12 +2532,12 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
             }
         }
 
-        const auto stage = (!aiMixMode
-                            && (eqStemMode[static_cast<size_t>(d)] || cfxVocalMode[static_cast<size_t>(d)])
-                            && loaded)
+        const bool stemUiOn = eqStemMode[static_cast<size_t>(d)];
+        const bool sepEnabled = (stemUiOn || cfxVocalMode[static_cast<size_t>(d)]) && loaded;
+        const auto stage = sepEnabled
             ? deck.getActiveStemStage()
             : DeckPlayer::ActiveStemStage::Off;
-        const bool showSep = (stage != DeckPlayer::ActiveStemStage::Off);
+        const bool showSep = stemUiOn || (stage != DeckPlayer::ActiveStemStage::Off);
         auto& badge = eqSepBadges[static_cast<size_t>(d)];
         if (showSep)
         {
@@ -2322,14 +2555,14 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
             else if (stage == DeckPlayer::ActiveStemStage::Ready)
             {
                 txt = "4S";
-                badge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
-                badge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(14, 34, 24));
-                badge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(34, 197, 94));
+                badge.setColour(juce::Label::textColourId, UiPalette::stemSlateText);
+                badge.setColour(juce::Label::backgroundColourId, UiPalette::stemSlateBg);
+                badge.setColour(juce::Label::outlineColourId, UiPalette::stemSlateBorder);
                 badge.setTooltip(LanguageManager::trUtf8(
                     "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
                     "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));
             }
-            else
+            else if (stage != DeckPlayer::ActiveStemStage::Off)
             {
                 int done4 = 0, tot4 = 0;
                 deck.getFourStemStreamProgress(done4, tot4);
@@ -2341,6 +2574,17 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
                 badge.setTooltip(LanguageManager::trUtf8(
                     "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
                     "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));
+            }
+            else
+            {
+                // Mismo tamaño y píldora simétrica en ambos decks cuando Stems está seleccionado pero inactivo
+                txt = "STEM";
+                badge.setColour(juce::Label::textColourId, UiPalette::textMuted);
+                badge.setColour(juce::Label::backgroundColourId, UiPalette::bgCard);
+                badge.setColour(juce::Label::outlineColourId, UiPalette::borderSubtle);
+                badge.setTooltip(LanguageManager::trUtf8(
+                    "Modo Stems armado (carga una pista para activar separación 4S)",
+                    "Stems mode armed (load a track to run 4S separation)"));
             }
             if (badge.getText() != txt)
                 badge.setText(txt, juce::dontSendNotification);
@@ -2400,23 +2644,27 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
         aiHookDeck = -1;
     }
     aiHookBtn.setCustomColours(
-        aiHookEngaged ? juce::Colour::fromRGB(6, 182, 212).withAlpha(0.32f) : juce::Colour::fromRGB(24, 27, 35),
-        aiHookEngaged ? juce::Colour::fromRGB(103, 232, 249) : juce::Colour::fromRGB(185, 192, 206),
-        juce::Colour::fromRGB(103, 232, 249),
-        aiHookEngaged ? juce::Colour::fromRGB(34, 211, 238) : juce::Colour::fromRGB(52, 58, 72));
+        aiHookEngaged ? UiPalette::hwActiveBg : UiPalette::hwKeyBg,
+        aiHookEngaged ? UiPalette::hwActiveLed : UiPalette::hwKeyText,
+        UiPalette::hwActiveLed,
+        aiHookEngaged ? UiPalette::hwActiveBorder : UiPalette::hwKeyBorder);
+    aiHookBtn.setBorderWidth(aiHookEngaged ? 1.5f : 1.0f);
+    aiHookBtn.setIndicatorDot(aiHookEngaged, UiPalette::hwActiveLed);
 
     const bool splitOn = audioEngine.isSplitMonoOutput();
     splitMonoBtn.setCustomColours(
-        splitOn ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.28f) : juce::Colour::fromRGB(22, 25, 32),
-        splitOn ? juce::Colour::fromRGB(110, 231, 183) : juce::Colour::fromRGB(150, 158, 174),
-        juce::Colour::fromRGB(110, 231, 183),
-        splitOn ? juce::Colour::fromRGB(16, 185, 129) : juce::Colour::fromRGB(45, 50, 64));
+        splitOn ? UiPalette::liveGreenBg : UiPalette::bgCard,
+        splitOn ? UiPalette::liveGreenBright : UiPalette::textSecondary,
+        UiPalette::liveGreenBright,
+        splitOn ? UiPalette::liveGreen : UiPalette::borderStrong);
 
     aiMixModeBtn.setCustomColours(
-        aiMixMode ? juce::Colour::fromRGB(16, 185, 129).withAlpha(0.32f) : juce::Colour::fromRGB(22, 25, 32),
-        aiMixMode ? juce::Colour::fromRGB(110, 231, 183) : juce::Colour::fromRGB(185, 192, 206),
-        juce::Colours::white,
-        aiMixMode ? juce::Colour::fromRGB(16, 185, 129) : juce::Colour::fromRGB(52, 58, 72));
+        aiMixMode ? UiPalette::hwActiveBg : UiPalette::hwKeyBg,
+        UiPalette::hwKeyText,
+        UiPalette::hwActiveLed,
+        aiMixMode ? UiPalette::hwActiveBorder : UiPalette::hwKeyBorder);
+    aiMixModeBtn.setBorderWidth(aiMixMode ? 1.5f : 1.0f);
+    aiMixModeBtn.setIndicatorDot(aiMixMode, UiPalette::hwActiveLed);
     if (aiMixMode)
         aiMixPanel.syncFromEngine();
 }
@@ -2424,24 +2672,23 @@ void Ddj200ConsoleComponent::syncFromEngineToUi()
 void Ddj200ConsoleComponent::setAiMixMode(bool active)
 {
     aiMixMode = active;
-    const bool showEqFx = !active;
+    const bool showCenterFx = !active;
+    // Keep all 8 EQ/Stems knobs (HIHAT/MELO/KICK/VOCALS) always visible!
     for (int ch = 0; ch < 2; ++ch)
     {
         for (int b = 0; b < 3; ++b)
             if (eqKnobs[ch][static_cast<size_t>(b)])
-                eqKnobs[ch][static_cast<size_t>(b)]->setVisible(showEqFx);
+                eqKnobs[ch][static_cast<size_t>(b)]->setVisible(true);
         if (cfxKnobs[ch])
-            cfxKnobs[ch]->setVisible(showEqFx);
-        eqModeBtns[static_cast<size_t>(ch)].setVisible(showEqFx);
-        cfxModeBtns[static_cast<size_t>(ch)].setVisible(showEqFx);
-        if (!showEqFx)
-            eqSepBadges[static_cast<size_t>(ch)].setVisible(false);
+            cfxKnobs[ch]->setVisible(true);
+        eqModeBtns[static_cast<size_t>(ch)].setVisible(true);
+        cfxModeBtns[static_cast<size_t>(ch)].setVisible(true);
     }
-    cueMasterBtn.setVisible(showEqFx);
+    cueMasterBtn.setVisible(showCenterFx);
     if (transitionFxBtn)
-        transitionFxBtn->setVisible(showEqFx);
-    transitionFxPresetBtn.setVisible(showEqFx);
-    aiHookBtn.setVisible(showEqFx);
+        transitionFxBtn->setVisible(showCenterFx);
+    transitionFxPresetBtn.setVisible(showCenterFx);
+    aiHookBtn.setVisible(showCenterFx);
     aiMixPanel.setVisible(active);
     syncFromEngineToUi();
     resized();
@@ -2463,12 +2710,22 @@ void Ddj200ConsoleComponent::timerCallback()
             const bool loaded = deck.isLoaded();
             const juce::uint32 secRev = deck.getSectionRevision();
             const int secIdx = loaded ? deck.sectionIndexAt(deck.getPosition()) : -1;
+            const int posSec = loaded ? TimeFormat::elapsedWholeSeconds(deck.getPosition(), deck.getLengthInSeconds()) : -1;
+            const int lenSec = loaded ? TimeFormat::totalWholeSeconds(deck.getLengthInSeconds()) : -1;
             if (loaded != ui.lastSideLoaded || secRev != ui.lastSideSectionRev || secIdx != ui.lastSideSectionIdx)
             {
                 ui.lastSideLoaded = loaded;
                 ui.lastSideSectionRev = secRev;
                 ui.lastSideSectionIdx = secIdx;
+                ui.lastSidePosSec = posSec;
+                ui.lastSideLenSec = lenSec;
                 repaint(ui.sideOverviewArea);
+            }
+            else if (posSec != ui.lastSidePosSec || lenSec != ui.lastSideLenSec)
+            {
+                ui.lastSidePosSec = posSec;
+                ui.lastSideLenSec = lenSec;
+                repaint(ui.sideOverviewArea.withTop(ui.sideOverviewArea.getBottom() - 28));
             }
         }
     }
@@ -2522,46 +2779,48 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
         g.setColour(accent.withAlpha(0.85f));
         g.fillRoundedRectangle(sa.getX() + 10.0f, sa.getY() + 1.5f, sa.getWidth() - 20.0f, 2.2f, 1.1f);
 
-        auto cardInner = sa.reduced(8.0f, 7.0f);
-        auto topRow = cardInner.removeFromTop(18.0f);
+        auto cardInner = sa.reduced(6.0f, 6.0f);
+        auto topRow = cardInner.removeFromTop(16.0f);
         g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
         g.setColour(accent);
         g.drawText("DECK " + juce::String(d + 1),
-                   topRow.removeFromLeft(48.0f), juce::Justification::centredLeft);
+                   topRow.removeFromLeft(44.0f), juce::Justification::centredLeft);
 
         const auto& deck = audioEngine.getDeck(d);
         const bool spanish = LanguageManager::getInstance().isSpanish();
         if (deck.isLoaded())
         {
+            g.setFont(juce::FontOptions("JetBrains Mono", 8.8f, juce::Font::bold));
+            g.setColour(UiPalette::textSecondary);
+            g.drawText(TimeFormat::formatMmSs(deck.getLengthInSeconds()), topRow, juce::Justification::centredRight);
+        }
+
+        auto hintRow = cardInner.removeFromTop(13.0f);
+        if (deck.isLoaded())
+        {
             if (const auto* sec = deck.getCurrentSection())
             {
                 const auto sCol = sectionColour(sec->type);
-                const auto pill = topRow.reduced(0.0f, 1.0f);
-                g.setColour(sCol.withAlpha(0.22f));
-                g.fillRoundedRectangle(pill, 4.0f);
+                const auto pill = hintRow.reduced(2.0f, 0.5f);
+                g.setColour(sCol.withAlpha(0.18f));
+                g.fillRoundedRectangle(pill, 3.0f);
                 g.setColour(sCol.withAlpha(0.85f));
-                g.drawRoundedRectangle(pill, 4.0f, 1.0f);
-                g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+                g.drawRoundedRectangle(pill, 3.0f, 0.8f);
+                g.setFont(juce::FontOptions(7.8f, juce::Font::bold));
                 g.drawText(sectionName(sec->type, spanish), pill, juce::Justification::centred);
             }
-            else
-            {
-                g.setFont(juce::FontOptions("Menlo", 8.5f, juce::Font::plain));
-                g.setColour(juce::Colour::fromRGB(160, 168, 184));
-                g.drawText(formatTrackTime(deck.getLengthInSeconds()), topRow, juce::Justification::centredRight);
-            }
         }
-
-        auto hintRow = cardInner.removeFromTop(12.0f);
-        g.setFont(juce::FontOptions(7.6f, juce::Font::plain));
-        g.setColour(juce::Colour::fromRGB(125, 134, 152));
-        g.drawText(LanguageManager::trUtf8("Click / arrastra para buscar", "Click / drag to seek"),
-                   hintRow, juce::Justification::centred);
+        else
+        {
+            g.setFont(juce::FontOptions(7.6f, juce::Font::plain));
+            g.setColour(UiPalette::textMuted);
+            g.drawFittedText(LanguageManager::trUtf8("Arrastra una pista", "Drop a track"),
+                             hintRow.toNearestInt(), juce::Justification::centred, 1, 0.80f);
+        }
 
         auto botRow = cardInner.removeFromBottom(20.0f);
         const double pos = deck.isLoaded() ? deck.getPosition() : 0.0;
         const double len = deck.isLoaded() ? deck.getLengthInSeconds() : 0.0;
-        const double rem = juce::jmax(0.0, len - pos);
         const float prog = (len > 0.01) ? juce::jlimit(0.0f, 1.0f, static_cast<float>(pos / len)) : 0.0f;
 
         auto barArea = botRow.removeFromTop(4.0f).reduced(0.0f, 1.0f);
@@ -2575,9 +2834,11 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
 
         botRow.removeFromTop(2.0f);
         g.setFont(juce::FontOptions("Menlo", 9.0f, juce::Font::bold));
-        g.setColour(juce::Colour::fromRGB(210, 218, 232));
-        g.drawText(formatTrackTime(pos), botRow.removeFromLeft(botRow.getWidth() * 0.48f), juce::Justification::centredLeft);
-        g.drawText("-" + formatTrackTime(rem), botRow, juce::Justification::centredRight);
+        g.setColour(UiPalette::textPrimary);
+        g.drawText(deck.isLoaded() ? TimeFormat::formatElapsedMmSs(pos, len) : "00:00",
+                   botRow.removeFromLeft(botRow.getWidth() * 0.48f), juce::Justification::centredLeft);
+        g.drawText(deck.isLoaded() ? TimeFormat::formatRemainingMmSs(pos, len) : "00:00",
+                   botRow, juce::Justification::centredRight);
     }
 
     const auto cb = chassisBounds.toFloat();
@@ -2593,17 +2854,36 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
     for (float y = cb.getY() + 6.0f; y < cb.getBottom() - 6.0f; y += 3.0f)
         g.drawHorizontalLine(static_cast<int>(y), cb.getX() + 8.0f, cb.getRight() - 8.0f);
 
-    // Sub-placas sutiles en cada deck con toque de color
+    // Chasis metálico 3D cepillado en cada deck (#14171E -> #0C0E13 + micro-líneas + bisel)
     for (int d = 0; d < 2; ++d)
     {
         const auto dc = decks[static_cast<size_t>(d)].deckChassisArea.toFloat();
         if (dc.isEmpty())
             continue;
         const juce::Colour accent = (d == 0) ? juce::Colour::fromRGB(0, 212, 255) : juce::Colour::fromRGB(255, 107, 74);
-        g.setColour(juce::Colour::fromRGB(19, 21, 27).withAlpha(0.75f));
+
+        g.setColour(juce::Colours::black.withAlpha(0.50f));
+        g.fillRoundedRectangle(dc.translated(0.0f, 1.8f), 6.0f);
+
+        juce::ColourGradient deckMetal(juce::Colour::fromRGB(20, 23, 30), dc.getTopLeft(),
+                                       juce::Colour::fromRGB(12, 14, 19), dc.getBottomLeft(), false);
+        g.setGradientFill(deckMetal);
         g.fillRoundedRectangle(dc, 6.0f);
-        g.setColour(accent.withAlpha(0.18f));
+
+        {
+            juce::Graphics::ScopedSaveState clipState(g);
+            juce::Path deckPath;
+            deckPath.addRoundedRectangle(dc, 6.0f);
+            g.reduceClipRegion(deckPath);
+            g.setColour(juce::Colours::white.withAlpha(0.028f));
+            for (float y = dc.getY() + 3.0f; y < dc.getBottom() - 2.0f; y += 2.0f)
+                g.drawHorizontalLine(static_cast<int>(y), dc.getX(), dc.getRight());
+        }
+
+        g.setColour(accent.withAlpha(0.22f));
         g.drawRoundedRectangle(dc, 6.0f, 1.0f);
+        g.setColour(juce::Colours::white.withAlpha(0.08f));
+        g.drawLine(dc.getX() + 6.0f, dc.getY() + 0.8f, dc.getRight() - 6.0f, dc.getY() + 0.8f, 1.0f);
     }
 
     // Borde metálico exterior
@@ -2685,37 +2965,53 @@ void Ddj200ConsoleComponent::paint(juce::Graphics& g)
     }
 
     // Etiquetas serigrafiadas de sección EQ sobre cada canal y HEADPHONES CUE
-    if (!aiMixMode)
     {
         g.setFont(juce::FontOptions(7.8f, juce::Font::bold));
-        g.setColour(juce::Colour::fromRGB(148, 156, 172));
+        g.setColour(UiPalette::textSecondary);
         const float eqLabelY = static_cast<float>(eqKnobs[0][0]->getY()) - 10.0f;
         for (int ch = 0; ch < 2; ++ch)
         {
             if (eqSepBadges[static_cast<size_t>(ch)].isVisible())
                 continue;
             const auto& k = *eqKnobs[ch][0];
-            g.setColour(eqStemMode[static_cast<size_t>(ch)] ? UiPalette::accentBright : juce::Colour::fromRGB(148, 156, 172));
+            g.setColour(eqStemMode[static_cast<size_t>(ch)] ? UiPalette::accentBright : UiPalette::textSecondary);
             g.drawText(eqStemMode[static_cast<size_t>(ch)] ? "STEM" : "EQ",
                        juce::Rectangle<float>(static_cast<float>(k.getX()), eqLabelY,
                                               static_cast<float>(juce::jmax(16, k.getWidth() - 15)), 10.0f),
                        juce::Justification::centred);
         }
 
-        const float cueHdrY = static_cast<float>(cueMasterBtn.getY()) - 10.0f;
-        g.drawText("CUE", juce::Rectangle<float>(static_cast<float>(cueMasterBtn.getX()), cueHdrY,
-                                                 static_cast<float>(cueMasterBtn.getWidth()), 10.0f),
-                   juce::Justification::centred);
+        if (!aiMixMode)
+        {
+            const float cueHdrY = static_cast<float>(cueMasterBtn.getY()) - 14.0f;
+            g.setColour(UiPalette::textSecondary);
+            g.drawText("CUE", juce::Rectangle<float>(static_cast<float>(cueMasterBtn.getX()), cueHdrY,
+                                                     static_cast<float>(cueMasterBtn.getWidth()), 11.0f),
+                       juce::Justification::centred);
+        }
     }
 
     for (int d = 0; d < 2; ++d)
     {
         const auto& ui = decks[static_cast<size_t>(d)];
+        if (!ui.padModeHeaderArea.isEmpty())
+        {
+            g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+            g.setColour(UiPalette::textSecondary);
+            g.drawText("PAD MODE", ui.padModeHeaderArea.toFloat(), juce::Justification::centredLeft);
+        }
         if (!ui.tempoScaleArea.isEmpty())
         {
+            auto tArea = ui.tempoScaleArea.toFloat();
             g.setFont(juce::FontOptions(7.8f, juce::Font::bold));
-            g.setColour(juce::Colour::fromRGB(155, 162, 176));
-            g.drawText("TEMPO", ui.tempoScaleArea.toFloat(), juce::Justification::centred);
+            g.setColour(UiPalette::textSecondary);
+            g.drawText("TEMPO", tArea.removeFromTop(10.0f), juce::Justification::centred);
+
+            const float pct = audioEngine.getDeck(d).getPitchPercent();
+            const juce::String pctTxt = (pct >= 0.05f ? "+" : "") + juce::String(pct, 1) + "%";
+            g.setFont(juce::FontOptions("JetBrains Mono", 11.5f, juce::Font::bold));
+            g.setColour(std::abs(pct) >= 0.05f ? UiPalette::textPrimary : UiPalette::textSecondary);
+            g.drawText(pctTxt, tArea, juce::Justification::centred);
         }
     }
 }
@@ -2742,7 +3038,7 @@ void Ddj200ConsoleComponent::resized()
     auto area = getLocalBounds().reduced(6, 3);
 
     // 1. Cabeceras compactas superiores (Deck 1 izq | Deck 2 der)
-    const int hdrH = juce::jlimit(26, 34, area.getHeight() / 11);
+    const int hdrH = juce::jlimit(28, 34, UiScale::ipx(30));
     auto hdrRow = area.removeFromTop(hdrH);
     const int halfW = (hdrRow.getWidth() - 8) / 2;
     decks[0].headerArea = hdrRow.removeFromLeft(halfW);
@@ -2753,17 +3049,17 @@ void Ddj200ConsoleComponent::resized()
     {
         auto& ui = decks[static_cast<size_t>(d)];
         auto h = ui.headerArea.reduced(8, 2);
-        ui.rangeBtn.setBounds(h.removeFromRight(46).reduced(1, 2));
+        ui.rangeBtn.setBounds(h.removeFromRight(juce::jlimit(44, 58, UiScale::ipx(48))).reduced(1, 2));
         h.removeFromRight(3);
-        ui.gridBtn.setBounds(h.removeFromRight(40).reduced(1, 2));
+        ui.gridBtn.setBounds(h.removeFromRight(juce::jlimit(40, 52, UiScale::ipx(42))).reduced(1, 2));
         h.removeFromRight(3);
-        ui.keyLockBtn.setBounds(h.removeFromRight(36).reduced(1, 2));
-        h.removeFromRight(4);
-        ui.timeLabel.setBounds(h.removeFromRight(50));
-        h.removeFromRight(4);
-        ui.keyBadge.setBounds(h.removeFromRight(34).reduced(0, 2));
-        h.removeFromRight(4);
-        ui.bpmLabel.setBounds(h.removeFromRight(70));
+        ui.keyLockBtn.setBounds(h.removeFromRight(juce::jlimit(36, 48, UiScale::ipx(38))).reduced(1, 2));
+        h.removeFromRight(5);
+        ui.timeLabel.setBounds(h.removeFromRight(juce::jlimit(56, 78, UiScale::ipx(64))));
+        h.removeFromRight(5);
+        ui.keyBadge.setBounds(h.removeFromRight(juce::jlimit(36, 48, UiScale::ipx(38))).reduced(0, 2));
+        h.removeFromRight(5);
+        ui.bpmLabel.setBounds(h.removeFromRight(juce::jlimit(76, 108, UiScale::ipx(86))));
         h.removeFromRight(6);
 
         auto topText = h.removeFromTop(h.getHeight() * 58 / 100);
@@ -2773,19 +3069,18 @@ void Ddj200ConsoleComponent::resized()
 
     area.removeFromTop(2);
 
-    // 2. Franja de ondas duales compactas (simétricas centradas)
-    const int waveH = juce::jlimit(54, 96, area.getHeight() * 21 / 100);
+    // 2. Franja de ondas duales compactas (~160-170 px total arriba con TopBar y cabecera)
+    const int waveH = juce::jlimit(58, 92, area.getHeight() * 19 / 100);
     dualWaveform.setBounds(area.removeFromTop(waveH));
     area.removeFromTop(3);
 
-    // 3. Chasis hardware Pioneer DDJ-200 (+ ondas completas verticales en monitores anchos)
+    // 3. Chasis hardware Pioneer DDJ-200 (+ ondas completas verticales borde a borde, sin franjas muertas)
     const int availW = area.getWidth();
     if (availW >= 1260)
     {
-        const int sideW = juce::jlimit(118, 190, availW * 10 / 100);
-        const int targetChassisW = juce::jmin(1260, availW - sideW * 2 - 12);
-        const int rowW = sideW * 2 + targetChassisW + 12;
-        auto chassisRow = area.withSizeKeepingCentre(rowW, area.getHeight());
+        const int sideW = juce::jlimit(76, 98, availW * 5 / 100);
+        const int targetChassisW = availW - sideW * 2 - 12;
+        auto chassisRow = area;
         decks[0].sideOverviewArea = chassisRow.removeFromLeft(sideW);
         chassisRow.removeFromLeft(6);
         chassisBounds = chassisRow.removeFromLeft(targetChassisW);
@@ -2811,8 +3106,8 @@ void Ddj200ConsoleComponent::resized()
         else
         {
             ui.sideOverview->setVisible(true);
-            auto wfBox = ui.sideOverviewArea.reduced(8, 7);
-            wfBox.removeFromTop(33);
+            auto wfBox = ui.sideOverviewArea.reduced(6, 6);
+            wfBox.removeFromTop(31);
             wfBox.removeFromBottom(23);
             ui.sideOverview->setBounds(wfBox);
         }
@@ -2820,7 +3115,7 @@ void Ddj200ConsoleComponent::resized()
 
     auto inner = chassisBounds.reduced(8, 6);
 
-    const int mixerW = juce::jlimit(280, 396, inner.getWidth() * 32 / 100);
+    const int mixerW = juce::jlimit(300, 424, inner.getWidth() * 32 / 100);
     const int deckW = (inner.getWidth() - mixerW - 12) / 2;
 
     decks[0].deckChassisArea = inner.removeFromLeft(deckW);
@@ -2829,18 +3124,26 @@ void Ddj200ConsoleComponent::resized()
     inner.removeFromLeft(6);
     decks[1].deckChassisArea = inner;
 
-    // Layout de cada Deck (simetría hardware real DDJ-200: Play/Cue a la izq del jog, Tempo a la der)
+    // Layout de cada Deck (unidad física agrupada y grilla CUE 1..8 acotada 2.2:1..2.5:1)
     for (int d = 0; d < 2; ++d)
     {
         auto& ui = decks[static_cast<size_t>(d)];
-        auto dArea = ui.deckChassisArea.reduced(4, 2);
+        auto dArea = ui.deckChassisArea.reduced(6, 4);
 
-        const int padSectionH = juce::jlimit(76, 134, dArea.getHeight() * 34 / 100);
-        auto padBlock = dArea.removeFromBottom(padSectionH);
+        // Grilla inferior compacta con relación ~2.2:1..2.5:1 (nunca estirada a 3.6:1)
+        const int maxPadSecH = juce::jlimit(76, 104, dArea.getHeight() * 31 / 100);
+        auto padBlockFull = dArea.removeFromBottom(maxPadSecH);
+        const int rowsAvailH = juce::jmax(34, padBlockFull.getHeight() - 33);
+        const int padRowH = juce::jlimit(18, 36, (rowsAvailH - 4) / 2);
+        const int colW = juce::jlimit(56, 86, static_cast<int>(std::round(static_cast<float>(padRowH) * 2.38f)));
+        const int padGap = 5;
+        const int padGridW = juce::jmin(padBlockFull.getWidth(), colW * 4 + padGap * 3);
+
+        auto padBlock = padBlockFull.withSizeKeepingCentre(padGridW, padBlockFull.getHeight());
         ui.padArea = padBlock;
 
-        // Barra selectora de modo encima de los pads 2x4
-        auto modeBar = padBlock.removeFromTop(18);
+        ui.padModeHeaderArea = padBlock.removeFromTop(11);
+        auto modeBar = padBlock.removeFromTop(17);
         const int tabW = (modeBar.getWidth() - 9) / 4;
         for (int m = 0; m < 4; ++m)
         {
@@ -2849,48 +3152,58 @@ void Ddj200ConsoleComponent::resized()
         }
         padBlock.removeFromTop(3);
 
-        // Grilla 2x4 Performance Pads
-        const int rowH = (padBlock.getHeight() - 3) / 2;
-        const int colW = (padBlock.getWidth() - 9) / 4;
+        const int actualRowH = (padBlock.getHeight() - 4) / 2;
+        const int actualColW = (padBlock.getWidth() - padGap * 3) / 4;
         for (int r = 0; r < 2; ++r)
         {
-            auto rowArea = padBlock.removeFromTop(rowH);
+            auto rowArea = padBlock.removeFromTop(actualRowH);
             for (int c = 0; c < 4; ++c)
             {
                 const int idx = r * 4 + c;
-                ui.pads[static_cast<size_t>(idx)]->setBounds(rowArea.removeFromLeft(colW));
-                if (c < 3) rowArea.removeFromLeft(3);
+                ui.pads[static_cast<size_t>(idx)]->setBounds(rowArea.removeFromLeft(actualColW));
+                if (c < 3) rowArea.removeFromLeft(padGap);
             }
-            if (r == 0) padBlock.removeFromTop(3);
+            if (r == 0) padBlock.removeFromTop(4);
         }
 
         dArea.removeFromBottom(4);
 
-        // Zona superior del Deck: Transporte izq | Jog central | Tempo der
-        const int leftColW = juce::jlimit(56, 78, dArea.getWidth() * 20 / 100);
-        const int rightColW = juce::jlimit(44, 62, dArea.getWidth() * 15 / 100);
+        const int leftColW = 74;
+        const int rightColW = 62;
+        const int colGap = (dArea.getWidth() >= 380) ? 14 : 8;
+        const int availJogW = juce::jmax(100, dArea.getWidth() - leftColW - rightColW - colGap * 2);
+        const int platterSize = juce::jlimit(110, 340, juce::jmin(dArea.getHeight(), availJogW));
+        const int unitW = juce::jmin(dArea.getWidth(), leftColW + colGap + platterSize + colGap + rightColW);
 
-        auto leftCol = dArea.removeFromLeft(leftColW);
-        auto rightCol = dArea.removeFromRight(rightColW);
-        auto jogBox = dArea.reduced(4, 0);
+        // Unidad superior agrupada y centrada alrededor del disco
+        auto topUnit = dArea.withSizeKeepingCentre(unitW, dArea.getHeight());
+        auto leftCol = topUnit.removeFromLeft(leftColW);
+        topUnit.removeFromLeft(colGap);
+        auto rightCol = topUnit.removeFromRight(rightColW);
+        topUnit.removeFromRight(colGap);
 
-        ui.jog->setBounds(jogBox);
+        ui.jog->setBounds(topUnit.withSizeKeepingCentre(platterSize, platterSize));
 
-        // Columna izquierda: SHIFT + BEAT SYNC arriba, CUE + PLAY abajo
-        ui.shiftBtn->setBounds(leftCol.removeFromTop(18).reduced(6, 0));
-        leftCol.removeFromTop(3);
-        const int syncSize = juce::jlimit(34, 48, leftCol.getHeight() * 24 / 100);
-        ui.beatSyncBtn->setBounds(leftCol.removeFromTop(syncSize));
+        // Columna izquierda continua y pegada al bisel sin hueco entre SYNC y CUE
+        const int syncH = juce::jlimit(25, 29, leftCol.getHeight() / 6);
+        const int playSize = juce::jlimit(36, 52, leftCol.getHeight() * 26 / 100);
+        const int cueSize = juce::jlimit(32, 46, leftCol.getHeight() * 23 / 100);
+        const int stackH = juce::jmin(leftCol.getHeight(), 18 + 4 + syncH + 6 + cueSize + 4 + playSize);
+        auto lc = leftCol.withSizeKeepingCentre(leftColW, stackH);
+        ui.shiftBtn->setBounds(lc.removeFromTop(18).reduced(4, 0));
+        lc.removeFromTop(4);
+        ui.beatSyncBtn->setBounds(lc.removeFromTop(syncH));
+        lc.removeFromTop(6);
+        ui.cueBtn->setBounds(lc.removeFromTop(cueSize));
+        lc.removeFromTop(4);
+        ui.playBtn->setBounds(lc.removeFromTop(playSize));
 
-        const int playSize = juce::jlimit(44, 64, leftCol.getHeight() * 50 / 100);
-        ui.playBtn->setBounds(leftCol.removeFromBottom(playSize));
-        leftCol.removeFromBottom(2);
-        const int cueSize = juce::jlimit(38, 56, leftCol.getHeight());
-        ui.cueBtn->setBounds(leftCol.removeFromBottom(cueSize));
-
-        // Columna derecha: etiqueta TEMPO + slider vertical
-        ui.tempoScaleArea = rightCol.removeFromTop(14);
-        ui.tempoFader->setBounds(rightCol.reduced(2, 2));
+        // Columna derecha pegada al disco: TEMPO + readout 0.0% a la altura del fader
+        const int faderBlockH = juce::jmin(rightCol.getHeight(), juce::jmax(130, platterSize * 86 / 100));
+        auto rc = rightCol.withSizeKeepingCentre(rightColW, faderBlockH);
+        ui.tempoScaleArea = rc.removeFromTop(26);
+        rc.removeFromTop(2);
+        ui.tempoFader->setBounds(rc.reduced(2, 2));
     }
 
     // Layout del Mixer Central (fiel a Pioneer DDJ-200: EQ/CFX arriba,
@@ -2898,7 +3211,7 @@ void Ddj200ConsoleComponent::resized()
     {
         auto m = mixerBounds.reduced(6, 4);
 
-        // Fila superior logos + AI MIX + Bluetooth + MIDI LED + SPLIT MONO
+        // Fila superior logos + CURVA MIX + Bluetooth + MIDI LED + SPLIT MONO
         auto topStatus = m.removeFromTop(18);
         topStatus.removeFromLeft(72); // espacio para "Pioneer DJ"
         topStatus.removeFromRight(54); // espacio para "DDJ-200"
@@ -2907,7 +3220,7 @@ void Ddj200ConsoleComponent::resized()
         midiLedBounds = topStatus.removeFromRight(40);
         btBadgeBounds = topStatus.removeFromRight(16);
         topStatus.removeFromRight(4);
-        aiMixModeBtn.setBounds(topStatus.removeFromRight(46).reduced(0, 1));
+        aiMixModeBtn.setBounds(topStatus.removeFromRight(72).reduced(0, 1));
 
         m.removeFromTop(8);
 
@@ -2919,8 +3232,8 @@ void Ddj200ConsoleComponent::resized()
         m.removeFromTop(6); // espacio limpio para etiquetas "EQ" sobre cada columna
 
         // Distribución de 5 columnas sobre todo el alto del mixer:
-        // [Fader 1 + VU 1] | [EQ1 + CFX1] | [MASTER/PHONES + CUE MASTER + TRANSITION FX + Pills] | [EQ2 + CFX2] | [Fader 2 + VU 2]
-        const int faderColW = juce::jlimit(44, 62, m.getWidth() * 16 / 100);
+        // [Fader 1 + VU 1] | [EQ1 + CFX1] | [MASTER/PHONES + CUE MASTER + FX AUTO + Pills] | [EQ2 + CFX2] | [Fader 2 + VU 2]
+        const int faderColW = juce::jlimit(52, 74, m.getWidth() * 17 / 100);
         auto leftMixer = m.removeFromLeft(faderColW);
         auto rightMixer = m.removeFromRight(faderColW);
         auto midArea = m.reduced(3, 0);
@@ -2941,7 +3254,7 @@ void Ddj200ConsoleComponent::resized()
         channelFaders[1]->setBounds(rightMixer.reduced(1, 0));
 
         // Subcolumnas interiores: EQ Canal 1 | Centro | EQ Canal 2
-        const int eqColW = juce::jlimit(40, 56, midArea.getWidth() * 23 / 100);
+        const int eqColW = juce::jlimit(50, 62, midArea.getWidth() * 23 / 100);
         auto eq1 = midArea.removeFromLeft(eqColW);
         auto eq2 = midArea.removeFromRight(eqColW);
         auto centerMixer = midArea.reduced(3, 0);
@@ -2968,26 +3281,24 @@ void Ddj200ConsoleComponent::resized()
             eqSepBadges[static_cast<size_t>(ch)].toFront(false);
         }
 
-        // Columna central superior: MASTER y PHONES más grandes que los EQ
+        // Columna central superior: MASTER y PHONES más grandes que los EQ, con aire entre MAX y MIN
         const int masterPhonesH = juce::jmin(knobH + 18, juce::jlimit(50, 74, centerMixer.getHeight() * 30 / 100));
         auto mpRow = centerMixer.removeFromTop(masterPhonesH);
-        const int mpW = (mpRow.getWidth() - 4) / 2;
+        const int mpGap = juce::jlimit(10, 18, mpRow.getWidth() / 10);
+        const int mpW = (mpRow.getWidth() - mpGap) / 2;
         if (masterVolKnob)
             masterVolKnob->setBounds(mpRow.removeFromLeft(mpW));
-        mpRow.removeFromLeft(4);
+        mpRow.removeFromLeft(mpGap);
         if (phonesVolKnob)
             phonesVolKnob->setBounds(mpRow);
 
-        centerMixer.removeFromTop(11); // espacio limpio para etiqueta "CUE"
+        centerMixer.removeFromTop(16); // espacio limpio para etiqueta "CUE" encima de MASTER
 
-        // Debajo en columna central: modo AI MIX vs CUE MASTER + TRANSITION FX ON + pills
+        // Debajo en columna central: modo CURVA MIX compacto (alto exacto al contenido, sin hueco negro)
         if (aiMixMode)
         {
-            const int aiTop = mpRow.getBottom() + 4;
-            const juce::Rectangle<int> aiBounds(eq1.getX(), aiTop,
-                                                std::max(60, eq2.getRight() - eq1.getX()),
-                                                std::max(60, eq1.getBottom() - aiTop));
-            aiMixPanel.setBounds(aiBounds.reduced(2, 2));
+            const int panelH = juce::jmin(centerMixer.getHeight(), 184);
+            aiMixPanel.setBounds(centerMixer.removeFromTop(panelH).reduced(1, 0));
         }
         else
         {
@@ -3008,6 +3319,34 @@ void Ddj200ConsoleComponent::resized()
             transitionFxBtn->setBounds(centerMixer.withSizeKeepingCentre(fxW, fxH));
         }
     }
+}
+
+void Ddj200ConsoleComponent::applyUiScale()
+{
+    const float titleFs = juce::jlimit(13.0f, 17.5f, UiScale::px(14.0f));
+    const float artistFs = juce::jlimit(11.0f, 14.5f, UiScale::px(11.5f));
+    const float tabFs = juce::jlimit(14.0f, 19.0f, UiScale::px(15.5f));
+    const float keyFs = juce::jlimit(10.5f, 14.5f, UiScale::px(11.5f));
+    const float btnFs = juce::jlimit(8.5f, 12.0f, UiScale::px(9.2f));
+
+    for (int d = 0; d < 2; ++d)
+    {
+        auto& ui = decks[static_cast<size_t>(d)];
+        ui.titleLabel.setFont(juce::FontOptions(titleFs, juce::Font::bold));
+        ui.artistLabel.setFont(juce::FontOptions(artistFs, juce::Font::plain));
+        ui.bpmLabel.setFont(juce::FontOptions("JetBrains Mono", tabFs, juce::Font::bold));
+        ui.timeLabel.setFont(juce::FontOptions("JetBrains Mono", tabFs, juce::Font::bold));
+        ui.keyBadge.setFont(juce::FontOptions("JetBrains Mono", keyFs, juce::Font::bold));
+        ui.keyLockBtn.setFontSize(btnFs);
+        ui.gridBtn.setFontSize(btnFs);
+        ui.rangeBtn.setFontSize(btnFs);
+        for (auto& m : ui.modeTabs)
+            m.setFontSize(juce::jlimit(8.2f, 11.5f, UiScale::px(9.0f)));
+    }
+    aiMixModeBtn.setFontSize(juce::jlimit(8.0f, 11.0f, UiScale::px(8.5f)));
+    aiHookBtn.setFontSize(juce::jlimit(8.0f, 11.0f, UiScale::px(8.8f)));
+    resized();
+    repaint();
 }
 
 int Ddj200ConsoleComponent::deckAtPoint(juce::Point<int> pt) const

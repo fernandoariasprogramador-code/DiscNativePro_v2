@@ -146,18 +146,18 @@ ChannelStripComponent::ChannelStripComponent(int channelIdx, ChannelStrip& chStr
     cueButton.setText("CUE");
     cueButton.setFontSize(10.5f);
     cueButton.setCornerRadius(4.0f);
-    cueButton.setCustomColours(juce::Colour::fromRGB(24, 26, 34),
-                               juce::Colour::fromRGB(113, 118, 132),
-                               juce::Colour::fromRGB(113, 118, 132),
-                               juce::Colour::fromRGB(38, 43, 56));
+    cueButton.setCustomColours(UiPalette::bgCard,
+                               UiPalette::textSecondary,
+                               UiPalette::textSecondary,
+                               UiPalette::borderStrong);
     cueButton.setClickingTogglesState(true);
     cueButton.onClick = [this]() {
         bool on = cueButton.getToggleState();
         strip.setCue(on);
-        cueButton.setCustomColours(on ? juce::Colour::fromRGB(245, 158, 11) : juce::Colour::fromRGB(24, 26, 34),
-                                   on ? juce::Colours::black : juce::Colour::fromRGB(113, 118, 132),
-                                   on ? juce::Colours::black : juce::Colour::fromRGB(113, 118, 132),
-                                   on ? juce::Colour::fromRGB(251, 191, 36) : juce::Colour::fromRGB(38, 43, 56));
+        cueButton.setCustomColours(on ? juce::Colour::fromRGB(245, 158, 11) : UiPalette::bgCard,
+                                   on ? juce::Colours::black : UiPalette::textSecondary,
+                                   on ? juce::Colours::black : UiPalette::textSecondary,
+                                   on ? juce::Colour::fromRGB(251, 191, 36) : UiPalette::borderStrong);
     };
     addAndMakeVisible(cueButton);
 
@@ -341,10 +341,10 @@ void ChannelStripComponent::timerCallback()
     if (cueButton.getToggleState() != cueOn)
     {
         cueButton.setToggleState(cueOn, juce::dontSendNotification);
-        cueButton.setCustomColours(cueOn ? juce::Colour::fromRGB(245, 158, 11) : juce::Colour::fromRGB(24, 26, 34),
-                                   cueOn ? juce::Colours::black : juce::Colour::fromRGB(113, 118, 132),
-                                   cueOn ? juce::Colours::black : juce::Colour::fromRGB(113, 118, 132),
-                                   cueOn ? juce::Colour::fromRGB(251, 191, 36) : juce::Colour::fromRGB(38, 43, 56));
+        cueButton.setCustomColours(cueOn ? juce::Colour::fromRGB(245, 158, 11) : UiPalette::bgCard,
+                                   cueOn ? juce::Colours::black : UiPalette::textSecondary,
+                                   cueOn ? juce::Colours::black : UiPalette::textSecondary,
+                                   cueOn ? juce::Colour::fromRGB(251, 191, 36) : UiPalette::borderStrong);
     }
 
     // Sincronización visual en tiempo real de faders y perillas (MIDI / Automix / Shortcuts)
@@ -399,9 +399,9 @@ void ChannelStripComponent::timerCallback()
         else if (stage == DeckPlayer::ActiveStemStage::Ready)
         {
             txt = "4S";
-            stemStatusBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
-            stemStatusBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(14, 34, 24));
-            stemStatusBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(34, 197, 94));
+            stemStatusBadge.setColour(juce::Label::textColourId, UiPalette::stemSlateText);
+            stemStatusBadge.setColour(juce::Label::backgroundColourId, UiPalette::stemSlateBg);
+            stemStatusBadge.setColour(juce::Label::outlineColourId, UiPalette::stemSlateBorder);
             stemStatusBadge.setTooltip(LanguageManager::trUtf8(
                 "Estado Stems Spleeter 4S en RAM: 12%..99% (separando), 4S (tema completo en RAM)",
                 "Spleeter 4S RAM stems status: 12%..99% (separating), 4S (full track in RAM)"));

@@ -1,5 +1,7 @@
 #include "DeckComponent.h"
 #include "BpmFormat.h"
+#include "TimeFormat.h"
+#include "UiTypeScale.h"
 #include "LucideIcons.h"
 #include "UiPalette.h"
 #include "YouTubeVideoComponent.h"
@@ -44,42 +46,42 @@ DeckComponent::DeckComponent(int deckNum, DeckPlayer& player, AudioEngine& audio
     coverArtImage = CoverArtGenerator::getCoverForTrack(initialTitle, 256);
     jogWheel.setTrackInfo(initialTitle, initialBpm, accent);
 
-    // Track Title & Artist
+    // Track Title & Artist (WCAG AA >= 4.5:1)
     titleLabel.setText(initialTitle, juce::dontSendNotification);
-    titleLabel.setFont(juce::FontOptions(13.5f, juce::Font::bold));
-    titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.setFont(juce::FontOptions(14.5f, juce::Font::bold));
+    titleLabel.setColour(juce::Label::textColourId, UiPalette::textPrimary);
     titleLabel.addMouseListener(this, false);
     addAndMakeVisible(titleLabel);
 
     artistLabel.setText(initialArtist, juce::dontSendNotification);
-    artistLabel.setFont(juce::FontOptions(11.0f));
-    artistLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
+    artistLabel.setFont(juce::FontOptions(12.0f));
+    artistLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
     artistLabel.addMouseListener(this, false);
     addAndMakeVisible(artistLabel);
 
-    saveYoutubeBtn.setFontSize(9.5f);
+    saveYoutubeBtn.setFontSize(10.5f);
     saveYoutubeBtn.setCornerRadius(3.0f);
     saveYoutubeBtn.onClick = [this]() { saveLoadedYouTubeToDisk(); };
     addChildComponent(saveYoutubeBtn);
 
-    // Right Header Metadata: Time Remaining, Key Badge, BPM
+    // Right Header Metadata: Time Remaining, Key Badge, BPM (tabular 16px)
     timeRemainingLabel.setText("00:00.0", juce::dontSendNotification);
-    timeRemainingLabel.setFont(juce::FontOptions(13.5f, juce::Font::bold));
-    timeRemainingLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    timeRemainingLabel.setFont(juce::FontOptions("JetBrains Mono", 16.0f, juce::Font::bold));
+    timeRemainingLabel.setColour(juce::Label::textColourId, UiPalette::textPrimary);
     timeRemainingLabel.setJustificationType(juce::Justification::centredRight);
     addAndMakeVisible(timeRemainingLabel);
 
     keyBadge.setText("--", juce::dontSendNotification);
-    keyBadge.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    keyBadge.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
-    keyBadge.setColour(juce::Label::backgroundColourId, juce::Colour::fromRGB(142, 149, 165).withAlpha(0.12f));
-    keyBadge.setColour(juce::Label::outlineColourId, juce::Colour::fromRGB(142, 149, 165).withAlpha(0.25f));
+    keyBadge.setFont(juce::FontOptions("JetBrains Mono", 12.0f, juce::Font::bold));
+    keyBadge.setColour(juce::Label::textColourId, UiPalette::textSecondary);
+    keyBadge.setColour(juce::Label::backgroundColourId, UiPalette::bgElevated);
+    keyBadge.setColour(juce::Label::outlineColourId, UiPalette::borderStrong);
     keyBadge.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(keyBadge);
 
     bpmLabel.setText("--", juce::dontSendNotification);
-    bpmLabel.setFont(juce::FontOptions(13.5f, juce::Font::bold));
-    bpmLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    bpmLabel.setFont(juce::FontOptions("JetBrains Mono", 16.0f, juce::Font::bold));
+    bpmLabel.setColour(juce::Label::textColourId, UiPalette::textPrimary);
     bpmLabel.setJustificationType(juce::Justification::centredRight);
     addAndMakeVisible(bpmLabel);
 
@@ -566,6 +568,34 @@ void DeckComponent::applyWaveformRefreshRate(int fps)
     startTimerHz(fps >= 45 ? 60 : 30);
 }
 
+void DeckComponent::applyUiScale()
+{
+    const float titleFs = juce::jlimit(13.5f, 19.0f, UiScale::px(14.5f));
+    const float artistFs = juce::jlimit(11.5f, 15.5f, UiScale::px(12.0f));
+    const float metaFs = juce::jlimit(14.5f, 20.0f, UiScale::px(16.0f));
+    const float keyFs = juce::jlimit(11.0f, 15.0f, UiScale::px(12.0f));
+    const float btnFs = juce::jlimit(10.5f, 14.5f, UiScale::px(11.5f));
+
+    titleLabel.setFont(juce::FontOptions(titleFs, juce::Font::bold));
+    artistLabel.setFont(juce::FontOptions(artistFs));
+    timeRemainingLabel.setFont(juce::FontOptions("JetBrains Mono", metaFs, juce::Font::bold));
+    bpmLabel.setFont(juce::FontOptions("JetBrains Mono", metaFs, juce::Font::bold));
+    keyBadge.setFont(juce::FontOptions("JetBrains Mono", keyFs, juce::Font::bold));
+
+    playButton.setFontSize(btnFs);
+    cueButton.setFontSize(btnFs);
+    syncButton.setFontSize(juce::jlimit(10.0f, 13.5f, UiScale::px(11.0f)));
+    keyLockButton.setFontSize(juce::jlimit(10.0f, 13.5f, UiScale::px(11.0f)));
+    gridButton.setFontSize(juce::jlimit(10.0f, 13.5f, UiScale::px(11.0f)));
+    hotCueRowLabel.setFont(juce::FontOptions(juce::jlimit(10.0f, 13.5f, UiScale::px(11.0f)), juce::Font::bold));
+    hotCueRowLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
+    pitchDeltaLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
+    pitchDeltaLabel.setFont(juce::FontOptions("JetBrains Mono", juce::jlimit(10.5f, 14.0f, UiScale::px(11.5f)), juce::Font::bold));
+    pitchBpmLabel.setFont(juce::FontOptions("JetBrains Mono", juce::jlimit(11.5f, 16.0f, UiScale::px(12.5f)), juce::Font::bold));
+    resized();
+    repaint();
+}
+
 DeckComponent::~DeckComponent()
 {
     LanguageManager::getInstance().removeListener(this);
@@ -779,8 +809,9 @@ bool DeckComponent::loadAudioFileNow(const juce::File& file, LoadOrigin origin)
             trackArtist = splitArtist;
             cleanTitle = splitTitle;
         }
+        const auto displayArtist = TimeFormat::sanitizeDisplayArtist(trackArtist, cleanTitle);
         titleLabel.setText(cleanTitle, juce::dontSendNotification);
-        artistLabel.setText(trackArtist, juce::dontSendNotification);
+        artistLabel.setText(displayArtist, juce::dontSendNotification);
         double bpm = deck.getBpm();
         bpmLabel.setText(formatBpm(bpm), juce::dontSendNotification);
         pitchBpmLabel.setText(formatBpm(bpm), juce::dontSendNotification);
@@ -2090,13 +2121,9 @@ void DeckComponent::updateLabels()
 {
     if (deck.isLoaded() || isVideoMode)
     {
-        double pos = isVideoMode ? videoPositionSeconds : deck.getPosition();
-        double total = isVideoMode ? videoDurationSeconds : deck.getLengthInSeconds();
-        double remaining = std::max(0.0, total - pos);
-
-        char buf[32];
-        formatTime(remaining, buf, sizeof(buf));
-        timeRemainingLabel.setText("-" + juce::String(buf), juce::dontSendNotification);
+        const double pos = isVideoMode ? videoPositionSeconds : deck.getPosition();
+        const double total = isVideoMode ? videoDurationSeconds : deck.getLengthInSeconds();
+        timeRemainingLabel.setText(TimeFormat::formatRemainingMmSsTenths(pos, total), juce::dontSendNotification);
     }
     else
     {
@@ -2109,19 +2136,23 @@ void DeckComponent::updateLabels()
     {
         playButton.setIcon(LucideIcons::IconType::Pause, 13.0f);
         playButton.setText("PAUSE");
-        playButton.setCustomColours(juce::Colour::fromRGB(30, 215, 96),
+        playButton.setBorderWidth(2.0f);
+        playButton.setIndicatorDot(true, UiPalette::bgBase);
+        playButton.setCustomColours(UiPalette::liveGreen,
                                     juce::Colours::black,
                                     juce::Colours::black,
-                                    juce::Colour::fromRGB(38, 230, 108));
+                                    UiPalette::liveGreenBright);
     }
     else
     {
         playButton.setIcon(LucideIcons::IconType::Play, 13.0f);
         playButton.setText("PLAY");
-        playButton.setCustomColours(juce::Colour::fromRGB(24, 27, 35),
-                                    juce::Colours::white,
-                                    juce::Colour::fromRGB(30, 215, 96),
-                                    juce::Colour::fromRGB(38, 43, 56));
+        playButton.setBorderWidth(1.0f);
+        playButton.setIndicatorDot(false);
+        playButton.setCustomColours(UiPalette::bgCard,
+                                    UiPalette::textPrimary,
+                                    UiPalette::liveGreenBright,
+                                    UiPalette::borderStrong);
     }
 
     if (deck.isLooping())
@@ -2375,22 +2406,29 @@ void DeckComponent::resized()
 {
     auto area = getLocalBounds().reduced(8, 6);
 
-    // 1. Header (44px) — ancho completo: el título no se toca nunca.
-    auto headerArea = area.removeFromTop(44);
-    headerArea.removeFromLeft(52);
-    auto rightMeta = headerArea.removeFromRight(186);
-    bpmLabel.setBounds(rightMeta.removeFromRight(46));
-    keyBadge.setBounds(rightMeta.removeFromRight(68).reduced(2, 9));
+    // 1. Header (scaled cleanly, 42-56px)
+    const bool narrowDeck = (getWidth() < 360);
+    const int hdrH = juce::jlimit(40, 54, UiScale::ipx(narrowDeck ? 42 : 44));
+    auto headerArea = area.removeFromTop(hdrH);
+    headerArea.removeFromLeft(50);
+    const int rightMetaW = narrowDeck
+                               ? juce::jlimit(134, 168, UiScale::ipx(146))
+                               : juce::jlimit(168, 220, UiScale::ipx(186));
+    auto rightMeta = headerArea.removeFromRight(rightMetaW);
+    bpmLabel.setBounds(rightMeta.removeFromRight(narrowDeck ? juce::jlimit(42, 56, UiScale::ipx(46))
+                                                            : juce::jlimit(48, 66, UiScale::ipx(54))));
+    keyBadge.setBounds(rightMeta.removeFromRight(narrowDeck ? juce::jlimit(42, 56, UiScale::ipx(46))
+                                                            : juce::jlimit(52, 70, UiScale::ipx(58))).reduced(2, 8));
     timeRemainingLabel.setBounds(rightMeta);
     if (saveYoutubeBtn.isVisible())
         saveYoutubeBtn.setBounds(headerArea.removeFromRight(112).reduced(2, 10));
-    titleLabel.setBounds(headerArea.removeFromTop(22));
+    titleLabel.setBounds(headerArea.removeFromTop(hdrH * 52 / 100));
     artistLabel.setBounds(headerArea);
-    area.removeFromTop(6);
+    area.removeFromTop(4);
 
-    // 2. Overview Waveform (28px) — también a todo el ancho.
-    overviewWaveform.setBounds(area.removeFromTop(28));
-    area.removeFromTop(6);
+    // 2. Overview Waveform (26-28px) — también a todo el ancho.
+    overviewWaveform.setBounds(area.removeFromTop(narrowDeck ? 24 : 28));
+    area.removeFromTop(4);
     if (sectionPanel.isVisible())
     {
         sectionPanel.setBounds(area.removeFromTop(22));
@@ -2399,7 +2437,7 @@ void DeckComponent::resized()
 
     // P62: en ONDA la columna del pitch se reserva recién debajo de la
     // overview: tapa el espacio inferior, nunca el título ni la onda de arriba.
-    const int pitchW = 58;
+    const int pitchW = juce::jlimit(56, 72, UiScale::ipx(58));
     juce::Rectangle<int> pitchFaderArea;
     if (ondaMode)
     {
@@ -2416,12 +2454,29 @@ void DeckComponent::resized()
     }
     auto narrow = [this](int w) { return ondaMode ? juce::jmax(16, static_cast<int>(static_cast<float>(w) * 0.85f)) : w; };
 
-    int hotCueH = 28, hotCueGap = 6;
-    int stemsH = 22, stemsGap = 4;
-    int perfH = 24, perfGap = 6;
-    int transportH = 36, keyGap = 8, keyRowH = 28, keyAir = 8;
+    const bool compactDeck = (getHeight() < 265 || getWidth() < 360);
+    int hotCueH = juce::jlimit(26, 36, UiScale::ipx(compactDeck ? 28 : 30)), hotCueGap = 5;
+    int stemsH = juce::jlimit(22, 30, UiScale::ipx(23)), stemsGap = 4;
+    int perfH = juce::jlimit(24, 34, UiScale::ipx(25)), perfGap = 5;
+    int transportH = juce::jmax(34, UiScale::ipx(36)), keyGap = 6, keyRowH = juce::jmax(26, UiScale::ipx(28)), keyAir = 6;
 
     stemsRowShown = deck.isStemsMasterAvailable() || deck.isStemsMasterActive();
+
+    if (!ondaMode)
+    {
+        const int minJogH = juce::jlimit(96, 124, UiScale::ipx(108));
+        const int wantedControls = hotCueH + hotCueGap
+                                 + (stemsRowShown ? stemsH + stemsGap : 0)
+                                 + perfH + perfGap + transportH;
+        if (area.getHeight() - wantedControls < minJogH)
+        {
+            hotCueGap = stemsGap = perfGap = 3;
+            hotCueH = 26;
+            stemsH = 20;
+            perfH = 24;
+            transportH = juce::jmax(34, transportH - 6);
+        }
+    }
 
     // Garantizar que en Modo Ondas a 1280x720 KEY / BEAT GRID conserve >= 24 px.
     if (ondaMode)

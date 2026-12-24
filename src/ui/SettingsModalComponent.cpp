@@ -1193,6 +1193,29 @@ void SettingsModalComponent::refreshLanguage()
         if (curView > 0)
             viewModeCombo.setSelectedId(curView, juce::dontSendNotification);
     }
+    uiScaleLabel.setText(LanguageManager::trUtf8("Escala Visual (Lectura Fácil):", "Visual Scale (Easy Reading):"), juce::dontSendNotification);
+    {
+        uiScaleCombo.clear(juce::dontSendNotification);
+        uiScaleCombo.addItem("100 %", 1);
+        uiScaleCombo.addItem("115 %", 2);
+        uiScaleCombo.addItem("130 %", 3);
+        const int pct = UiScale::getPercent();
+        uiScaleCombo.setSelectedId(pct == 130 ? 3 : (pct == 115 ? 2 : 1), juce::dontSendNotification);
+    }
+    responsiveProfileLabel.setText(LanguageManager::trUtf8("Perfil Responsivo:", "Responsive Profile:"), juce::dontSendNotification);
+    {
+        responsiveProfileCombo.clear(juce::dontSendNotification);
+        responsiveProfileCombo.addItem(LanguageManager::trUtf8("Automático (según ventana)", "Automatic (by window size)"), 1);
+        responsiveProfileCombo.addItem(LanguageManager::trUtf8("Compacto (Netbook)", "Compact (Netbook)"), 2);
+        responsiveProfileCombo.addItem(LanguageManager::trUtf8("Estándar (Notebook)", "Standard (Notebook)"), 3);
+        responsiveProfileCombo.addItem(LanguageManager::trUtf8("Expandido (PC)", "Expanded (Desktop)"), 4);
+        const auto ov = UiScale::getProfileOverride();
+        int selId = 1;
+        if (ov == ResponsiveProfile::Compact)       selId = 2;
+        else if (ov == ResponsiveProfile::Standard) selId = 3;
+        else if (ov == ResponsiveProfile::Expanded) selId = 4;
+        responsiveProfileCombo.setSelectedId(selId, juce::dontSendNotification);
+    }
     designTitleLabel.setText(LanguageManager::trUtf8("Personalización de Waveforms", "Waveform Personalization"), juce::dontSendNotification);
     designDescLabel.setText(LanguageManager::trUtf8("Elige los colores de Graves, Medios y Agudos. Se aplican en vivo al wave de la bandeja seleccionada y se guardan automáticamente.", "Choose the Low, Mid and High colours. They apply live to the selected deck's waveform and save automatically."), juce::dontSendNotification);
     deckThemeLabel.setText(LanguageManager::trUtf8("Bandeja:", "Deck:"), juce::dontSendNotification);
@@ -2809,6 +2832,54 @@ void SettingsModalComponent::setupDesignTab()
     };
     bodyContent.addChildComponent(viewModeCombo);
 
+    uiScaleLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
+    uiScaleLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
+    bodyContent.addChildComponent(uiScaleLabel);
+
+    uiScaleCombo.addItem("100 %", 1);
+    uiScaleCombo.addItem("115 %", 2);
+    uiScaleCombo.addItem("130 %", 3);
+    {
+        const int pct = UiScale::getPercent();
+        uiScaleCombo.setSelectedId(pct == 130 ? 3 : (pct == 115 ? 2 : 1), juce::dontSendNotification);
+    }
+    uiScaleCombo.onChange = [this]() {
+        const int id = uiScaleCombo.getSelectedId();
+        const int pct = (id == 3) ? 130 : (id == 2 ? 115 : 100);
+        UiScale::setPercent(pct, true);
+        if (onUiScaleChanged)
+            onUiScaleChanged(pct);
+    };
+    bodyContent.addChildComponent(uiScaleCombo);
+
+    responsiveProfileLabel.setFont(juce::FontOptions(UiType::body, juce::Font::plain));
+    responsiveProfileLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
+    bodyContent.addChildComponent(responsiveProfileLabel);
+
+    responsiveProfileCombo.addItem("Automático (según ventana)", 1);
+    responsiveProfileCombo.addItem("Compacto (Netbook)", 2);
+    responsiveProfileCombo.addItem("Estándar (Notebook)", 3);
+    responsiveProfileCombo.addItem("Expandido (PC)", 4);
+    {
+        const auto ov = UiScale::getProfileOverride();
+        int selId = 1;
+        if (ov == ResponsiveProfile::Compact)       selId = 2;
+        else if (ov == ResponsiveProfile::Standard) selId = 3;
+        else if (ov == ResponsiveProfile::Expanded) selId = 4;
+        responsiveProfileCombo.setSelectedId(selId, juce::dontSendNotification);
+    }
+    responsiveProfileCombo.onChange = [this]() {
+        const int id = responsiveProfileCombo.getSelectedId();
+        ResponsiveProfile p = ResponsiveProfile::Auto;
+        if (id == 2)      p = ResponsiveProfile::Compact;
+        else if (id == 3) p = ResponsiveProfile::Standard;
+        else if (id == 4) p = ResponsiveProfile::Expanded;
+        UiScale::setProfileOverride(p, true);
+        if (onResponsiveProfileChanged)
+            onResponsiveProfileChanged(p);
+    };
+    bodyContent.addChildComponent(responsiveProfileCombo);
+
     designTitleLabel.setText(juce::String::fromUTF8("Personalización de Waveforms"), juce::dontSendNotification);
     designTitleLabel.setFont(juce::FontOptions(UiType::heading, juce::Font::bold));
     designTitleLabel.setColour(juce::Label::textColourId, UiPalette::accentBright);
@@ -3638,6 +3709,10 @@ void SettingsModalComponent::updateTabVisibility()
     viewModeSectionLabel.setVisible(isDesign);
     viewModeLabel.setVisible(isDesign);
     viewModeCombo.setVisible(isDesign);
+    uiScaleLabel.setVisible(isDesign);
+    uiScaleCombo.setVisible(isDesign);
+    responsiveProfileLabel.setVisible(isDesign);
+    responsiveProfileCombo.setVisible(isDesign);
     designTitleLabel.setVisible(isDesign);
     designDescLabel.setVisible(isDesign);
     deckThemeLabel.setVisible(isDesign);
@@ -4447,6 +4522,16 @@ void SettingsModalComponent::resized()
         auto vmRow = tArea.removeFromTop(26);
         viewModeLabel.setBounds(vmRow.removeFromLeft(210));
         viewModeCombo.setBounds(vmRow.removeFromLeft(260));
+        tArea.removeFromTop(8);
+
+        auto scaleRow = tArea.removeFromTop(26);
+        uiScaleLabel.setBounds(scaleRow.removeFromLeft(210));
+        uiScaleCombo.setBounds(scaleRow.removeFromLeft(260));
+        tArea.removeFromTop(8);
+
+        auto profRow = tArea.removeFromTop(26);
+        responsiveProfileLabel.setBounds(profRow.removeFromLeft(210));
+        responsiveProfileCombo.setBounds(profRow.removeFromLeft(260));
         tArea.removeFromTop(16);
 
         designTitleLabel.setBounds(tArea.removeFromTop(22));

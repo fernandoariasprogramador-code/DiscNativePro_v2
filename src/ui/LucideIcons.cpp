@@ -607,6 +607,23 @@ juce::Path LucideIcons::getPath(IconType icon)
             p.lineTo(22.0f, 12.0f);
             break;
         }
+
+        case IconType::ArrowLeftRight:
+        {
+            // Flechas bidireccionales ("arrow-left-right" de Lucide) para AutoMix
+            p.startNewSubPath(8.0f, 3.0f);
+            p.lineTo(4.0f, 7.0f);
+            p.lineTo(8.0f, 11.0f);
+            p.startNewSubPath(4.0f, 7.0f);
+            p.lineTo(20.0f, 7.0f);
+
+            p.startNewSubPath(16.0f, 21.0f);
+            p.lineTo(20.0f, 17.0f);
+            p.lineTo(16.0f, 13.0f);
+            p.startNewSubPath(20.0f, 17.0f);
+            p.lineTo(4.0f, 17.0f);
+            break;
+        }
     }
 
     return p;

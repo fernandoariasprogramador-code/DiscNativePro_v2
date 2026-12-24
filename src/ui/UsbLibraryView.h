@@ -39,6 +39,7 @@ public:
     std::function<void(int deckIndex, const juce::File& file)> onLoadTrack;
     std::function<int()> resolveIdleDeck;
     std::function<void(const TrackItem& track)> onAddToAutomix;
+    std::function<bool(const juce::File& file)> isInAutomixQueue;
     std::function<void(const juce::String& folderPath)> onFolderFocusChanged;
 
     void refreshDrives();

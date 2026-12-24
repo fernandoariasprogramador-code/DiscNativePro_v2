@@ -102,8 +102,8 @@ namespace
                                      juce::Colour::fromRGB(100, 108, 125),
                                      juce::Colour::fromRGB(100, 108, 125),
                                      juce::Colour::fromRGB(32, 36, 48));
-                btn.setTooltip(LanguageManager::trUtf8("Carga en un plato o pulsa + AI MIX para bajarlo a caché temporal",
-                                                       "Load to a deck or click + AI MIX to download to temp cache"));
+                btn.setTooltip(LanguageManager::trUtf8("Carga en un plato o pulsa + para bajarlo a caché temporal y añadirlo a AutoMix",
+                                                       "Load to a deck or click + to download to temp cache and add to AutoMix"));
             }
         }
 
@@ -256,7 +256,7 @@ YouTubeLibraryView::YouTubeLibraryView()
     table.getHeader().addColumn("CANAL / ARTISTA", 4, 150, 100, 300);
     table.getHeader().addColumn("FECHA", 8, 105, 80, 140, juce::TableHeaderComponent::notSortable, 5);
     table.getHeader().addColumn(juce::String::fromUTF8("DURACIÓN"), 5, 75, 55, 95);
-    table.getHeader().addColumn(LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"), 6, 98, 88, 118, juce::TableHeaderComponent::notSortable);
+    table.getHeader().addColumn(LanguageManager::trUtf8("COLA", "QUEUE"), 6, 52, 42, 68, juce::TableHeaderComponent::notSortable);
     table.getHeader().addColumn(LanguageManager::trUtf8("DISCO", "DISK"), 7, 120, 96, 150, juce::TableHeaderComponent::notSortable);
     table.getHeader().setColour(juce::TableHeaderComponent::backgroundColourId, juce::Colour::fromRGB(16, 18, 24));
     table.getHeader().setColour(juce::TableHeaderComponent::textColourId, juce::Colour::fromRGB(142, 149, 165));
@@ -381,7 +381,7 @@ void YouTubeLibraryView::refreshLanguage()
     table.getHeader().setColumnName(4, LanguageManager::trUtf8("CANAL / ARTISTA", "CHANNEL / ARTIST"));
     table.getHeader().setColumnName(8, LanguageManager::trUtf8("FECHA", "DATE"));
     table.getHeader().setColumnName(5, LanguageManager::trUtf8("DURACIÓN", "DURATION"));
-    table.getHeader().setColumnName(6, LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"));
+    table.getHeader().setColumnName(6, LanguageManager::trUtf8("COLA", "QUEUE"));
     table.getHeader().setColumnName(7, LanguageManager::trUtf8("DISCO", "DISK"));
 
     updateApiStatus();
@@ -547,8 +547,8 @@ void YouTubeLibraryView::performRadioAiSearch(const juce::String& requestText)
                     safeThis->statusLabel.setText(
                         LanguageManager::trUtf8("Radio IA lista (", "AI Radio ready (")
                             + juce::String(static_cast<int>(safeThis->searchResults.size()))
-                            + LanguageManager::trUtf8(" temas). Doble clic para cargar o '+ AI MIX' para cola.",
-                                                      " tracks). Double-click to load or '+ AI MIX' for queue."),
+                            + LanguageManager::trUtf8(" temas). Doble clic para cargar o '+' para cola AutoMix.",
+                                                      " tracks). Double-click to load or '+' for AutoMix queue."),
                         juce::dontSendNotification);
                 });
             }).detach();
@@ -857,15 +857,20 @@ juce::Component* YouTubeLibraryView::refreshComponentForCell(int rowNumber, int 
 
         const auto now = juce::Time::getMillisecondCounter();
         auto itAdded = recentlyAddedUntilMs.find(videoId);
-        const bool showAdded = (itAdded != recentlyAddedUntilMs.end()
-                                && static_cast<juce::int32>(itAdded->second - now) > 0);
-        if (itAdded != recentlyAddedUntilMs.end() && !showAdded)
+        const bool showRecent = (itAdded != recentlyAddedUntilMs.end()
+                                 && static_cast<juce::int32>(itAdded->second - now) > 0);
+        if (itAdded != recentlyAddedUntilMs.end() && !showRecent)
             recentlyAddedUntilMs.erase(itAdded);
+
+        const juce::File cachedOrSaved = YouTubeAudioDownloader::getInstance().getCachedAudioFile(videoId).existsAsFile()
+            ? YouTubeAudioDownloader::getInstance().getCachedAudioFile(videoId)
+            : YouTubeAudioDownloader::getSavedDownloadsFile(videoId);
+        const bool inQueue = showRecent || (isInAutomixQueue && isInAutomixQueue(videoId, cachedOrSaved));
 
         const bool isPending = (pendingAutomixDownloads.find(videoId) != pendingAutomixDownloads.end());
         const auto state = isPending
             ? AiMixCellButton::VisualState::Downloading
-            : (showAdded ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle);
+            : (inQueue ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle);
 
         comp->configure(videoId, state, [this, rowNumber, comp]() {
             if (rowNumber < 0 || rowNumber >= (int)searchResults.size())

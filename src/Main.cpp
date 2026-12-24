@@ -2,6 +2,7 @@
 #include "ui/MainComponent.h"
 #include "ui/AppFonts.h"
 #include "ui/AppLookAndFeel.h"
+#include "ui/UiTypeScale.h"
 #include "services/StemSeparationService.h"
 #include "services/SpleeterStemEngine.h"
 #include "services/PerfMonitor.h"
@@ -15,6 +16,37 @@
 
 #if JUCE_LINUX
     #include <cstdlib>
+#endif
+
+#if JUCE_WINDOWS
+    #include <windows.h>
+    namespace
+    {
+        void enableWindowsImmersiveDarkTitleBar(juce::ComponentPeer* peer)
+        {
+            if (peer == nullptr)
+                return;
+            HWND hwnd = static_cast<HWND>(peer->getNativeHandle());
+            if (hwnd == nullptr)
+                return;
+            if (HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll"))
+            {
+                using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+                auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(
+                    reinterpret_cast<void*>(::GetProcAddress(dwm, "DwmSetWindowAttribute")));
+                if (fn != nullptr)
+                {
+                    BOOL dark = TRUE;
+                    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 20H1+), fallback 19
+                    constexpr DWORD kDwmwaDarkMode = 20;
+                    constexpr DWORD kDwmwaDarkModeFallback = 19;
+                    if (FAILED(fn(hwnd, kDwmwaDarkMode, &dark, sizeof(dark))))
+                        fn(hwnd, kDwmwaDarkModeFallback, &dark, sizeof(dark));
+                }
+                ::FreeLibrary(dwm);
+            }
+        }
+    }
 #endif
 
 // Fuente única de versión: CMake inyecta DISCNATIVEPRO_VERSION desde APP_VERSION
@@ -48,30 +80,6 @@ namespace
 }
 #endif
 
-namespace
-{
-// P27-bis: el layout pide ~1800 px logicos (2 decks + mixer de 508 + margenes).
-// Si el area util es menor (pantallas pequenas o escalado de Windows alto), se
-// reduce TODA la UI de forma uniforme con la escala global de JUCE: asi no se
-// recorta la bandeja 2 ni los hot cues. En pantallas grandes no hace nada.
-void applyCompactUiScaleIfNeeded()
-{
-    constexpr float designWidth  = 1800.0f;
-    constexpr float designHeight = 860.0f;
-
-    if (auto* disp = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
-    {
-        const auto area = disp->userArea.toFloat();
-        const float scale = juce::jmin (1.0f,
-                                        area.getWidth()  / designWidth,
-                                        area.getHeight() / designHeight);
-
-        if (scale < 0.99f)
-            juce::Desktop::getInstance().setGlobalScaleFactor (juce::jmax (0.6f, scale));
-    }
-}
-} // namespace
-
 class DiscNativeProApplication : public juce::JUCEApplication
 {
 public:
@@ -97,9 +105,14 @@ public:
         AppFonts::initialise();
         juce::LookAndFeel::setDefaultLookAndFeel (&appLookAndFeel);
 
-        // Antes de crear la ventana: si el layout no cabe, escalar la UI.
+        // Antes de crear la ventana: respetar escala UI responsiva sin encoger el factor global de JUCE.
        #if ! (JUCE_IOS || JUCE_ANDROID)
-        applyCompactUiScaleIfNeeded();
+        if (commandLineParameters.contains("--scale-130"))
+            UiScale::setRuntimePreviewPercent(130);
+        else if (commandLineParameters.contains("--scale-115"))
+            UiScale::setRuntimePreviewPercent(115);
+        else if (commandLineParameters.contains("--scale-100"))
+            UiScale::setRuntimePreviewPercent(100);
        #endif
 
         mainWindow.reset(new MainWindow(getApplicationName()));
@@ -295,10 +308,34 @@ public:
             if (path.isEmpty())
                 path = "/tmp/discnativepro_snap.png";
 
-            if (commandLineParameters.contains("--snap-1600"))
+            if (commandLineParameters.contains("--snap-1920"))
+                mainWindow->centreWithSize(1920, 1080);
+            else if (commandLineParameters.contains("--snap-1917"))
+                mainWindow->centreWithSize(1917, 831);
+            else if (commandLineParameters.contains("--snap-1912"))
+                mainWindow->centreWithSize(1912, 864);
+            else if (commandLineParameters.contains("--snap-1600"))
                 mainWindow->centreWithSize(1600, 920);
+            else if (commandLineParameters.contains("--snap-1366"))
+                mainWindow->centreWithSize(1366, 768);
             else if (commandLineParameters.contains("--snap-1280"))
                 mainWindow->centreWithSize(1280, 720);
+            else if (commandLineParameters.contains("--snap-1024"))
+                mainWindow->centreWithSize(1024, 600);
+
+            if (auto* mc = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+            {
+                if (commandLineParameters.contains("--snap-ddj200"))
+                    mc->setSnapshotConsoleMode(TopBarComponent::LayoutMode::Ddj200,
+                                               commandLineParameters.contains("--snap-curvamix"));
+                else if (commandLineParameters.contains("--snap-waves"))
+                    mc->setSnapshotConsoleMode(TopBarComponent::LayoutMode::Waves,
+                                               commandLineParameters.contains("--snap-curvamix"));
+                else if (commandLineParameters.contains("--snap-2decks"))
+                    mc->setSnapshotConsoleMode(TopBarComponent::LayoutMode::TwoDecks,
+                                               commandLineParameters.contains("--snap-curvamix"));
+                mc->applyUiScaleFromSettings();
+            }
 
             if (commandLineParameters.contains("--snap-recommended"))
             {
@@ -318,12 +355,13 @@ public:
 
             if (commandLineParameters.contains("--snap-automix"))
             {
-                juce::Timer::callAfterDelay(250, [this, path]() {
+                const bool openCurvaMix = commandLineParameters.contains("--snap-curvamix");
+                juce::Timer::callAfterDelay(250, [this, path, openCurvaMix]() {
                     if (mainWindow != nullptr)
                     {
                         if (auto* mc = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
                         {
-                            mc->runAutomixVisualSnapshotDiagnostic(juce::File(path), [this]() { quit(); });
+                            mc->runAutomixVisualSnapshotDiagnostic(juce::File(path), [this]() { quit(); }, openCurvaMix);
                             return;
                         }
                     }
@@ -418,7 +456,7 @@ public:
             // ROLL/LoopRollSize en ancho 0. 1120 es el ancho donde toda la fila
             // cabe con holgura para ROLL (umbral calculado: ~1120 clasico,
             // ~1094 ONDA).
-            setResizeLimits(1120, 600, 3840, 2160);
+            setResizeLimits(1024, 560, 3840, 2160);
 
             // P27: el tamaño natural del layout (1360x860) puede exceder el
             // área de trabajo lógica en pantallas chicas o con scaling de
@@ -441,7 +479,17 @@ public:
            #endif
 
             setVisible(true);
+           #if JUCE_WINDOWS
+            enableWindowsImmersiveDarkTitleBar(getPeer());
+           #endif
         }
+
+       #if JUCE_WINDOWS
+        void activeWindowStatusChanged() override
+        {
+            enableWindowsImmersiveDarkTitleBar(getPeer());
+        }
+       #endif
 
         void closeButtonPressed() override
         {

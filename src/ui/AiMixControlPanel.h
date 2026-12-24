@@ -7,8 +7,8 @@
 #include <functional>
 
 /**
- * Panel dedicado AI MIX intercambiable con el área de EQ/CFX/Transition FX del mezclador.
- * Preserva siempre visibles MASTER, PHONES, Crossfader y Faders de Canal 1/2 en el padre.
+ * Panel dedicado CURVA MIX (AutoMix) intercambiable con la columna central del mezclador.
+ * Preserva siempre visibles las perillas de EQ/Stems, MASTER, PHONES, Crossfader y Faders 1/2.
  */
 class AiMixControlPanel : public juce::Component,
                           public LanguageManager::Listener
@@ -30,6 +30,9 @@ public:
     std::function<void()> onMixNowClicked;
 
 private:
+    class MixRangeLookAndFeel;
+    std::unique_ptr<MixRangeLookAndFeel> rangeLookAndFeel;
+
     void refreshLanguage();
     void updateWindowLabel(int minPct, int maxPct);
     void updateDurationButtons(int beats);
@@ -49,9 +52,9 @@ private:
     DjButton durCutBtn { "CORTE" };
 
     juce::Label curveLabel;
-    DjButton curveSmoothBtn { "Smooth" };
+    DjButton curveSmoothBtn { "Suave" };
     DjButton curveClubBtn { "Club" };
-    DjButton curveCutBtn { "Cut" };
+    DjButton curveCutBtn { "Corte" };
 
     DjButton bassLoopBtn { "BASE 4B" };
     DjButton mixNowBtn { "MEZCLAR YA" };

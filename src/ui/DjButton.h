@@ -69,6 +69,23 @@ public:
         repaint();
     }
 
+    void setBorderWidth(float bw)
+    {
+        if (std::abs(borderWidth - bw) < 0.01f)
+            return;
+        borderWidth = bw;
+        repaint();
+    }
+
+    void setIndicatorDot(bool show, juce::Colour col = juce::Colours::white)
+    {
+        if (showIndicatorDot == show && indicatorDotColour == col)
+            return;
+        showIndicatorDot = show;
+        indicatorDotColour = col;
+        repaint();
+    }
+
     // Layout apilado (menus verticales tipo sidebar): icono centrado arriba,
     // etiqueta centrada debajo. Default: icono + texto en linea.
     void setStackedLayout(bool stacked) { stackedLayout = stacked; repaint(); }
@@ -89,12 +106,30 @@ public:
         g.setColour(bg);
         g.fillRoundedRectangle(bounds.reduced(1.0f), cornerRadius);
 
+        if (!bg.isTransparent() && !shouldDrawButtonAsDown)
+        {
+            g.setColour(juce::Colours::white.withAlpha(0.06f));
+            g.drawLine(bounds.getX() + 3.0f, bounds.getY() + 1.4f,
+                       bounds.getRight() - 3.0f, bounds.getY() + 1.4f, 0.9f);
+        }
+
         auto border = borderColour.isTransparent() ? bg.brighter(0.2f) : borderColour;
         if (shouldDrawButtonAsHighlighted)
             border = border.brighter(0.25f);
 
         g.setColour(border);
-        g.drawRoundedRectangle(bounds.reduced(1.0f), cornerRadius, 1.0f);
+        g.drawRoundedRectangle(bounds.reduced(1.0f), cornerRadius, borderWidth);
+
+        if (showIndicatorDot)
+        {
+            const float dotR = 2.8f;
+            const float dotX = bounds.getRight() - 8.5f;
+            const float dotY = bounds.getCentreY();
+            g.setColour(indicatorDotColour.withAlpha(0.32f));
+            g.fillEllipse(dotX - dotR * 1.7f, dotY - dotR * 1.7f, dotR * 3.4f, dotR * 3.4f);
+            g.setColour(indicatorDotColour);
+            g.fillEllipse(dotX - dotR, dotY - dotR, dotR * 2.0f, dotR * 2.0f);
+        }
 
         if (icon.has_value() && buttonText.isNotEmpty())
         {
@@ -138,7 +173,13 @@ public:
             {
                 // Toda la anchura restante: textos largos se recortan con "…"
                 // en el borde del botón en vez de salirse de él.
-                textArea.setWidth(bounds.getRight() - textArea.getX() - 2.0f);
+                textArea.setWidth(bounds.getRight() - textArea.getX() - (showIndicatorDot ? 14.0f : 2.0f));
+            }
+            else if (showIndicatorDot)
+            {
+                startX = juce::jmax(4.0f, (bounds.getWidth() - 12.0f - totalWidth) * 0.5f);
+                iconArea.setX(startX);
+                textArea.setX(startX + iconSize + gap);
             }
             g.setColour(textColour);
             g.setFont(font);
@@ -151,9 +192,10 @@ public:
         }
         else
         {
+            auto textBounds = showIndicatorDot ? bounds.withTrimmedRight(11.0f) : bounds;
             g.setColour(textColour);
             g.setFont(juce::FontOptions(fontSize, juce::Font::bold));
-            g.drawText(buttonText, bounds, juce::Justification::centred, false);
+            g.drawText(buttonText, textBounds, juce::Justification::centred, false);
         }
     }
 
@@ -163,6 +205,9 @@ private:
     float iconSize { 15.0f };
     float cornerRadius { 3.0f };
     float fontSize { 11.5f };
+    float borderWidth { 1.0f };
+    bool showIndicatorDot { false };
+    juce::Colour indicatorDotColour { juce::Colours::white };
     bool stackedLayout { false };
     bool alignLeft { false };
 

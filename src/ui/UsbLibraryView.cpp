@@ -227,7 +227,7 @@ UsbLibraryView::UsbLibraryView(juce::AudioFormatManager& fm)
     hdr.addColumn("BPM", 4, 55, 45, 75);
     hdr.addColumn("Key", 5, 50, 40, 65);
     hdr.addColumn(LanguageManager::trUtf8("Duración", "Time"), 6, 65, 50, 80);
-    hdr.addColumn(LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"), 7, 92, 82, 110, juce::TableHeaderComponent::notSortable);
+    hdr.addColumn(LanguageManager::trUtf8("COLA", "QUEUE"), 7, 48, 40, 64, juce::TableHeaderComponent::notSortable);
     addAndMakeVisible(table);
 
     // 4. Center Empty State Action Button
@@ -341,7 +341,7 @@ void UsbLibraryView::refreshLanguage()
     hdr.setColumnName(2, LanguageManager::trUtf8("Título", "Title"));
     hdr.setColumnName(3, LanguageManager::trUtf8("Artista", "Artist"));
     hdr.setColumnName(6, LanguageManager::trUtf8("Duración", "Time"));
-    hdr.setColumnName(7, LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"));
+    hdr.setColumnName(7, LanguageManager::trUtf8("COLA", "QUEUE"));
 
     filterTracks(searchBox.getText());
     repaint();
@@ -1113,7 +1113,7 @@ void UsbLibraryView::paintCell(juce::Graphics& g, int rowNumber, int columnId, i
 
 juce::Component* UsbLibraryView::refreshComponentForCell(int rowNumber, int columnId, bool /*isRowSelected*/, juce::Component* existingComponentToUpdate)
 {
-    if (columnId == 7) // AUTOMIX IA
+    if (columnId == 7) // COLA
     {
         if (rowNumber < 0 || rowNumber >= (int)filteredUsbTracks.size())
         {
@@ -1132,16 +1132,18 @@ juce::Component* UsbLibraryView::refreshComponentForCell(int rowNumber, int colu
         const juce::String trackKey = track.file.getFullPathName();
         const auto now = juce::Time::getMillisecondCounter();
         auto it = recentlyAddedUntilMs.find(trackKey);
-        const bool showAdded = (it != recentlyAddedUntilMs.end()
-                                && static_cast<juce::int32>(it->second - now) > 0);
-        if (it != recentlyAddedUntilMs.end() && !showAdded)
+        const bool showRecent = (it != recentlyAddedUntilMs.end()
+                                 && static_cast<juce::int32>(it->second - now) > 0);
+        if (it != recentlyAddedUntilMs.end() && !showRecent)
             recentlyAddedUntilMs.erase(it);
+
+        const bool inQueue = showRecent || (isInAutomixQueue && isInAutomixQueue(track.file));
 
         // P88: reasignar el callback con la fila ACTUAL en cada refresh;
         // TableListBox recicla la celda al hacer scroll/ordenar.
         comp->configure(
             trackKey,
-            showAdded ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle,
+            inQueue ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle,
             [this, rowNumber, comp]() {
                 if (rowNumber >= 0 && rowNumber < (int)filteredUsbTracks.size())
                 {

@@ -140,7 +140,48 @@ void FxSlotComponent::paint(juce::Graphics& g)
 
 void FxSlotComponent::resized()
 {
-    auto area = getLocalBounds().reduced(4, 3);
+    // Spacious layout when wide (>= 260 px, e.g. 2-slot main FX bar): single spacious horizontal bar!
+    auto area = getLocalBounds().reduced(6, 4);
+    if (area.getWidth() >= 260 && area.getHeight() < 56)
+    {
+        prevBtn.setVisible(false);
+        nextBtn.setVisible(false);
+
+        const int selectorW = juce::jlimit(94, 136, area.getWidth() * 26 / 100);
+        fxNameBtn.setFontSize(11.5f);
+        fxNameBtn.setBounds(area.removeFromLeft(selectorW).reduced(0, 2));
+        area.removeFromLeft(6);
+
+        onBtn.setFontSize(10.5f);
+        onBtn.setBounds(area.removeFromLeft(36).reduced(0, 2));
+        area.removeFromLeft(4);
+
+        paramBtn.setFontSize(10.5f);
+        paramBtn.setBounds(area.removeFromLeft(44).reduced(0, 2));
+        area.removeFromLeft(4);
+
+        filtBtn.setFontSize(9.5f);
+        filtBtn.setBounds(area.removeFromLeft(38).reduced(0, 2));
+        area.removeFromLeft(6);
+
+        const bool depthVisible = slot.modSource.load() == 0;
+        dryLabel.setBounds(area.removeFromLeft(12));
+        wetLabel.setBounds(area.removeFromRight(12));
+        if (depthVisible)
+        {
+            modDepthSlider.setBounds(area.removeFromRight(64).reduced(1, 0));
+            area.removeFromRight(4);
+        }
+        wetDrySlider.setBounds(area.reduced(2, 0));
+        return;
+    }
+
+    prevBtn.setVisible(true);
+    nextBtn.setVisible(true);
+    fxNameBtn.setFontSize(10.5f);
+    onBtn.setFontSize(9.5f);
+    paramBtn.setFontSize(9.5f);
+    filtBtn.setFontSize(8.5f);
 
     // Top row: Effect selection (21px)
     auto topRow = area.removeFromTop(21);

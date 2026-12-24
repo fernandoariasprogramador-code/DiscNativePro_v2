@@ -3,6 +3,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "DjButton.h"
+#include "UiTypeScale.h"
 #include "LucideIcons.h"
 #include "FolderTreeComponent.h"
 #include "AIMatchView.h"
@@ -68,6 +69,9 @@ public:
     void timerCallback() override;
     void languageChanged() override;
     void refreshLanguage();
+    void applyUiScale();
+    void setResponsiveProfile(ResponsiveProfile profile);
+    void setSnapshotDemoData(const std::vector<TrackItem>& demoTracks, int demoQueueCount);
 
     // TableListBoxModel overrides
     int getNumRows() override;
@@ -130,6 +134,8 @@ public:
     void reorderAutomixQueue(int fromIndex, int toIndex);
     void handleAutomixDropTracks(const juce::String& description);
     const std::vector<TrackItem>& getAutomixQueue() const { return automixQueue; }
+    bool isFileInAutomixQueue(const juce::File& file) const;
+    bool isVideoInAutomixQueue(const juce::String& videoId) const;
     void setQueueMessage(const juce::String& message);
     void setSmartBusy(bool busy);
     bool isSmartBusy() const { return smartBusy || automixGateBusy; }
@@ -340,8 +346,30 @@ private:
     int automixDragStartWidth { 0 };
     int automixDragStartX { 0 };
     void toggleAutomixPanel();
+    void toggleFolderPanel();
     void saveAutomixPanelSetting();
     void placeAutomixEdge(const juce::Rectangle<int>& contentArea);
+
+    ResponsiveProfile activeProfile { ResponsiveProfile::Expanded };
+    bool hasAppliedProfile { false };
+    bool folderPanelHidden { false };
+    DjButton folderToggleBtn;
+    EaseOutFloat folderAnim;
+    EaseOutFloat automixAnim;
+
+    class DrawerAnimTimer : public juce::Timer
+    {
+    public:
+        explicit DrawerAnimTimer(std::function<void()> cb) : callback(std::move(cb)) {}
+        void timerCallback() override { if (callback) callback(); }
+    private:
+        std::function<void()> callback;
+    };
+    std::unique_ptr<DrawerAnimTimer> drawerAnimTimer;
+    void startDrawerAnimIfNeeded();
+    int effectiveFolderTargetW() const;
+    int effectiveAutomixTargetW() const;
+    void fitColumnsToAvailableWidth();
 
     class AutomixPrepThread;
     std::unique_ptr<AutomixPrepThread> automixPrepThread;

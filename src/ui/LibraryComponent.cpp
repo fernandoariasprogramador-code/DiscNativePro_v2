@@ -2,6 +2,7 @@
 #include "AiMixCellButton.h"
 #include "DjLookAndFeel.h"
 #include "BpmFormat.h"
+#include "TimeFormat.h"
 #include "DeckComponent.h"
 #include "YouTubeLibraryView.h"
 #include "UsbLibraryView.h"
@@ -152,15 +153,7 @@ namespace
 
     juce::String formatDuration(double seconds)
     {
-        if (seconds <= 0.0)
-            return "--:--";
-        int totalSecs = static_cast<int>(std::round(seconds));
-        int hours = totalSecs / 3600;
-        int mins = (totalSecs % 3600) / 60;
-        int secs = totalSecs % 60;
-        if (hours > 0)
-            return juce::String::formatted("%d:%02d:%02d", hours, mins, secs);
-        return juce::String::formatted("%02d:%02d", mins, secs);
+        return TimeFormat::formatLibraryDuration(seconds);
     }
 }
 
@@ -513,25 +506,26 @@ public:
             g.setColour(bg);
             g.fillRoundedRectangle(itemRect.toFloat(), 3.0f);
 
-            // Highlight playing or next track
+            // Highlight playing (ON AIR = green) or next track (NEXT = violet)
             if (playing)
             {
-                g.setColour(UiPalette::accent.withAlpha(0.18f));
-                g.fillRoundedRectangle(itemRect.toFloat(), 3.0f);
-                g.setColour(UiPalette::accent.withAlpha(0.6f));
-                g.drawRoundedRectangle(itemRect.toFloat().reduced(0.5f), 3.0f, 1.2f);
+                g.setColour(UiPalette::liveGreenBg.withAlpha(0.85f));
+                g.fillRoundedRectangle(itemRect.toFloat(), 4.0f);
+                g.setColour(UiPalette::liveGreen);
+                g.drawRoundedRectangle(itemRect.toFloat().reduced(0.5f), 4.0f, 1.5f);
             }
             else if (next)
             {
-                g.setColour(UiPalette::accent.withAlpha(0.08f));
-                g.fillRoundedRectangle(itemRect.toFloat(), 3.0f);
-                g.setColour(UiPalette::accent.withAlpha(0.35f));
-                g.drawRoundedRectangle(itemRect.toFloat().reduced(0.5f), 3.0f, 1.0f);
+                g.setColour(UiPalette::hwActiveBg);
+                g.fillRoundedRectangle(itemRect.toFloat(), 4.0f);
+                g.setColour(UiPalette::hwActiveBorder);
+                g.drawRoundedRectangle(itemRect.toFloat().reduced(0.5f), 4.0f, 1.3f);
             }
 
             // Track number
-            g.setColour(playing ? UiPalette::accentBright : juce::Colour::fromRGB(100, 108, 125));
-            g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+            g.setColour(playing ? UiPalette::liveGreenBright
+                                : (next ? UiPalette::hwActiveLed : UiPalette::textMuted));
+            g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
             auto numArea = itemRect;
             g.drawText(juce::String(rowIndex + 1), numArea.removeFromLeft(20).reduced(2, 0), juce::Justification::centred, false);
 
@@ -541,41 +535,52 @@ public:
                 numArea.removeFromRight(20);
 
             // BPM badge or status tag
-            auto badgeArea = numArea.removeFromRight(36).reduced(1, 6);
+            auto badgeArea = numArea.removeFromRight(42).reduced(1, 5);
             if (playing)
             {
-                g.setColour(UiPalette::accent.withAlpha(0.2f));
+                g.setColour(UiPalette::liveGreen.withAlpha(0.24f));
                 g.fillRoundedRectangle(badgeArea.toFloat(), 3.0f);
-                g.setColour(juce::Colour::fromRGB(147, 197, 253));
-                g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+                g.setColour(UiPalette::liveGreen);
+                g.drawRoundedRectangle(badgeArea.toFloat(), 3.0f, 1.0f);
+                g.setColour(UiPalette::liveGreenBright);
+                g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
                 g.drawText("ON AIR", badgeArea, juce::Justification::centred, false);
             }
             else if (next)
             {
-                g.setColour(UiPalette::accent.withAlpha(0.12f));
+                g.setColour(UiPalette::hwKeyBg);
                 g.fillRoundedRectangle(badgeArea.toFloat(), 3.0f);
-                g.setColour(UiPalette::accentBright);
-                g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+                g.setColour(UiPalette::hwActiveBorder);
+                g.drawRoundedRectangle(badgeArea.toFloat(), 3.0f, 1.0f);
+                g.setColour(UiPalette::hwActiveLed);
+                g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
                 g.drawText("NEXT", badgeArea, juce::Justification::centred, false);
             }
             else
             {
-                g.setColour(UiPalette::accent.withAlpha(0.1f));
+                g.setColour(UiPalette::bgElevated);
                 g.fillRoundedRectangle(badgeArea.toFloat(), 3.0f);
-                g.setColour(UiPalette::accentBright);
-                g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+                g.setColour(UiPalette::textSecondary);
+                g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
                 g.drawText(formatBpm(track.bpm), badgeArea, juce::Justification::centred, false);
             }
 
-            // Title + Artist
+            // Title + Artist (hide "Artista Local" / "Local Artist")
+            const auto displayArtist = TimeFormat::sanitizeDisplayArtist(track.artist, track.title);
             auto textArea = numArea.reduced(4, 1);
-            g.setColour(playing ? juce::Colour::fromRGB(224, 242, 254) : juce::Colours::white);
-            g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-            g.drawText(track.title, textArea.removeFromTop(14), juce::Justification::centredLeft, true);
-
-            g.setColour(juce::Colour::fromRGB(142, 149, 165));
-            g.setFont(juce::FontOptions(9.0f));
-            g.drawText(track.artist, textArea, juce::Justification::centredLeft, true);
+            g.setColour(UiPalette::textPrimary);
+            g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+            if (displayArtist.isEmpty())
+            {
+                g.drawText(track.title, textArea, juce::Justification::centredLeft, true);
+            }
+            else
+            {
+                g.drawText(track.title, textArea.removeFromTop(15), juce::Justification::centredLeft, true);
+                g.setColour(UiPalette::textSecondary);
+                g.setFont(juce::FontOptions(9.5f));
+                g.drawText(displayArtist, textArea, juce::Justification::centredLeft, true);
+            }
         }
 
         void resized() override
@@ -608,20 +613,42 @@ public:
         void updateRows(LibraryComponent& libOwner)
         {
             rows.clear();
-            int idx = 0;
-            for (const auto& item : libOwner.automixQueue)
+            const int total = static_cast<int>(libOwner.automixQueue.size());
+            if (total <= 0)
             {
-                bool isPlaying = (libOwner.automixRunning && idx == libOwner.automixPlayingIndex);
-                bool isNext = (libOwner.automixRunning && !isPlaying && (
-                    (libOwner.automixNextIndex >= 0)
-                        ? (idx == libOwner.automixNextIndex)
-                        : ((libOwner.automixPlayingIndex == -1 && idx == 0)
-                           || (libOwner.automixPlayingIndex >= 0 && idx == libOwner.automixPlayingIndex + 1))
-                ));
+                resized();
+                repaint();
+                return;
+            }
+
+            const int playIdx = libOwner.automixRunning ? libOwner.automixPlayingIndex : -1;
+            const int nextIdx = libOwner.automixRunning
+                ? ((libOwner.automixNextIndex >= 0)
+                       ? libOwner.automixNextIndex
+                       : ((playIdx == -1) ? 0 : ((playIdx + 1 < total) ? playIdx + 1 : -1)))
+                : -1;
+
+            // Pin ON AIR first and NEXT second at the very top of the visible list
+            std::vector<int> orderedIndices;
+            orderedIndices.reserve(static_cast<size_t>(total));
+            if (playIdx >= 0 && playIdx < total)
+                orderedIndices.push_back(playIdx);
+            if (nextIdx >= 0 && nextIdx < total && nextIdx != playIdx)
+                orderedIndices.push_back(nextIdx);
+            for (int i = 0; i < total; ++i)
+            {
+                if (i != playIdx && i != nextIdx)
+                    orderedIndices.push_back(i);
+            }
+
+            for (int idx : orderedIndices)
+            {
+                const auto& item = libOwner.automixQueue[static_cast<size_t>(idx)];
+                const bool isPlaying = (libOwner.automixRunning && idx == playIdx);
+                const bool isNext = (libOwner.automixRunning && !isPlaying && idx == nextIdx);
                 auto r = std::make_unique<RowItem>(libOwner, idx, item, isPlaying, isNext);
                 addAndMakeVisible(*r);
                 rows.push_back(std::move(r));
-                ++idx;
             }
             resized();
             repaint();
@@ -629,7 +656,7 @@ public:
 
         int calculateTotalHeight() const
         {
-            return (int)rows.size() * 34;
+            return (int)rows.size() * 34 + 4;
         }
 
         void setInsertLine(int index)
@@ -645,8 +672,8 @@ public:
         {
             if (insertLineIndex >= 0 && insertLineIndex <= (int)rows.size())
             {
-                float y = (float)(insertLineIndex * 34);
-                g.setColour(UiPalette::accentBright);
+                float y = 2.0f + (float)(insertLineIndex * 34);
+                g.setColour(UiPalette::aiVioletBright);
                 g.drawLine(4.0f, y, (float)getWidth() - 4.0f, y, 2.0f);
                 g.fillEllipse(2.0f, y - 3.0f, 6.0f, 6.0f);
             }
@@ -654,7 +681,7 @@ public:
 
         void resized() override
         {
-            int y = 0;
+            int y = 2;
             int w = getWidth();
             for (auto& row : rows)
             {
@@ -686,18 +713,22 @@ public:
         {
             contentComp.updateRows(owner);
             int totalH = contentComp.calculateTotalHeight();
-            contentComp.setSize(std::max(10, viewport.getWidth() - 6), totalH);
+            const int sbW = viewport.getScrollBarThickness();
+            contentComp.setSize(std::max(10, viewport.getWidth() - sbW - 2), totalH);
+            if (owner.automixRunning)
+                viewport.setViewPosition(0, 0);
         }
         repaint();
     }
 
     void resized() override
     {
-        viewport.setBounds(getLocalBounds().reduced(2));
+        viewport.setBounds(getLocalBounds().reduced(3, 2));
         if (!owner.automixQueue.empty())
         {
             int totalH = contentComp.calculateTotalHeight();
-            contentComp.setSize(std::max(10, viewport.getWidth() - 6), totalH);
+            const int sbW = viewport.getScrollBarThickness();
+            contentComp.setSize(std::max(10, viewport.getWidth() - sbW - 2), totalH);
         }
     }
 
@@ -1697,6 +1728,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     usbView->onAddToAutomix = [this](const TrackItem& track) {
         addToAutomixQueue({ track });
     };
+    usbView->isInAutomixQueue = [this](const juce::File& file) {
+        return isFileInAutomixQueue(file);
+    };
     usbView->onFolderFocusChanged = [this](const juce::String& /*folderPath*/) {
         restoreFolders.clear();
         if (isFolderSyncing && folderScanner != nullptr)
@@ -1725,6 +1759,9 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     youtubeView->onAddTracksToAutomix = [this](const std::vector<TrackItem>& ytLocalItems) {
         if (!ytLocalItems.empty())
             addToAutomixQueue(ytLocalItems);
+    };
+    youtubeView->isInAutomixQueue = [this](const juce::String& videoId, const juce::File& file) {
+        return isVideoInAutomixQueue(videoId) || (file.existsAsFile() && isFileInAutomixQueue(file));
     };
     addChildComponent(*youtubeView);
 
@@ -1861,6 +1898,7 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         if (newWidth != folderTreeWidth)
         {
             folderTreeWidth = newWidth;
+            folderAnim.snap(static_cast<float>(effectiveFolderTargetW()));
             resized();
         }
     };
@@ -1868,6 +1906,16 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         saveTreeWidthSetting();
     };
     addAndMakeVisible(treeEdgeGrip);
+
+    folderToggleBtn.setCornerRadius(3.0f);
+    folderToggleBtn.setCustomColours(UiPalette::bgCard,
+                                     UiPalette::textSecondary,
+                                     UiPalette::textPrimary,
+                                     UiPalette::borderStrong);
+    folderToggleBtn.onClick = [this]() { toggleFolderPanel(); };
+    folderToggleBtn.setTooltip(LanguageManager::trUtf8("Oculta o muestra el panel Mis Archivos",
+                                                       "Hide or show the My Files panel"));
+    addAndMakeVisible(folderToggleBtn);
 
     refreshPlaylists();
     folderTree.onTracksDroppedIntoPlaylist = [this](const juce::String& playlistId, const juce::StringArray& paths) {
@@ -1961,16 +2009,17 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     table.getHeader().addColumn(juce::String::fromUTF8("VALORACIÓN"), 9, 104, 84, 160, sortableFlags);
     // F8: columna ordenable que agrupa por firma de estructura (F0).
     table.getHeader().addColumn(juce::String::fromUTF8("ESTRUCTURA"), 11, 92, 70, 140, sortableFlags);
-    table.getHeader().addColumn(LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"), 10, 92, 68, 120, fixedFlags);
+    table.getHeader().addColumn(LanguageManager::trUtf8("COLA", "QUEUE"), 10, 48, 40, 64, fixedFlags);
     table.getHeader().setColour(juce::TableHeaderComponent::backgroundColourId, juce::Colour::fromRGB(16, 18, 24));
     table.getHeader().setColour(juce::TableHeaderComponent::textColourId, juce::Colour::fromRGB(142, 149, 165));
 
     table.getHeader().addMouseListener(this, false);
     table.getHeader().addListener(this);
+    table.getViewport()->setScrollBarsShown(true, false);
     suppressLayoutSave = true;
     restoreColumnLayout();
     suppressLayoutSave = false;
-    table.setRowHeight(34);
+    table.setRowHeight(juce::jmax(28, UiScale::ipx(34)));
     table.setMultipleSelectionEnabled(true);
     addAndMakeVisible(table);
 
@@ -1985,27 +2034,28 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     downloadsEmptyOverlay->setVisible(false);
     addChildComponent(*downloadsEmptyOverlay);
 
-    // 4. Right Automix Panel
-    automixHeader.setIcon(LucideIcons::IconType::Sparkles, 14.0f);
-    automixHeader.setText("Automix");
-    automixHeader.setTooltip(LanguageManager::trUtf8("Panel de Automix: mezcla automática de la cola", "Automix panel: automatic queue mixing"));
+    // 4. Right Automix Panel (misma línea estética hardware que decks y Mis Archivos)
+    automixHeader.setIcon(LucideIcons::IconType::ArrowLeftRight, 13.0f);
+    automixHeader.setText("AutoMix");
+    automixHeader.setAlignLeft(true);
+    automixHeader.setTooltip(LanguageManager::trUtf8("Panel de AutoMix: mezcla automática de la cola", "AutoMix panel: automatic queue mixing"));
     automixHeader.setFontSize(12.5f);
     automixHeader.setInterceptsMouseClicks(false, false);
     automixHeader.setCustomColours(juce::Colours::transparentBlack,
-                                   UiPalette::accentBright,
-                                   UiPalette::accentBright,
+                                   UiPalette::hwKeyText,
+                                   UiPalette::hwActiveLed,
                                    juce::Colours::transparentBlack);
     addAndMakeVisible(automixHeader);
 
-    startAutomixBtn.setIcon(LucideIcons::IconType::Sparkles, 12.0f);
-    startAutomixBtn.setText("Comenzar Automix");
-    startAutomixBtn.setTooltip(LanguageManager::trUtf8("Inicia o detiene la mezcla automática de la cola", "Start or stop automatic queue mixing"));
-    startAutomixBtn.setFontSize(11.0f);
-    startAutomixBtn.setCornerRadius(3.0f);
-    startAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
-                                     juce::Colour::fromRGB(142, 149, 165),
-                                     juce::Colour::fromRGB(142, 149, 165),
-                                     juce::Colour::fromRGB(38, 43, 56));
+    startAutomixBtn.setIcon(LucideIcons::IconType::ArrowLeftRight, 11.5f);
+    startAutomixBtn.setText(LanguageManager::trUtf8("Iniciar", "Start"));
+    startAutomixBtn.setTooltip(LanguageManager::trUtf8("Iniciar AutoMix", "Start AutoMix"));
+    startAutomixBtn.setFontSize(10.5f);
+    startAutomixBtn.setCornerRadius(3.5f);
+    startAutomixBtn.setCustomColours(UiPalette::hwKeyBg,
+                                     UiPalette::hwKeyText,
+                                     UiPalette::hwActiveLed,
+                                     UiPalette::hwKeyBorder);
     startAutomixBtn.onClick = [this]() {
         if (automixRunning)
         {
@@ -2026,13 +2076,13 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     };
     addAndMakeVisible(startAutomixBtn);
 
-    smartAutomixBtn.setIcon(LucideIcons::IconType::Zap, 12.0f);
-    smartAutomixBtn.setFontSize(11.0f);
-    smartAutomixBtn.setCornerRadius(3.0f);
-    smartAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
-                                     juce::Colour::fromRGB(142, 149, 165),
-                                     juce::Colour::fromRGB(142, 149, 165),
-                                     juce::Colour::fromRGB(38, 43, 56));
+    smartAutomixBtn.setIcon(LucideIcons::IconType::Sparkles, 11.0f);
+    smartAutomixBtn.setFontSize(10.5f);
+    smartAutomixBtn.setCornerRadius(3.5f);
+    smartAutomixBtn.setCustomColours(UiPalette::hwKeyBg,
+                                     UiPalette::hwKeyText,
+                                     UiPalette::hwActiveLed,
+                                     UiPalette::hwKeyBorder);
     smartAutomixBtn.onClick = [this]() {
         if (smartBusy || automixGateBusy || automixRunning)
             return;
@@ -2042,15 +2092,15 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
             startAutomixFromActiveFolder(true);
     };
     addAndMakeVisible(smartAutomixBtn);
-    smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordena la cola con IA y mezcla automáticamente", "AI-orders the queue and mixes automatically"));
+    smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordenar cola con IA", "AI-order the queue"));
 
-    recommendedAutomixBtn.setIcon(LucideIcons::IconType::ListMusic, 12.0f);
-    recommendedAutomixBtn.setFontSize(11.0f);
-    recommendedAutomixBtn.setCornerRadius(3.0f);
-    recommendedAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 26, 36),
-                                           UiPalette::accentBright,
-                                           UiPalette::accentBright,
-                                           UiPalette::accentDim);
+    recommendedAutomixBtn.setIcon(LucideIcons::IconType::Sparkles, 11.0f);
+    recommendedAutomixBtn.setFontSize(10.5f);
+    recommendedAutomixBtn.setCornerRadius(3.5f);
+    recommendedAutomixBtn.setCustomColours(UiPalette::hwKeyBg,
+                                           UiPalette::hwKeyText,
+                                           UiPalette::hwActiveLed,
+                                           UiPalette::hwKeyBorder);
     recommendedAutomixBtn.onClick = [this]() {
         if (onRecommendedAutomix)
             onRecommendedAutomix();
@@ -2104,6 +2154,7 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
             if (!automixPanelHidden)
             {
                 automixPanelHidden = true;
+                automixAnim.snap(0.0f);
                 updateAutomixPanelWidgets();
                 resized();
             }
@@ -2118,6 +2169,7 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
         if (newWidth != automixPanelWidth)
         {
             automixPanelWidth = newWidth;
+            automixAnim.snap(static_cast<float>(effectiveAutomixTargetW()));
             resized();
         }
     };
@@ -2127,14 +2179,18 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
     addAndMakeVisible(automixEdgeGrip);
 
     automixToggleBtn.setCornerRadius(3.0f);
-    automixToggleBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
-                                      juce::Colour::fromRGB(142, 149, 165),
-                                      juce::Colour::fromRGB(142, 149, 165),
-                                      juce::Colour::fromRGB(38, 43, 56));
+    automixToggleBtn.setCustomColours(UiPalette::bgCard,
+                                      UiPalette::textSecondary,
+                                      UiPalette::textPrimary,
+                                      UiPalette::borderStrong);
     automixToggleBtn.onClick = [this]() { toggleAutomixPanel(); };
-    automixToggleBtn.setTooltip(LanguageManager::trUtf8("Oculta o muestra el panel Automix",
-                                                        "Hide or show the Automix panel"));
+    automixToggleBtn.setTooltip(LanguageManager::trUtf8("Oculta o muestra el panel AutoMix",
+                                                        "Hide or show the AutoMix panel"));
     addAndMakeVisible(automixToggleBtn);
+
+    folderAnim.snap(static_cast<float>(effectiveFolderTargetW()));
+    automixAnim.snap(static_cast<float>(effectiveAutomixTargetW()));
+    updateAutomixPanelWidgets();
 
     setWantsKeyboardFocus(true);
 
@@ -2265,7 +2321,7 @@ void LibraryComponent::restoreColumnLayout()
     // pertenencia de ids, no por orden.
     static constexpr int limits[11][2] = {
         { 28, 55 }, { 28, 45 }, { 100, 900 }, { 80, 600 }, { 70, 500 },
-        { 50, 130 }, { 48, 120 }, { 55, 130 }, { 84, 160 }, { 68, 120 },
+        { 50, 130 }, { 48, 120 }, { 55, 130 }, { 84, 160 }, { 40, 120 },
         { 70, 140 }
     };
 
@@ -2537,34 +2593,54 @@ void LibraryComponent::refreshLanguage()
     table.getHeader().setColumnName(5, LanguageManager::trUtf8("ÁLBUM", "ALBUM"));
     table.getHeader().setColumnName(6, LanguageManager::trUtf8("DURACIÓN", "DURATION"));
     table.getHeader().setColumnName(9, LanguageManager::trUtf8("VALORACIÓN", "RATING"));
-    table.getHeader().setColumnName(10, LanguageManager::trUtf8("AUTOMIX IA", "AI MIX"));
+    table.getHeader().setColumnName(10, LanguageManager::trUtf8("COLA", "QUEUE"));
     table.getHeader().setColumnName(11, LanguageManager::trUtf8("ESTRUCTURA", "STRUCTURE"));
 
     addBtn.setText(LanguageManager::trUtf8("Añadir", "Add"));
     columnsBtn.setText(LanguageManager::trUtf8("COLUMNAS", "COLUMNS"));
     analyzeFolderBtn.setText(LanguageManager::trUtf8("Analizar", "Analyze"));
-    searchBox.setTextToShowWhenEmpty(LanguageManager::trUtf8("Explora Mis Archivos...", "Browse My Files..."), juce::Colour::fromRGB(100, 108, 125));
+    searchBox.setTextToShowWhenEmpty(LanguageManager::trUtf8("Explora Mis Archivos...", "Browse My Files..."), UiPalette::textMuted);
 
     if (automixRunning)
-        startAutomixBtn.setText(LanguageManager::trUtf8("Detener Automix", "Stop Automix"));
+    {
+        startAutomixBtn.setText(LanguageManager::trUtf8("Parar", "Stop"));
+        startAutomixBtn.setTooltip(LanguageManager::trUtf8("Detener AutoMix activo", "Stop active AutoMix"));
+    }
     else
-        startAutomixBtn.setText(LanguageManager::trUtf8("Comenzar Automix", "Start Automix"));
+    {
+        startAutomixBtn.setText(LanguageManager::trUtf8("Iniciar", "Start"));
+        startAutomixBtn.setTooltip(LanguageManager::trUtf8("Iniciar AutoMix", "Start AutoMix"));
+    }
 
-    smartAutomixBtn.setText(smartBusy ? LanguageManager::trUtf8("Consultando IA…", "Asking AI…")
-                                      : LanguageManager::trUtf8("AutoMix IA", "Smart AutoMix"));
-    recommendedAutomixBtn.setText(LanguageManager::trUtf8("Recomendados", "Recommended"));
+    smartAutomixBtn.setText(smartBusy ? LanguageManager::trUtf8("IA…", "AI…")
+                                      : LanguageManager::trUtf8("Ordenar", "Order"));
+    smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordenar cola con IA", "AI-order the queue"));
+    recommendedAutomixBtn.setText(LanguageManager::trUtf8("Rec.", "Rec."));
     recommendedAutomixBtn.setTooltip(LanguageManager::trUtf8(
-        "Sugiere hasta 10 temas compatibles ya cacheados en tus discos",
-        "Suggests up to 10 compatible tracks already cached on your disks"));
+        "Ver pistas recomendadas compatibles cacheadas en tus discos",
+        "View compatible recommended tracks cached on your disks"));
 
     if (automixGateBusy)
         queueTitle.setText(LanguageManager::trUtf8("Analizando pistas (", "Analyzing tracks (")
                                + juce::String(automixGateDone) + " / " + juce::String(automixGateTotal) + ")...",
                            juce::dontSendNotification);
+    else if (automixRunning)
+        queueTitle.setText(automixQueue.empty()
+                               ? LanguageManager::trUtf8("AutoMix activo · agrega pistas", "AutoMix active · add tracks")
+                               : (LanguageManager::trUtf8("AutoMix activo · ", "AutoMix active · ")
+                                  + juce::String((int)automixQueue.size())
+                                  + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                                            (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue")),
+                           juce::dontSendNotification);
     else if (automixQueue.empty())
-        queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"), juce::dontSendNotification);
+        queueTitle.setText(LanguageManager::trUtf8("AutoMix en espera · agrega pistas", "AutoMix idle · add tracks"),
+                           juce::dontSendNotification);
     else
-        queueTitle.setText(LanguageManager::trUtf8("COLA · ", "QUEUE · ") + juce::String((int)automixQueue.size()) + LanguageManager::trUtf8(" pistas", " tracks"), juce::dontSendNotification);
+        queueTitle.setText(LanguageManager::trUtf8("AutoMix en espera · ", "AutoMix idle · ")
+                               + juce::String((int)automixQueue.size())
+                               + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                                         (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue"),
+                           juce::dontSendNotification);
 
     automixCancelGateBtn.setText(LanguageManager::trUtf8("Cancelar", "Cancel"));
     automixCancelGateBtn.setTooltip(LanguageManager::trUtf8("Cancela el análisis previo de Automix", "Cancel Automix pre-analysis"));
@@ -3284,11 +3360,16 @@ int LibraryComponent::getNumRows()
     return static_cast<int>(filteredTracks.size());
 }
 
-void LibraryComponent::paintRowBackground(juce::Graphics& g, int rowNumber, int width, int /*height*/, bool rowIsSelected)
+void LibraryComponent::paintRowBackground(juce::Graphics& g, int rowNumber, int width, int height, bool rowIsSelected)
 {
     if (rowIsSelected)
     {
-        g.fillAll(juce::Colour::fromRGB(45, 50, 65));
+        // Doble codificación visual: fondo elevado + barra lateral + borde 2px
+        g.fillAll(UiPalette::bgElevated);
+        g.setColour(UiPalette::deck1Bright);
+        g.fillRect(0, 0, 4, height);
+        g.setColour(UiPalette::deck1Bright.withAlpha(0.70f));
+        g.drawRect(0, 0, width, height, 2);
     }
     else if (rowNumber == 0 || rowNumber == 1)
     {
@@ -3297,22 +3378,22 @@ void LibraryComponent::paintRowBackground(juce::Graphics& g, int rowNumber, int 
     }
     else if (rowNumber % 2 == 1)
     {
-        g.fillAll(juce::Colour::fromRGB(15, 17, 23));
+        g.fillAll(UiPalette::bgPanel);
     }
     else
     {
-        g.fillAll(juce::Colour::fromRGB(12, 13, 18));
+        g.fillAll(UiPalette::bgBase);
     }
 
     // P17: línea de inserción durante el drag de reordenación en playlists
     if (isPlaylistView() && rowNumber == playlistDropRow)
     {
-        g.setColour(UiPalette::accentBright);
+        g.setColour(UiPalette::aiVioletBright);
         g.fillRect(0, 0, width, 2);
     }
 }
 
-void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool /*rowIsSelected*/)
+void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool rowIsSelected)
 {
     PERF_SCOPE(PerfMetricId::LibraryTablePaint);
     if (rowNumber < 0 || rowNumber >= (int)filteredTracks.size())
@@ -3321,7 +3402,7 @@ void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId,
     const auto& track = filteredTracks[static_cast<size_t>(rowNumber)];
     auto cellBounds = juce::Rectangle<int>(0, 0, width, height).reduced(4, 2);
 
-    g.setFont(juce::FontOptions(11.5f));
+    g.setFont(juce::FontOptions(UiScale::px(12.0f)));
 
     switch (columnId)
     {
@@ -3329,7 +3410,7 @@ void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId,
         {
             if (rowNumber == 0 || rowNumber == 1)
             {
-                auto iconCol = (rowNumber == 0) ? UiPalette::accentBright : UiPalette::accentBright;
+                auto iconCol = (rowNumber == 0) ? UiPalette::deck1Bright : UiPalette::deck2Bright;
                 g.setColour(iconCol);
 
                 float cx = cellBounds.toFloat().getCentreX();
@@ -3355,8 +3436,8 @@ void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId,
             }
             else
             {
-                g.setColour(juce::Colour::fromRGB(142, 149, 165));
-                g.setFont(juce::FontOptions(11.0f));
+                g.setColour(UiPalette::textSecondary);
+                g.setFont(juce::FontOptions(UiScale::px(11.5f)));
                 g.drawText(juce::String(rowNumber + 1), cellBounds, juce::Justification::centred, false);
             }
             break;
@@ -3371,39 +3452,42 @@ void LibraryComponent::paintCell(juce::Graphics& g, int rowNumber, int columnId,
             p.addRoundedRectangle(thumb.toFloat(), 3.0f);
             juce::Graphics::ScopedSaveState state(g);
             g.reduceClipRegion(p);
+            g.setOpacity(1.0f);
             g.drawImage(cover, thumb.toFloat(), juce::RectanglePlacement::fillDestination);
-            g.setColour(juce::Colour::fromRGB(45, 52, 68));
+            g.setColour(UiPalette::borderStrong);
             g.drawRoundedRectangle(thumb.toFloat(), 3.0f, 1.0f);
             break;
         }
 
         case 3: // Título
         {
-            g.setColour(juce::Colours::white);
-            g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+            g.setColour(UiPalette::textPrimary);
+            g.setFont(juce::FontOptions(UiScale::px(14.0f), juce::Font::bold));
             g.drawText(track.title, cellBounds, juce::Justification::centredLeft, true);
             break;
         }
 
         case 4: // Artista
-            g.setColour(juce::Colour::fromRGB(142, 149, 165));
-            g.drawText(track.artist, cellBounds, juce::Justification::centredLeft, true);
+            g.setColour(rowIsSelected ? UiPalette::textPrimary : UiPalette::textSecondary);
+            g.setFont(juce::FontOptions(UiScale::px(12.0f)));
+            g.drawText(TimeFormat::sanitizeDisplayArtist(track.artist, track.title), cellBounds, juce::Justification::centredLeft, true);
             break;
 
         case 5: // Álbum
-            g.setColour(juce::Colour::fromRGB(142, 149, 165));
+            g.setColour(UiPalette::textSecondary);
+            g.setFont(juce::FontOptions(UiScale::px(12.0f)));
             g.drawText(track.album, cellBounds, juce::Justification::centredLeft, true);
             break;
 
         case 6: // Duración
-            g.setColour(juce::Colour::fromRGB(142, 149, 165));
-            g.setFont(juce::FontOptions(11.5f));
+            g.setColour(UiPalette::textSecondary);
+            g.setFont(juce::FontOptions(UiScale::px(12.5f)));
             g.drawText(formatDuration(track.duration), cellBounds, juce::Justification::centred, false);
             break;
 
         case 7: // BPM
-            g.setColour(juce::Colours::white);
-            g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
+            g.setColour(UiPalette::textPrimary);
+            g.setFont(juce::FontOptions(UiScale::px(15.0f), juce::Font::bold));
             g.drawText(formatBpm(track.bpm), cellBounds, juce::Justification::centred, false);
             break;
 
@@ -3507,7 +3591,7 @@ juce::Component* LibraryComponent::refreshComponentForCell(int rowNumber, int co
         return comp;
     }
 
-    if (columnId == 10) // Column 10: AUTOMIX IA
+    if (columnId == 10) // Column 10: COLA
     {
         if (rowNumber < 0 || rowNumber >= (int)filteredTracks.size())
         {
@@ -3526,15 +3610,17 @@ juce::Component* LibraryComponent::refreshComponentForCell(int rowNumber, int co
         const juce::String trackKey = track.file.getFullPathName();
         const auto now = juce::Time::getMillisecondCounter();
         auto it = recentlyAddedAutomixUntilMs.find(trackKey);
-        const bool showAdded = (it != recentlyAddedAutomixUntilMs.end()
-                                && static_cast<juce::int32>(it->second - now) > 0);
-        if (it != recentlyAddedAutomixUntilMs.end() && !showAdded)
+        const bool showRecent = (it != recentlyAddedAutomixUntilMs.end()
+                                 && static_cast<juce::int32>(it->second - now) > 0);
+        if (it != recentlyAddedAutomixUntilMs.end() && !showRecent)
             recentlyAddedAutomixUntilMs.erase(it);
+
+        const bool inQueue = showRecent || isFileInAutomixQueue(track.file);
 
         // P88: reasignar siempre el callback con la fila ACTUAL (celdas recicladas).
         comp->configure(
             trackKey,
-            showAdded ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle,
+            inQueue ? AiMixCellButton::VisualState::Added : AiMixCellButton::VisualState::Idle,
             [this, rowNumber, comp]() {
                 if (rowNumber >= 0 && rowNumber < (int)filteredTracks.size())
                 {
@@ -3644,7 +3730,7 @@ void LibraryComponent::showTrackContextMenu(int rowNumber)
               LanguageManager::trUtf8("Cargar en Bandeja 2", "Load on Deck 2"),
               true, false);
     m.addItem(idAddAutomix,
-              LanguageManager::trUtf8("Añadir a Automix IA", "Add to Automix IA"),
+              LanguageManager::trUtf8("Añadir a AutoMix", "Add to AutoMix"),
               true, false);
     m.addSeparator();
     // P45 (Notion #21): edición de BPM/beat grid estilo Virtual DJ — aplica
@@ -3868,39 +3954,65 @@ void LibraryComponent::paint(juce::Graphics& g)
     auto bounds = getLocalBounds().toFloat();
 
     // Dark Library base background #0c0d12
-    g.fillAll(juce::Colour::fromRGB(12, 13, 18));
+    g.fillAll(UiPalette::bgBase);
 
     // Top border separating Decks/Mixer from Library
-    g.setColour(juce::Colour::fromRGB(28, 32, 42));
+    g.setColour(UiPalette::borderSubtle);
     g.drawHorizontalLine(0, 0.0f, bounds.getWidth());
 
     // Panel vertical dividers
     g.drawVerticalLine(42, 0.0f, bounds.getHeight());  // after icon rail
 
-    if (currentMode == LibraryMode::Local)
-        g.drawVerticalLine(42 + folderTreeWidth, 0.0f, bounds.getHeight()); // after "Mis Archivos" sidebar (P83: sigue al ancho arrastrable)
+    const int curFolderW = juce::roundToInt(folderAnim.value);
+    if (currentMode == LibraryMode::Local && curFolderW > 2)
+        g.drawVerticalLine(42 + curFolderW, 0.0f, bounds.getHeight());
 
-    // P92: divisoria del panel Automix sigue su ancho real (no se dibuja oculto) en Local, USB y YouTube.
-    if (automixPanelVisible() && !automixPanelHidden)
-        g.drawVerticalLine(getWidth() - automixPanelWidth, 0.0f, bounds.getHeight()); // before Automix panel
+    const int curAutomixW = juce::roundToInt(automixAnim.value);
+    if (automixPanelVisible() && curAutomixW > 2)
+    {
+        const auto ax = static_cast<float>(getWidth() - curAutomixW);
+        const auto panelCard = juce::Rectangle<float>(ax + 2.0f, 3.0f,
+                                                      static_cast<float>(curAutomixW) - 5.0f,
+                                                      bounds.getHeight() - 6.0f);
+        g.setColour(UiPalette::hwCardBg);
+        g.fillRoundedRectangle(panelCard, 5.0f);
+        g.setColour(UiPalette::hwCardBorder);
+        g.drawRoundedRectangle(panelCard, 5.0f, 1.0f);
+        g.setColour(automixRunning ? UiPalette::hwActiveBorder.withAlpha(0.75f)
+                                   : UiPalette::hwKeyBorder.withAlpha(0.85f));
+        g.fillRoundedRectangle(panelCard.getX() + 6.0f, panelCard.getY() + 1.0f,
+                               panelCard.getWidth() - 12.0f, 2.0f, 1.0f);
+        g.setColour(UiPalette::borderSubtle);
+        g.drawVerticalLine(getWidth() - curAutomixW, 0.0f, bounds.getHeight());
+    }
 }
 
-// P91: layout compartido del panel Automix (usado por Local y USB).
+// P91: layout compartido del panel Automix (cabecera izquierda alineada con Mis Archivos y 1 fila de 3 botones).
 void LibraryComponent::layoutAutomixPanel(juce::Rectangle<int> panelArea)
 {
-    const bool compact = (panelArea.getHeight() < 190);
-    auto automixArea = panelArea.reduced(8, compact ? 5 : 8);
-    automixHeader.setBounds(automixArea.removeFromTop(compact ? 18 : 22));
-    automixArea.removeFromTop(compact ? 2 : 4);
-    const int btnH = compact ? 22 : 25;
-    const int gap = compact ? 3 : 5;
-    startAutomixBtn.setBounds(automixArea.removeFromTop(btnH).reduced(2, 0));
-    automixArea.removeFromTop(gap);
-    smartAutomixBtn.setBounds(automixArea.removeFromTop(btnH).reduced(2, 0));
-    automixArea.removeFromTop(gap);
-    recommendedAutomixBtn.setBounds(automixArea.removeFromTop(btnH).reduced(2, 0));
-    automixArea.removeFromTop(compact ? 4 : 6);
-    auto queueRow = automixArea.removeFromTop(18);
+    if (panelArea.getWidth() < 40)
+        return;
+    auto automixArea = panelArea.reduced(8, 6);
+    const int hdrH = (activeProfile == ResponsiveProfile::Compact)
+                         ? juce::jmax(34, UiScale::ipx(34))
+                         : juce::jmax(28, UiScale::ipx(30));
+    automixHeader.setBounds(automixArea.removeFromTop(hdrH));
+    automixArea.removeFromTop(4);
+
+    // 3 botones en UNA sola fila compacta (28-30 px): [Iniciar] · [Ordenar] · [Rec.]
+    const int minBtn = (activeProfile == ResponsiveProfile::Compact) ? 34 : 28;
+    const int btnH = juce::jmax(minBtn, UiScale::ipx(28));
+    auto btnRow = automixArea.removeFromTop(btnH);
+    const int btnGap = 4;
+    const int thirdW = std::max(10, (btnRow.getWidth() - btnGap * 2) / 3);
+    startAutomixBtn.setBounds(btnRow.removeFromLeft(thirdW));
+    btnRow.removeFromLeft(btnGap);
+    smartAutomixBtn.setBounds(btnRow.removeFromLeft(thirdW));
+    btnRow.removeFromLeft(btnGap);
+    recommendedAutomixBtn.setBounds(btnRow);
+
+    automixArea.removeFromTop(4);
+    auto queueRow = automixArea.removeFromTop(UiScale::ipx(16));
     if (automixCancelGateBtn.isVisible())
     {
         queueTitle.setBounds(queueRow.removeFromLeft(queueRow.getWidth() - 62));
@@ -3915,7 +4027,7 @@ void LibraryComponent::layoutAutomixPanel(juce::Rectangle<int> panelArea)
     {
         queueTitle.setBounds(queueRow);
     }
-    automixArea.removeFromTop(6);
+    automixArea.removeFromTop(5);
     automixDropArea = automixArea.toFloat();
     if (automixQueueView != nullptr)
         automixQueueView->setBounds(automixArea);
@@ -3944,6 +4056,12 @@ void LibraryComponent::updateAutomixPanelWidgets()
     if (automixQueueView != nullptr)
         automixQueueView->setVisible(show);
 
+    const bool showFolder = (currentMode == LibraryMode::Local) && !folderPanelHidden;
+    folderTree.setVisible(showFolder || folderAnim.value > 2.0f);
+    folderToggleBtn.setVisible(currentMode == LibraryMode::Local);
+    folderToggleBtn.setIcon(folderPanelHidden ? LucideIcons::IconType::ChevronRight
+                                              : LucideIcons::IconType::ChevronLeft, 12.0f);
+
     automixToggleBtn.setVisible(automixPanelVisible());
     automixToggleBtn.setIcon(automixPanelHidden ? LucideIcons::IconType::ChevronLeft
                                                 : LucideIcons::IconType::ChevronRight, 12.0f);
@@ -3953,12 +4071,157 @@ void LibraryComponent::updateAutomixPanelWidgets()
     repaint();
 }
 
+int LibraryComponent::effectiveFolderTargetW() const
+{
+    if (currentMode != LibraryMode::Local || folderPanelHidden)
+        return 0;
+    if (activeProfile == ResponsiveProfile::Compact)
+        return 184;
+    if (activeProfile == ResponsiveProfile::Standard)
+        return (folderTreeWidth == 216) ? 180 : juce::jlimit(165, 200, folderTreeWidth);
+    return folderTreeWidth;
+}
+
+int LibraryComponent::effectiveAutomixTargetW() const
+{
+    if (!automixPanelVisible() || automixPanelHidden)
+        return 0;
+    if (activeProfile == ResponsiveProfile::Compact)
+        return 236;
+    if (activeProfile == ResponsiveProfile::Standard)
+        return (automixPanelWidth == 250) ? 270 : juce::jlimit(230, 290, automixPanelWidth);
+    return automixPanelWidth;
+}
+
+void LibraryComponent::startDrawerAnimIfNeeded()
+{
+    if (drawerAnimTimer == nullptr)
+    {
+        juce::Component::SafePointer<LibraryComponent> safeThis(this);
+        drawerAnimTimer = std::make_unique<DrawerAnimTimer>([safeThis]() {
+            if (safeThis == nullptr)
+                return;
+            const bool stepF = safeThis->folderAnim.step();
+            const bool stepA = safeThis->automixAnim.step();
+            safeThis->resized();
+            safeThis->repaint();
+            if (!stepF && !stepA && !safeThis->folderAnim.animating && !safeThis->automixAnim.animating)
+            {
+                safeThis->updateAutomixPanelWidgets();
+                safeThis->drawerAnimTimer->stopTimer();
+            }
+        });
+    }
+    if (!drawerAnimTimer->isTimerRunning())
+        drawerAnimTimer->startTimerHz(60);
+}
+
+void LibraryComponent::setSnapshotDemoData(const std::vector<TrackItem>& demoTracks, int demoQueueCount)
+{
+    allTracks = demoTracks;
+    filteredTracks = demoTracks;
+    automixQueue.clear();
+    const int qMax = juce::jmin(demoQueueCount, static_cast<int>(demoTracks.size()));
+    for (int i = 0; i < qMax; ++i)
+    {
+        auto item = demoTracks[static_cast<size_t>(i)];
+        item.queueEntryId = nextAutomixQueueEntryId++;
+        automixQueue.push_back(std::move(item));
+    }
+    automixRunning = !automixQueue.empty();
+    automixPlayingIndex = automixQueue.empty() ? -1 : 0;
+    automixNextIndex = (automixQueue.size() >= 2) ? 1 : -1;
+    updateSyncStatus(static_cast<int>(filteredTracks.size()), false);
+    refreshLanguage();
+    updateAutomixPanelWidgets();
+    table.updateContent();
+    table.repaint();
+    if (automixQueueView != nullptr)
+        automixQueueView->updateContent();
+}
+
+void LibraryComponent::applyUiScale()
+{
+    tableHeaderTitle.setFont(juce::FontOptions(UiScale::px(13.0f), juce::Font::bold));
+    addBtn.setFontSize(UiScale::px(11.5f));
+    columnsBtn.setFontSize(UiScale::px(11.5f));
+    analyzeFolderBtn.setFontSize(UiScale::px(11.5f));
+    automixHeader.setFontSize(UiScale::px(13.0f));
+    startAutomixBtn.setFontSize(UiScale::px(11.5f));
+    smartAutomixBtn.setFontSize(UiScale::px(11.0f));
+    recommendedAutomixBtn.setFontSize(UiScale::px(11.0f));
+    queueTitle.setFont(juce::FontOptions(UiScale::px(10.5f), juce::Font::bold));
+    table.setRowHeight(juce::jmax(28, UiScale::ipx(34)));
+    table.setHeaderHeight(juce::jmax(24, UiScale::ipx(26)));
+    resized();
+    table.repaint();
+    repaint();
+}
+
+void LibraryComponent::setResponsiveProfile(ResponsiveProfile profile)
+{
+    const bool changed = (!hasAppliedProfile || profile != activeProfile);
+    activeProfile = profile;
+    if (changed)
+    {
+        if (profile == ResponsiveProfile::Compact)
+        {
+            // En netbook ambos cajones arrancan colapsados (solo 1 abierto a la vez al abrir)
+            folderPanelHidden = true;
+            automixPanelHidden = true;
+        }
+        else if (hasAppliedProfile)
+        {
+            // Al volver a notebook/PC restaurar paneles visibles según preferencia
+            folderPanelHidden = false;
+            automixPanelHidden = readAutomixPanelHiddenSetting();
+        }
+    }
+
+    const float targetF = static_cast<float>(effectiveFolderTargetW());
+    const float targetA = static_cast<float>(effectiveAutomixTargetW());
+    if (!hasAppliedProfile)
+    {
+        folderAnim.snap(targetF);
+        automixAnim.snap(targetA);
+        hasAppliedProfile = true;
+    }
+    else
+    {
+        folderAnim.animateTo(targetF, 165);
+        automixAnim.animateTo(targetA, 165);
+        startDrawerAnimIfNeeded();
+    }
+
+    updateAutomixPanelWidgets();
+    resized();
+}
+
+void LibraryComponent::toggleFolderPanel()
+{
+    folderPanelHidden = !folderPanelHidden;
+    if (activeProfile == ResponsiveProfile::Compact && !folderPanelHidden && !automixPanelHidden)
+    {
+        automixPanelHidden = true;
+        automixAnim.animateTo(0.0f, 165);
+    }
+    folderAnim.animateTo(static_cast<float>(effectiveFolderTargetW()), 165);
+    updateAutomixPanelWidgets();
+    startDrawerAnimIfNeeded();
+}
+
 // P92: oculta o muestra el panel Automix con la pestaña.
 void LibraryComponent::toggleAutomixPanel()
 {
     automixPanelHidden = !automixPanelHidden;
+    if (activeProfile == ResponsiveProfile::Compact && !automixPanelHidden && !folderPanelHidden)
+    {
+        folderPanelHidden = true;
+        folderAnim.animateTo(0.0f, 165);
+    }
+    automixAnim.animateTo(static_cast<float>(effectiveAutomixTargetW()), 165);
     updateAutomixPanelWidgets();
-    resized();
+    startDrawerAnimIfNeeded();
     saveAutomixPanelSetting();
 }
 
@@ -3967,17 +4230,136 @@ void LibraryComponent::saveAutomixPanelSetting()
     writeAutomixPanelSetting(automixPanelWidth, automixPanelHidden);
 }
 
-// P92: grip y pestaña en el borde izquierdo del panel Automix. `contentArea` es
-// el área restante tras quitar el panel: su borde derecho es el borde del panel
-// (con el panel oculto, el borde derecho del componente).
-void LibraryComponent::placeAutomixEdge(const juce::Rectangle<int>& contentArea)
+// P92: grip y pestaña en el borde izquierdo del panel Automix. La pestaña
+// vive dentro del carril separador de 16 px para nunca tapar el scrollbar de la tabla.
+void LibraryComponent::placeAutomixEdge(const juce::Rectangle<int>& gutterAndTableArea)
 {
     if (!automixPanelVisible())
         return;
 
-    const int edgeX = contentArea.getRight();
-    automixEdgeGrip.setBounds(edgeX - 2, contentArea.getY(), 5, contentArea.getHeight());
-    automixToggleBtn.setBounds(edgeX - 8, contentArea.getCentreY() - 24, 16, 48);
+    const int edgeX = gutterAndTableArea.getRight();
+    automixEdgeGrip.setBounds(edgeX - 2, gutterAndTableArea.getY(), 5, gutterAndTableArea.getHeight());
+    automixToggleBtn.setBounds(edgeX - 15, gutterAndTableArea.getCentreY() - 24, 14, 48);
+    automixToggleBtn.toFront(false);
+}
+
+void LibraryComponent::fitColumnsToAvailableWidth()
+{
+    auto& header = table.getHeader();
+    if (table.getWidth() < 120)
+        return;
+
+    const int sbW = (table.getViewport() != nullptr) ? table.getViewport()->getScrollBarThickness() : 8;
+    const int availW = juce::jmax(180, table.getWidth() - sbW - 2);
+
+    struct ColSpec { int id; int minW; int baseW; int maxW; bool flexible; };
+    const ColSpec specs[11] = {
+        {  1, UiScale::ipx(28),  UiScale::ipx(34),  80,  false }, // #
+        {  2, UiScale::ipx(30),  UiScale::ipx(34),  64,  false }, // Cover
+        {  3, UiScale::ipx(120), UiScale::ipx(210), 900, true  }, // Título
+        {  4, UiScale::ipx(90),  UiScale::ipx(145), 600, true  }, // Artista
+        {  5, UiScale::ipx(80),  UiScale::ipx(120), 500, true  }, // Álbum
+        {  6, UiScale::ipx(56),  UiScale::ipx(68),  130, false }, // Duración
+        {  7, UiScale::ipx(54),  UiScale::ipx(64),  120, false }, // BPM
+        {  8, UiScale::ipx(62),  UiScale::ipx(76),  130, false }, // Key
+        {  9, UiScale::ipx(86),  UiScale::ipx(96),  160, false }, // Valoración
+        { 11, UiScale::ipx(72),  UiScale::ipx(88),  140, false }, // Estructura
+        { 10, UiScale::ipx(44),  UiScale::ipx(52),  72,  false }, // Cola
+    };
+
+    bool vis[12] = {};
+    for (int id = 1; id <= 11; ++id)
+        vis[id] = true;
+
+    if (activeProfile == ResponsiveProfile::Compact)
+    {
+        vis[1] = false;
+        vis[2] = false;
+        vis[5] = false;
+        vis[6] = false;
+        vis[9] = false;
+        vis[11] = false;
+    }
+    else if (activeProfile == ResponsiveProfile::Standard)
+    {
+        vis[5] = false; // Álbum
+        vis[9] = false; // Valoración
+    }
+
+    auto calcMinSum = [&]() {
+        int sum = 0;
+        for (const auto& sp : specs)
+            if (vis[sp.id])
+                sum += sp.baseW;
+        return sum;
+    };
+
+    // Prioridad dinámica descendente al recortar:
+    // Valoración (9) -> Álbum (5) -> Estructura (11) -> Cover (2) -> # (1) -> Duración (6) -> Artista (4)
+    const int dropOrder[] = { 9, 5, 11, 2, 1, 6, 4 };
+    for (int dropId : dropOrder)
+    {
+        if (calcMinSum() <= availW)
+            break;
+        vis[dropId] = false;
+    }
+
+    // Si aún supera levemente, usar minW antes de aplicar
+    int widths[12] = {};
+    int totalW = 0;
+    for (const auto& sp : specs)
+    {
+        if (!vis[sp.id])
+            continue;
+        widths[sp.id] = sp.baseW;
+        totalW += widths[sp.id];
+    }
+
+    if (totalW > availW)
+    {
+        int over = totalW - availW;
+        for (const auto& sp : specs)
+        {
+            if (!vis[sp.id] || over <= 0)
+                continue;
+            const int reducible = juce::jmax(0, widths[sp.id] - sp.minW);
+            const int take = juce::jmin(over, reducible);
+            widths[sp.id] -= take;
+            over -= take;
+        }
+    }
+    else if (totalW < availW)
+    {
+        int extra = availW - totalW;
+        if (vis[3] && vis[4] && vis[5])
+        {
+            const int add3 = extra * 50 / 100;
+            const int add4 = extra * 30 / 100;
+            const int add5 = extra - add3 - add4;
+            widths[3] += add3;
+            widths[4] += add4;
+            widths[5] += add5;
+        }
+        else if (vis[3] && vis[4])
+        {
+            const int add3 = extra * 62 / 100;
+            widths[3] += add3;
+            widths[4] += (extra - add3);
+        }
+        else if (vis[3])
+        {
+            widths[3] += extra;
+        }
+    }
+
+    suppressLayoutSave = true;
+    for (const auto& sp : specs)
+    {
+        header.setColumnVisible(sp.id, vis[sp.id]);
+        if (vis[sp.id])
+            header.setColumnWidth(sp.id, juce::jlimit(sp.minW, sp.maxW, widths[sp.id]));
+    }
+    suppressLayoutSave = false;
 }
 
 void LibraryComponent::resized()
@@ -3997,27 +4379,31 @@ void LibraryComponent::resized()
     railScBtn.setBounds(railArea.removeFromTop(32).reduced(1, 1));
 
     treeEdgeGrip.setVisible(false);
+    folderToggleBtn.setVisible(false);
 
     if (currentMode == LibraryMode::USB)
     {
-        // P91/P92: panel Automix a la derecha, con ancho arrastrable y ocultable.
-        const int automixW = automixPanelHidden ? 0 : automixPanelWidth;
+        const int automixW = juce::roundToInt(automixAnim.value);
         auto automixPanel = area.removeFromRight(automixW);
+        placeAutomixEdge(area);
+        if (automixPanelVisible())
+            area.removeFromRight(16);
         if (usbView != nullptr)
             usbView->setBounds(area);
         layoutAutomixPanel(automixPanel);
-        placeAutomixEdge(area);
         return;
     }
 
     if (currentMode == LibraryMode::YouTube)
     {
-        const int automixW = automixPanelHidden ? 0 : automixPanelWidth;
+        const int automixW = juce::roundToInt(automixAnim.value);
         auto automixPanel = area.removeFromRight(automixW);
+        placeAutomixEdge(area);
+        if (automixPanelVisible())
+            area.removeFromRight(16);
         if (youtubeView != nullptr)
             youtubeView->setBounds(area);
         layoutAutomixPanel(automixPanel);
-        placeAutomixEdge(area);
         return;
     }
 
@@ -4035,35 +4421,48 @@ void LibraryComponent::resized()
         return;
     }
 
-    // 2. "Mis Archivos" Folder Tree Sidebar (216px por defecto; P83: ancho arrastrable)
-    auto sidebarArea = area.removeFromLeft(folderTreeWidth);
+    // 2. "Mis Archivos" Folder Tree Sidebar (colapsable animada + pestaña simétrica sin tocar tabla)
+    const int folderW = juce::roundToInt(folderAnim.value);
+    auto sidebarArea = area.removeFromLeft(folderW);
+    folderTree.setVisible(folderW > 2);
     folderTree.setBounds(sidebarArea);
-    treeEdgeGrip.setVisible(true);
+    treeEdgeGrip.setVisible(folderW > 2);
     treeEdgeGrip.setBounds(sidebarArea.getRight() - 2, sidebarArea.getY(), 5, sidebarArea.getHeight());
+    folderToggleBtn.setVisible(true);
+    folderToggleBtn.setBounds(sidebarArea.getRight() + 1, area.getCentreY() - 24, 14, 48);
+    folderToggleBtn.toFront(false);
+    area.removeFromLeft(16);
 
-    // 3. Right Automix Panel (250px por defecto; P92: ancho arrastrable y ocultable)
+    // 3. Right Automix Panel (colapsable animada + carril limpio separado del scrollbar)
     {
-        const int automixW = automixPanelHidden ? 0 : automixPanelWidth;
+        const int automixW = juce::roundToInt(automixAnim.value);
         auto automixPanel = area.removeFromRight(automixW);
         layoutAutomixPanel(automixPanel);
         placeAutomixEdge(area);
+        if (automixPanelVisible())
+            area.removeFromRight(16);
     }
 
     // 4. Center Track Table Area (remaining width)
-    auto centerArea = area.reduced(8, 6);
-    auto searchBarRow = centerArea.removeFromTop(28);
+    auto centerArea = area.reduced(4, 6);
+    const int barH = (activeProfile == ResponsiveProfile::Compact)
+                         ? juce::jmax(34, UiScale::ipx(34))
+                         : juce::jmax(28, UiScale::ipx(30));
+    auto searchBarRow = centerArea.removeFromTop(barH);
 
-    tableHeaderTitle.setBounds(searchBarRow.removeFromLeft(180));
-    addBtn.setBounds(searchBarRow.removeFromRight(72));
+    const int titleW = (activeProfile == ResponsiveProfile::Compact) ? 130 : 185;
+    tableHeaderTitle.setBounds(searchBarRow.removeFromLeft(titleW));
+    addBtn.setBounds(searchBarRow.removeFromRight(UiScale::ipx(74)));
     searchBarRow.removeFromRight(5);
-    analyzeFolderBtn.setBounds(searchBarRow.removeFromRight(84));
+    analyzeFolderBtn.setBounds(searchBarRow.removeFromRight(UiScale::ipx(86)));
     searchBarRow.removeFromRight(5);
-    columnsBtn.setBounds(searchBarRow.removeFromRight(98));
+    columnsBtn.setBounds(searchBarRow.removeFromRight(UiScale::ipx(98)));
     searchBarRow.removeFromRight(6);
     searchBox.setBounds(searchBarRow.reduced(2, 0));
 
     centerArea.removeFromTop(6);
     table.setBounds(centerArea);
+    fitColumnsToAvailableWidth();
 
     if (downloadsEmptyOverlay != nullptr)
     {
@@ -4353,6 +4752,31 @@ void LibraryComponent::handleAutomixDropTracks(const juce::String& description)
         addToAutomixQueue(tracksToAdd);
 }
 
+bool LibraryComponent::isFileInAutomixQueue(const juce::File& file) const
+{
+    if (!file.existsAsFile())
+        return false;
+    const auto path = file.getFullPathName();
+    for (const auto& item : automixQueue)
+    {
+        if (item.file == file || item.file.getFullPathName().equalsIgnoreCase(path))
+            return true;
+    }
+    return false;
+}
+
+bool LibraryComponent::isVideoInAutomixQueue(const juce::String& videoId) const
+{
+    if (videoId.isEmpty())
+        return false;
+    for (const auto& item : automixQueue)
+    {
+        if (item.id == videoId || item.file.getFileNameWithoutExtension() == videoId)
+            return true;
+    }
+    return false;
+}
+
 void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
 {
     bool addedAny = false;
@@ -4391,14 +4815,19 @@ void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
 
     if (!automixRunning)
     {
-        startAutomixBtn.setCustomColours(juce::Colour::fromRGB(37, 99, 235).withAlpha(0.25f),
-                                         juce::Colour::fromRGB(147, 197, 253),
-                                         juce::Colour::fromRGB(147, 197, 253),
-                                         juce::Colour::fromRGB(59, 130, 246).withAlpha(0.4f));
+        startAutomixBtn.setCustomColours(UiPalette::aiViolet.withAlpha(0.22f),
+                                         UiPalette::textPrimary,
+                                         UiPalette::aiVioletBright,
+                                         UiPalette::aiViolet.withAlpha(0.75f));
     }
 
-    queueTitle.setText(LanguageManager::trUtf8("COLA · ", "QUEUE · ") + juce::String((int)automixQueue.size()) + LanguageManager::trUtf8(" pistas", " tracks"),
-                       juce::dontSendNotification);
+    queueTitle.setText(
+        (automixRunning ? LanguageManager::trUtf8("AutoMix activo · ", "AutoMix active · ")
+                        : LanguageManager::trUtf8("AutoMix en espera · ", "AutoMix idle · "))
+            + juce::String((int)automixQueue.size())
+            + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                      (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue"),
+        juce::dontSendNotification);
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
@@ -4406,6 +4835,9 @@ void LibraryComponent::addToAutomixQueue(const std::vector<TrackItem>& tracks)
     if (automixRunning && onAutomixQueueChanged)
         onAutomixQueueChanged(automixQueue, AutomixQueueChangeReason::Added);
 
+    table.updateContent();
+    if (usbView != nullptr) usbView->repaint();
+    if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
 }
 
@@ -4414,19 +4846,23 @@ void LibraryComponent::clearAutomixQueue()
     automixQueue.clear();
     automixPlayingIndex = -1;
     automixNextIndex = -1;
+    recentlyAddedAutomixUntilMs.clear();
     updateAutomixPanelWidgets();
 
-    startAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
-                                     juce::Colour::fromRGB(142, 149, 165),
-                                     juce::Colour::fromRGB(142, 149, 165),
-                                     juce::Colour::fromRGB(38, 43, 56));
+    startAutomixBtn.setCustomColours(UiPalette::bgCard,
+                                     UiPalette::textSecondary,
+                                     UiPalette::aiVioletBright,
+                                     UiPalette::borderStrong);
 
-    queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"), juce::dontSendNotification);
+    queueTitle.setText(LanguageManager::trUtf8("AutoMix en espera · agrega pistas", "AutoMix idle · add tracks"), juce::dontSendNotification);
     queueTitle.setTooltip("");
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
 
+    table.updateContent();
+    if (usbView != nullptr) usbView->repaint();
+    if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
 }
 
@@ -4457,7 +4893,11 @@ void LibraryComponent::syncAutomixQueueSilently(std::vector<TrackItem> syncedQue
 
     if (automixQueue.empty())
     {
-        queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"), juce::dontSendNotification);
+        queueTitle.setText(
+            automixRunning
+                ? LanguageManager::trUtf8("AutoMix activo · agrega pistas", "AutoMix active · add tracks")
+                : LanguageManager::trUtf8("AutoMix en espera · agrega pistas", "AutoMix idle · add tracks"),
+            juce::dontSendNotification);
         queueTitle.setTooltip("");
     }
     else if (statusMsg.isNotEmpty())
@@ -4467,13 +4907,21 @@ void LibraryComponent::syncAutomixQueueSilently(std::vector<TrackItem> syncedQue
     }
     else
     {
-        queueTitle.setText(LanguageManager::trUtf8("COLA · ", "QUEUE · ") + juce::String((int)automixQueue.size()) + LanguageManager::trUtf8(" pistas", " tracks"),
-                           juce::dontSendNotification);
+        queueTitle.setText(
+            (automixRunning ? LanguageManager::trUtf8("AutoMix activo · ", "AutoMix active · ")
+                            : LanguageManager::trUtf8("AutoMix en espera · ", "AutoMix idle · "))
+                + juce::String((int)automixQueue.size())
+                + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                          (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue"),
+            juce::dontSendNotification);
     }
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
 
+    table.updateContent();
+    if (usbView != nullptr) usbView->repaint();
+    if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
 }
 
@@ -4508,25 +4956,34 @@ void LibraryComponent::deleteTrackFromAutomixQueue(int index)
     {
         if (automixRunning)
         {
-            queueTitle.setText(LanguageManager::trUtf8("AutoMix: en espera (agrega pistas)",
-                                                       "AutoMix: armed (add tracks)"),
+            queueTitle.setText(LanguageManager::trUtf8("AutoMix activo · agrega pistas",
+                                                       "AutoMix active · add tracks"),
                                juce::dontSendNotification);
         }
         else
         {
-            queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"),
+            queueTitle.setText(LanguageManager::trUtf8("AutoMix en espera · agrega pistas",
+                                                       "AutoMix idle · add tracks"),
                                juce::dontSendNotification);
         }
     }
     else
     {
-        queueTitle.setText(LanguageManager::trUtf8("COLA · ", "QUEUE · ") + juce::String((int)automixQueue.size()) + LanguageManager::trUtf8(" pistas", " tracks"),
-                           juce::dontSendNotification);
+        queueTitle.setText(
+            (automixRunning ? LanguageManager::trUtf8("AutoMix activo · ", "AutoMix active · ")
+                            : LanguageManager::trUtf8("AutoMix en espera · ", "AutoMix idle · "))
+                + juce::String((int)automixQueue.size())
+                + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                          (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue"),
+            juce::dontSendNotification);
     }
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
 
+    table.updateContent();
+    if (usbView != nullptr) usbView->repaint();
+    if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
 }
 
@@ -4546,6 +5003,9 @@ void LibraryComponent::reorderAutomixQueue(int fromIndex, int toIndex)
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
 
+    table.repaint();
+    if (usbView != nullptr) usbView->repaint();
+    if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
 }
 
@@ -4927,42 +5387,64 @@ void LibraryComponent::setAutomixRunning(bool running)
     automixRunning = running;
     if (running)
     {
-        startAutomixBtn.setText(LanguageManager::trUtf8("Detener Automix", "Stop Automix"));
-        startAutomixBtn.setIcon(LucideIcons::IconType::Pause, 12.0f);
-        startAutomixBtn.setCustomColours(juce::Colour::fromRGB(220, 38, 38).withAlpha(0.2f),
-                                         juce::Colour::fromRGB(252, 165, 165),
-                                         juce::Colour::fromRGB(252, 165, 165),
-                                         juce::Colour::fromRGB(220, 38, 38).withAlpha(0.4f));
+        startAutomixBtn.setText(LanguageManager::trUtf8("Parar", "Stop"));
+        startAutomixBtn.setTooltip(LanguageManager::trUtf8("Detener AutoMix activo", "Stop active AutoMix"));
+        startAutomixBtn.setIcon(LucideIcons::IconType::Pause, 11.5f);
+        startAutomixBtn.setCustomColours(UiPalette::hwActiveBg,
+                                         UiPalette::hwKeyText,
+                                         UiPalette::hwActiveLed,
+                                         UiPalette::hwActiveBorder);
+        startAutomixBtn.setBorderWidth(1.5f);
+        startAutomixBtn.setIndicatorDot(true, UiPalette::hwActiveLed);
         updateAutomixPanelWidgets();
+        queueTitle.setText(automixQueue.empty()
+                               ? LanguageManager::trUtf8("AutoMix activo · agrega pistas", "AutoMix active · add tracks")
+                               : (LanguageManager::trUtf8("AutoMix activo · ", "AutoMix active · ")
+                                  + juce::String((int)automixQueue.size())
+                                  + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                                            (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue")),
+                           juce::dontSendNotification);
     }
     else
     {
         automixPlayingIndex = -1;
         automixNextIndex = -1;
-        startAutomixBtn.setText(LanguageManager::trUtf8("Comenzar Automix", "Start Automix"));
-        startAutomixBtn.setIcon(LucideIcons::IconType::Sparkles, 12.0f);
+        startAutomixBtn.setText(LanguageManager::trUtf8("Iniciar", "Start"));
+        startAutomixBtn.setTooltip(LanguageManager::trUtf8("Iniciar AutoMix", "Start AutoMix"));
+        startAutomixBtn.setIcon(LucideIcons::IconType::ArrowLeftRight, 11.5f);
+        startAutomixBtn.setBorderWidth(automixQueue.empty() ? 1.0f : 1.5f);
+        startAutomixBtn.setIndicatorDot(!automixQueue.empty(), UiPalette::hwActiveLed);
         updateAutomixPanelWidgets();
 
         if (automixQueue.empty())
         {
-            startAutomixBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
-                                             juce::Colour::fromRGB(142, 149, 165),
-                                             juce::Colour::fromRGB(142, 149, 165),
-                                             juce::Colour::fromRGB(38, 43, 56));
-            queueTitle.setText(LanguageManager::trUtf8("COLA DE REPRODUCCIÓN", "PLAYBACK QUEUE"), juce::dontSendNotification);
+            startAutomixBtn.setCustomColours(UiPalette::hwKeyBg,
+                                             UiPalette::hwKeyText,
+                                             UiPalette::hwActiveLed,
+                                             UiPalette::hwKeyBorder);
+            queueTitle.setText(LanguageManager::trUtf8("AutoMix en espera · agrega pistas", "AutoMix idle · add tracks"),
+                               juce::dontSendNotification);
         }
         else
         {
-            startAutomixBtn.setCustomColours(juce::Colour::fromRGB(37, 99, 235).withAlpha(0.25f),
-                                             juce::Colour::fromRGB(147, 197, 253),
-                                             juce::Colour::fromRGB(147, 197, 253),
-                                             juce::Colour::fromRGB(59, 130, 246).withAlpha(0.4f));
+            startAutomixBtn.setCustomColours(UiPalette::hwKeyBg,
+                                             UiPalette::hwKeyText,
+                                             UiPalette::hwActiveLed,
+                                             UiPalette::hwActiveBorder);
+            queueTitle.setText(LanguageManager::trUtf8("AutoMix en espera · ", "AutoMix idle · ")
+                                   + juce::String((int)automixQueue.size())
+                                   + LanguageManager::trUtf8((int)automixQueue.size() == 1 ? " pista en cola" : " pistas en cola",
+                                                             (int)automixQueue.size() == 1 ? " track in queue" : " tracks in queue"),
+                               juce::dontSendNotification);
         }
     }
 
     if (automixQueueView != nullptr)
         automixQueueView->updateContent();
 
+    table.repaint();
+    if (usbView != nullptr) usbView->repaint();
+    if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
 }
 
@@ -5304,13 +5786,13 @@ void LibraryComponent::analyzeFolderTracks(const juce::String& folderPath, bool 
 
     if (queued > 0)
     {
-        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(103, 232, 249));
+        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(154, 164, 180));
         tableHeaderTitle.setText(LanguageManager::trUtf8("Analizando BPM / Ritmo / Key: 0/", "Analyzing BPM / Beatgrid / Key: 0/")
                                  + juce::String(queued) + "...", juce::dontSendNotification);
     }
     else
     {
-        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
+        tableHeaderTitle.setColour(juce::Label::textColourId, UiPalette::textSecondary);
         tableHeaderTitle.setText(LanguageManager::trUtf8("Caché oculto al día (.discnative_cache.json)",
                                                          "Hidden cache up to date (.discnative_cache.json)"),
                                  juce::dontSendNotification);
@@ -5322,7 +5804,7 @@ void LibraryComponent::updateAnalyzeProgress(int done, int remaining)
     const int total = done + remaining;
     if (remaining > 0)
     {
-        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(103, 232, 249));
+        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(154, 164, 180));
         tableHeaderTitle.setText(LanguageManager::trUtf8("Analizando: ", "Analyzing: ")
                                  + juce::String(done) + "/" + juce::String(total)
                                  + LanguageManager::trUtf8(" (caché oculto)...", " (hidden cache)..."),
@@ -5332,7 +5814,7 @@ void LibraryComponent::updateAnalyzeProgress(int done, int remaining)
     {
         LibraryCacheManager::getInstance().saveCache();
         PortableCacheManager::getInstance().flushAll();
-        tableHeaderTitle.setColour(juce::Label::textColourId, juce::Colour::fromRGB(74, 222, 128));
+        tableHeaderTitle.setColour(juce::Label::textColourId, UiPalette::textSecondary);
         tableHeaderTitle.setText(LanguageManager::trUtf8("Caché oculto guardado (", "Hidden cache saved (")
                                  + juce::String(done) + LanguageManager::trUtf8(" pistas)", " tracks)"),
                                  juce::dontSendNotification);

@@ -65,6 +65,7 @@ public:
     void setAiMixMode(bool active);
     bool isAiMixMode() const { return aiMixMode; }
     void applyWaveformRefreshRate(int fps) { dualWaveform.applyRefreshRate(fps); }
+    void applyUiScale();
     AiMixControlPanel& getAiMixPanel() { return aiMixPanel; }
     std::function<void()> onMixOutEdited;
 
@@ -113,11 +114,15 @@ private:
         int lastSideSectionIdx { -2 };
         juce::uint32 lastSideSectionRev { 0 };
         bool lastSideLoaded { false };
+        int lastSidePosSec { -1 };
+        int lastSideLenSec { -1 };
+        float lastTempoPct { -999.0f };
 
         // Geometría calculada para paint()
         juce::Rectangle<int> headerArea;
         juce::Rectangle<int> deckChassisArea;
         juce::Rectangle<int> tempoScaleArea;
+        juce::Rectangle<int> padModeHeaderArea;
         juce::Rectangle<int> padArea;
         juce::Rectangle<int> sideOverviewArea;
     };
@@ -144,13 +149,13 @@ private:
     std::unique_ptr<CrossfaderWidget> crossfader;
 
     DjButton cueMasterBtn { "MASTER" };
-    std::array<DjButton, 2> cueDeckBtns { DjButton("1"), DjButton("2") };
+    std::array<DjButton, 2> cueDeckBtns { DjButton("PFL 1"), DjButton("PFL 2") };
 
     std::unique_ptr<RoundLedButton> transitionFxBtn;
     DjButton transitionFxPresetBtn { "Filter+Echo" };
-    DjButton aiHookBtn { "AI LOOP" };
+    DjButton aiHookBtn { juce::String::fromUTF8("\xE2\x9C\xA6 Loop IA") };
     DjButton splitMonoBtn { "SPLIT" };
-    DjButton aiMixModeBtn { "AI MIX" };
+    DjButton aiMixModeBtn { "CURVA MIX" };
     AiMixControlPanel aiMixPanel;
 
     // Estado compartido

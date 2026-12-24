@@ -434,8 +434,8 @@ void AIMatchView::populateFilterCombos()
     energyCombo.addItem(LanguageManager::trUtf8("Peak", "Peak"), 5);
     energyCombo.addItem(LanguageManager::trUtf8("Bajar", "Cool-down"), 6);
     energyCombo.setSelectedId(energyId, juce::dontSendNotification);
-    energyCombo.setTooltip(LanguageManager::trUtf8("Intención energética de la siguiente mezcla (también usada por AutoMix IA)",
-                                                   "Energy intention for the next transition (also used by Smart AutoMix)"));
+    energyCombo.setTooltip(LanguageManager::trUtf8("Intención energética de la siguiente mezcla (también usada por AutoMix)",
+                                                   "Energy intention for the next transition (also used by AutoMix)"));
 }
 
 void AIMatchView::updateActionButtonsText()

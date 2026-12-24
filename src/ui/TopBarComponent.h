@@ -34,12 +34,14 @@ public:
     void setWavesActive(bool active);
     void setLayoutMode(LayoutMode mode);
     LayoutMode getLayoutMode() const { return currentLayoutMode; }
+    void applyUiScale();
 
     std::function<void()> onRecClicked;
     std::function<void()> onFxClicked;
     std::function<void()> onSmpClicked;
     std::function<void()> onWavesClicked;
     std::function<void(LayoutMode)> onLayoutModeChanged;
+    std::function<void(int scalePercent)> onUiScaleChanged;
     std::function<void()> onSettingsClicked;
     std::function<void()> onFullscreenClicked;
     std::function<void()> onPerfClicked;
@@ -53,7 +55,6 @@ private:
     DjButton recButton;
     DjButton fxButton;
     DjButton smpButton;
-    DjButton ddj200Button;
 
     // Center logo (bounds del logo calculadas en resized() para que no se
     // separe del texto del título)
@@ -64,6 +65,7 @@ private:
     juce::Label ramLabel;
     juce::Label clockLabel;
     DjButton layoutBadge;
+    DjButton scaleButton;
     DjButton perfButton;
     DjButton settingsButton;
     DjButton fullscreenButton;

@@ -12,6 +12,7 @@
 #include "SamplerPanelComponent.h"
 #include "ScrollingWaveform.h"
 #include "Ddj200ConsoleComponent.h"
+#include "UiTypeScale.h"
 #include "../services/UpdateService.h"
 #include "../services/QrCodeDjService.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -37,8 +38,12 @@ public:
     bool keyPressed(const juce::KeyPress& key) override;
 
     void runLivePerfDiagnostic(const juce::File& outReportFile, std::function<void()> onDone);
-    void runAutomixVisualSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone);
+    void runAutomixVisualSnapshotDiagnostic(const juce::File& outPngFile,
+                                            std::function<void()> onDone,
+                                            bool openCurvaMix = false);
     void runRecommendedDialogSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone);
+    void applyUiScaleFromSettings();
+    void setSnapshotConsoleMode(TopBarComponent::LayoutMode mode, bool openCurvaMix);
 
 private:
     AudioEngine audioEngine;
@@ -72,8 +77,8 @@ private:
         bool hover { false };
     };
     Ddj200SplitterBar ddj200Splitter;
-    float ddj200SplitRatio { 0.45f }; // proporción de altura asignada a la consola DDJ-200
-    float ddj200DragStartRatio { 0.45f };
+    float ddj200SplitRatio { 0.62f }; // proporción de altura asignada a la consola DDJ-200 (~46% consola / ~31% biblioteca)
+    float ddj200DragStartRatio { 0.62f };
     int ddj200DragStartY { 0 };
     void saveDdj200SplitRatio();
     int wavesHeight { 0 }; // P76: alto de la franja ONDA, calculado una vez en resized()
@@ -82,6 +87,20 @@ private:
     bool isSamplerPanelVisible { false };
     bool isWavesViewVisible { false };
     TopBarComponent::LayoutMode currentLayoutMode { TopBarComponent::LayoutMode::TwoDecks };
+    ResponsiveProfile currentProfile { ResponsiveProfile::Expanded };
+    bool hasInitializedProfile { false };
+    EaseOutFloat fxHeightAnim;
+
+    class AnimTimer : public juce::Timer
+    {
+    public:
+        explicit AnimTimer(std::function<void()> cb) : callback(std::move(cb)) {}
+        void timerCallback() override { if (callback) callback(); }
+    private:
+        std::function<void()> callback;
+    };
+    std::unique_ptr<AnimTimer> uiAnimTimer;
+    void startUiAnimIfNeeded();
 
     void setLayoutMode(TopBarComponent::LayoutMode mode, bool persist = true);
     void loadLayoutModeFromSettings();

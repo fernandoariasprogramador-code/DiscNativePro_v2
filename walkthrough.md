@@ -1,3 +1,68 @@
+## Unificación Hardware en AutoMix / CURVA MIX + Presupuesto Vertical 34 % + Relieve Platos (`1917×831` y `1366×768`)
+
+### 1. Cambios aplicados (sin tocar Spleeter, StretchAdapter ni lógica/matemática de audio/Automix)
+- **Estética unificada en `AutoMix` y `CURVA MIX` ([UiPalette.h](file:///d:/Nacho%20DEV/DJ/src/ui/UiPalette.h), [DjButton.h](file:///d:/Nacho%20DEV/DJ/src/ui/DjButton.h), [AiMixCellButton.h](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixCellButton.h), [AiMixControlPanel.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixControlPanel.cpp), [CenterColumnComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/CenterColumnComponent.cpp), [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp)):**
+  - Eliminados los rellenos violetas pesados y bordes neón; sustituidos por familia neutra hardware de los decks (`hwCardBg #101218`, `hwCardBorder #232833`, `hwKeyBg #151820`, `hwKeyBorder #2A303C` con luz superior `1 px` y LED activo `#A8BEDE` sin solapar textos).
+  - Cabecera izquierda `⇄ AutoMix` alineada con `Mis Archivos` / barra de búsqueda y **3 botones en una sola fila** (`[⇄ Iniciar]` / `[✦ Ordenar]` / `[✦ Rec.]`, tooltips completos), más avisos `"Analizando: ..."` en `#9AA4B4`.
+- **Presupuesto vertical equilibrado ([MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp), [Main.cpp](file:///d:/Nacho%20DEV/DJ/src/Main.cpp)):**
+  - Topbar (`38 px`) + cabeceras/ondas (`~19 %`) contenidos por debajo de `~170 px`; parte inferior (`minLibH ~34 %`) dejando visible **`7` filas** de biblioteca y **`6` filas** de cola `AutoMix` en `1917×831` (**`6` filas** + **`5` filas** en `1366×768`).
+- **Acabado y agrupación de platos ([Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp)):**
+  - Chasis metálico `#14171E → #0C0E13` con micro-líneas horizontales y bisel, unidad superior centrada eliminando el hueco vertical entre `SYNC` y `CUE`, grilla `CUE 1..8` acotada (`~2.38:1`), `54` muescas luz/sombra opuestas, glow de 4 pasos y sombra OLED profunda en `backdropCache`.
+
+### 2. Verificación final tras el último edit
+- **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: `0` errores, `0` warnings en los archivos modificados.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (`AUTODJ_TEST_EXIT=0`, incluyendo `OverviewVdjRgb` `nearWhite=0 (0.0%) avgChromaSpan=112.7`).
+- **Capturas `--snapshot`** (`1917×831` con `CURVA MIX` abierto/cerrado y `1366×768`, ambos decks cargados en `RGB Mezclado` y `6` pistas en cola `AutoMix`): validado estilo carbón sin bloque morado, fila única en `AutoMix`, ondas RGB contrastadas con margen oscuro y `OLED` completo centrado.
+
+## Polish Visual Real Hardware 3D + Presupuesto Vertical + Overview RGB Contrastado
+
+### 1. Cambios aplicados (sin tocar audio, Spleeter, StretchAdapter ni matemática/motor de Automix)
+- **Presupuesto vertical (`MainComponent.cpp`, `MainComponent.h`, `LibraryComponent.cpp`, `FxPanelComponent.h`):**
+  - Ajustada la proporción en modo `DDJ-200` (`minLibH ~31 %`, barra FX `44 px` de alto, splitter `6 px`) y compactada la cabecera del panel derecho `AutoMix` para asegurar **>= 6–7 filas** visibles en biblioteca y **>= 3–4 filas** visibles en la cola de `AutoMix` en `1912×864` y `1366×768`, manteniendo franja superior + ondas `<= 190 px` y consola centrada `~46–48 %`.
+  - Soporte `--snap-1912` en [Main.cpp](file:///d:/Nacho%20DEV/DJ/src/Main.cpp) y datos de demostración efímeros en RAM (`setSnapshotDemoData`, ambos decks en `RGB Mezclado`) en `runAutomixVisualSnapshotDiagnostic`.
+- **Proporciones hardware y shaders 2D en caché HiDPI (`Ddj200ConsoleComponent.cpp`):**
+  - Layout agrupado y centrado físicamente alrededor de cada plato (`[SHIFT/SYNC/CUE/PLAY] + [Jog] + [TEMPO + %]`, con grilla `PAD MODE` + `CUE 1..8` acotada a proporción `~2.6:1` y esquinas `6 px`).
+  - Cachés `backdropCache` / `rotorCache`: chasis metálico cepillado (`#101319 → #0A0C10`), `54` muescas mecanizadas con luz/sombra, anillo luminoso multi-paso (cian `#22D3EE` / coral `#FF6B3D`), plato radial `#1A1D24 → #0B0D11` con microsurcos, dos brillos especulares giratorios opuestos (`-45°`/`+135°`), aguja blanca única con punta de deck y OLED completo (`BPM` tabular + sufijo + `Key · tiempo`, aro biselado y pista `360°`).
+  - Botón `SYNC` en cápsula (`~72×28 px`, borde cian/coral, `drawText` sin compresión), botón `KEY` neutro cuando la bandeja está sin pista (`!deck.isLoaded()`), reservas de ancho `VOCALS` (`setLabelRightReserve(17.0f)`) para evitar solape con `▼`, y píldoras simétricas `4S` / `STEM` / `ERR` sobre ambos canales.
+- **Panel `CURVA MIX` y Slider de rango (`Ddj200ConsoleComponent.cpp`, `AiMixControlPanel.cpp`):**
+  - Altura ajustada exactamente al contenido (`<= 184 px`, cero hueco negro inferior), ancho ampliado en `MEZCLAR YA` (`57 %` de la fila) y tiradores redondeados verticales centrados sobre el trazo del slider dual.
+- **Ondas verticales en `RGB Mezclado` y horizontal (`OverviewWaveform.cpp`, `ScrollingWaveform.cpp`, `LibraryComponent.cpp`):**
+  - Conservados intactos los 5 tests de `WaveformTheme::computeBlendedRgbColour`. En `OverviewWaveform` (`maxAxis = 0.80f` → `12–15 %` margen lateral oscuro) se aplicó curva de contraste (`pow(env, 1.32f)`) y 3 capas RGB contrastadas (envolvente exterior `0.44`, cuerpo `0.76`, núcleo `0.94`), texto corto `"Arrastra una pista"` sin recorte en Deck 2 vacío, moderación de brillos en `ScrollingWaveform`, `BeatBarKeeper` elevado sobre la costura superior sin rozar números de compás y color neutro `#B8C0D0` en avisos de caché oculto.
+
+### 2. Verificación final tras el último edit
+- **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: `0` errores, `0` warnings en los archivos modificados.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (`AUTODJ_TEST_EXIT=0`, incluyendo `OverviewVdjRgb` `nearWhite=0 (0.0%) avgChromaSpan=112.7`).
+- **Capturas `--snapshot`**: verificadas visualmente en `1912×864` (con `CURVA MIX` cerrado, `CURVA MIX` abierto y Deck 2 vacío) y `1366×768` con ambos decks en `RGB Mezclado` (`7` filas de biblioteca + `4` filas de cola `AutoMix` visibles en `1912×864`, separación limpia `VOCALS`/`▼`, pads compactos, platos metálicos 3D y `SYNC` nítido).
+- **Relanzamiento persistente**: [DiscNativePro.exe](file:///D:/Nacho%20DEV/DJ/build/DiscNativePro_artefacts/Release/DiscNativePro.exe) activo en sesión interactiva.
+
+## Rediseño Integral UI/UX, Accesibilidad Visual (WCAG AA) y Responsividad (5 Fases)
+
+### 1. Resumen por fase (sin modificar motores de audio, Spleeter, StretchAdapter, AutomixTransitionEngine/Plan/Math ni ruta RT)
+- **Fase 1 (Tokens, Windows Dark Titlebar y bugs de layout/colisiones):**
+  - Tokenización completa en [UiPalette.h](file:///d:/Nacho%20DEV/DJ/src/ui/UiPalette.h) (`deck1Bright` cian, `deck2Bright` coral, `liveGreen` transporte/`ON AIR`, `aiViolet` ecosistema AutoMix/IA, `stemSlate` `4S`, `textSecondary` `#B8C0D0` WCAG AA, scrollbars gris oscuro en [AppLookAndFeel.h](file:///d:/Nacho%20DEV/DJ/src/ui/AppLookAndFeel.h)).
+  - Barra de título oscura nativa en Windows vía `DWMWA_USE_IMMERSIVE_DARK_MODE` en [Main.cpp](file:///d:/Nacho%20DEV/DJ/src/Main.cpp).
+  - Reloj superior corregido en [TopBarComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/TopBarComponent.cpp) (eliminado `%s` de `juce::String::formatted` que producía glifos corruptos en `AM`/`PM`), selector único de vista (sin doble `DDJ-200`), eliminación de márgenes laterales muertos en [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp), contadores de tiempo unificados en [TimeFormat.h](file:///d:/Nacho%20DEV/DJ/src/ui/TimeFormat.h) (sincronizados al segundo entre cabecera, OLED y `OverviewWaveform`) y ocultado de `"Artista Local"`/`"Local Artist"`.
+  - Corrección de colisiones en mixer (`MASTER`/`PHONES` `MIN MAX`, margen `CUE`, etiquetas `10`/`0` separadas del pulgar, `FX AUTO`, `PFL 1`/`PFL 2`), estado real en panel `⇄ AutoMix` y fijación superior de `ON AIR` + `NEXT` sin recortes ni choque de pestañas contra scrollbars.
+- **Fase 2 (Ecosistema AutoMix / IA unificado):**
+  - Semántica estricta de iconos (`✦` IA, `⚡` Analizar, `⇄` AutoMix via [LucideIcons.h](file:///d:/Nacho%20DEV/DJ/src/ui/LucideIcons.h) / [LucideIcons.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LucideIcons.cpp)) y color violeta unificado (`#8B5CF6`).
+  - Rediseño compacto de `CURVA MIX` en [AiMixControlPanel.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixControlPanel.cpp), [CenterColumnComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/CenterColumnComponent.cpp) y [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp) sin tapar los 8 knobs EQ/Stems, con triángulos de rango alineados sobre el trazo, curvas `Suave / Club / Corte` y sin hueco sobre `BASE 4B` / `MEZCLAR YA`.
+  - Columna estrecha `COLA` (`+` / `✓` violeta) en [AiMixCellButton.h](file:///d:/Nacho%20DEV/DJ/src/ui/AiMixCellButton.h), [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp), [UsbLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/UsbLibraryView.cpp), [YouTubeLibraryView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/YouTubeLibraryView.cpp) y [AIMatchView.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/AIMatchView.cpp), y badge `4S` gris pizarra en [ChannelStripComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ChannelStripComponent.cpp).
+- **Fase 3 (`OverviewWaveform` vertical + `JogWidget` limpio):**
+  - [OverviewWaveform.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/OverviewWaveform.cpp): formato angosto y simétrico con `15 %` de respiro lateral, silueta suave + núcleo interior, etiqueta `MIX` en el borde sin sticker flotante `AI MIX`, y `g.setOpacity(1.0f)` preservado antes de blitear caches.
+  - [Ddj200ConsoleComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/Ddj200ConsoleComponent.cpp): superficie negro mate con microsurcos concéntricos (sin líneas en cruz ni números `1 2 3 4` ni `- SEARCH +`), aguja blanca única con punta cian/coral, `SCRATCH` en hover, `-`/`+` en bisel exterior, OLED completo con anillo 360° + ticks de Hot Cues/AutoMix, `SYNC` en una línea, header `PAD MODE`, readout `TEMPO %` tabular y pads compactos con timestamps.
+- **Fase 4 (`ScrollingWaveform`, `BeatBarKeeper`, FX y `Mis Archivos`):**
+  - [ScrollingWaveform.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/ScrollingWaveform.cpp) y [BeatBarKeeper.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/BeatBarKeeper.cpp): luminancia equilibrada entre decks, `BeatBarKeeper` montado en la costura superior (`15 px`), protección contra superposición de `GROOVE` y números de compás con la aguja central.
+  - [FxPanelComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/FxPanelComponent.cpp) / [FxSlotComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/FxSlotComponent.cpp): 2 slots espaciosos (1 por deck) con despliegue `+ FX`.
+  - [FolderTreeComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/FolderTreeComponent.cpp): ancho del árbol restando `viewport.getScrollBarThickness()` y padding derecho para que los conteos no se recorten.
+- **Fase 5 (Responsividad, Escalado Global y Accesibilidad WCAG AA):**
+  - [UiTypeScale.h](file:///d:/Nacho%20DEV/DJ/src/ui/UiTypeScale.h), [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp), [DeckComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/DeckComponent.cpp), [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp), [TopBarComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/TopBarComponent.cpp) y [SettingsModalComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/SettingsModalComponent.cpp): perfiles `Compacto (1024×600)` / `Estándar (1366×768)` / `Expandido (1920×1080+)` con opción manual en Preferencias > Diseño, escala global `100 % / 115 % / 130 %` persistida en `settings.json`, prioridad dinámica de columnas sin scroll horizontal, cajones izq/der animables a `165 ms` ease-out y doble codificación (`2 px` borde + indicador) en selección y controles activos (`DjButton.h`, `DjKnob.h`).
+
+### 2. Verificación final
+- **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: `0` errores, `0` warnings en los archivos modificados.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (`AUTODJ_TEST_EXIT=0`, incluyendo `OverviewVdjRgb` `nearWhite=0 (0.0%) avgChromaSpan=125.3`, `ScrollingWaveform` y `RealAutomix` tras el último edit; una corrida sintética previa presentó 1 fallo puntual en `SpleeterDeck@48kHz` sin cambios en audio y pasó en limpio al re-ejecutar).
+- **Capturas `--snapshot`**: revisadas visualmente en `1024×600` Compacto 2 Bandejas, `1366×768` Estándar DDJ-200, `1366×768` 2 Bandejas al `130 %`, `1920×1080` (`2 Bandejas`, `Modo Ondas`, `DDJ-200` al `115 %` con `CURVA MIX` abierto/cerrado, y `--snap-automix` con pistas reales): reloj `11:20 AM` limpio, cero textos cortados, cero solapamientos y cero scroll horizontal en tabla.
+- **`PerfMonitor` (`--diag-live-perf` tras último edit)**: `Onda Horizontal (paint)` **Avg `0.13 ms`** (`Peak 2.56 ms`, `OK`), `Overview Waveform (paint)` **Avg `0.53 ms`** (`OK`), `Deck Timer (60 Hz)` **Avg `0.46 ms`** (`OK`), `Callback Audio Total` **Avg `0.17 ms`** (`OK 1.7%`).
+
 ## Automix Persistente (Solo Botón Explícito) + Restauración Completa de Cola Automix IA
 
 ### 1. Hallazgos y cambios aplicados (sin tocar Spleeter, StretchAdapter, ondas ni AutomixTransitionPlan.cpp)

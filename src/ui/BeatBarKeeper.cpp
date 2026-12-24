@@ -66,14 +66,14 @@ void BeatBarKeeper::paint(juce::Graphics& g)
         const int activeBeat = lastBeat[static_cast<size_t>(deckIdx)];
 
         const juce::Colour activeFill = (deckIdx == 0)
-            ? UiPalette::accentBright
-            : UiPalette::waveHighDeckTwo;
+            ? UiPalette::deck1Bright
+            : UiPalette::deck2Bright;
         const juce::Colour accentBase = (deckIdx == 0)
-            ? UiPalette::accent
-            : UiPalette::deckTwoLoadFill;
+            ? UiPalette::deck1
+            : UiPalette::deck2;
         const juce::Colour downbeatIdleBorder = (deckIdx == 0)
-            ? UiPalette::accentBright.withAlpha(0.55f)
-            : UiPalette::waveHighDeckTwo.withAlpha(0.55f);
+            ? UiPalette::deck1Bright.withAlpha(0.60f)
+            : UiPalette::deck2Bright.withAlpha(0.60f);
 
         for (int b = 0; b < 4; ++b)
         {

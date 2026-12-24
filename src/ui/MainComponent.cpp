@@ -252,8 +252,8 @@ MainComponent::MainComponent()
       fxPanel(audioEngine.getMixer()),
       samplerPanel(audioEngine.getSampler(), audioEngine.getFormatManager(),
                    [this]() { return audioEngine.getSampleRate(); }),
-      deck1(0, audioEngine.getDeck(0), audioEngine, UiPalette::accentBright),
-      deck2(1, audioEngine.getDeck(1), audioEngine, juce::Colour::fromRGB(148, 163, 184)),
+      deck1(0, audioEngine.getDeck(0), audioEngine, UiPalette::deck1),
+      deck2(1, audioEngine.getDeck(1), audioEngine, UiPalette::deck2),
       mixer(audioEngine),
       library(audioEngine.getFormatManager()),
       precisionWaves(audioEngine.getDeck(0), audioEngine.getDeck(1)),
@@ -317,12 +317,20 @@ MainComponent::MainComponent()
         }
     };
 
-    // FX Panel toggle
+    // FX Panel toggle (transición suave 165 ms ease-out)
     topBar.onFxClicked = [this]() {
         isFxPanelVisible = !isFxPanelVisible;
         topBar.setFxActive(isFxPanelVisible);
-        fxPanel.setVisible(isFxPanelVisible);
-        resized();
+        if (isFxPanelVisible)
+        {
+            fxPanel.setVisible(true);
+            fxHeightAnim.animateTo(static_cast<float>(fxPanel.getPreferredHeight()), 165);
+        }
+        else
+        {
+            fxHeightAnim.animateTo(0.0f, 165);
+        }
+        startUiAnimIfNeeded();
     };
 
     // Sampler Panel toggle (8 pads one-shot)
@@ -335,6 +343,9 @@ MainComponent::MainComponent()
     };
     topBar.onLayoutModeChanged = [this](TopBarComponent::LayoutMode mode) {
         setLayoutMode(mode);
+    };
+    topBar.onUiScaleChanged = [this](int) {
+        applyUiScaleFromSettings();
     };
 
     // Fullscreen toggle: mismo comportamiento que F11 (modo kiosco, que es el
@@ -354,6 +365,12 @@ MainComponent::MainComponent()
 
     addChildComponent(fxPanel);
     fxPanel.setVisible(isFxPanelVisible);
+    fxHeightAnim.snap(isFxPanelVisible ? static_cast<float>(fxPanel.getPreferredHeight()) : 0.0f);
+    fxPanel.onExpandedChanged = [this]() {
+        if (isFxPanelVisible)
+            fxHeightAnim.animateTo(static_cast<float>(fxPanel.getPreferredHeight()), 165);
+        startUiAnimIfNeeded();
+    };
     topBar.setFxActive(isFxPanelVisible);
     addChildComponent(samplerPanel);
     samplerPanel.setVisible(isSamplerPanelVisible);
@@ -1134,88 +1151,181 @@ void MainComponent::loadLayoutModeFromSettings()
         setLayoutMode(TopBarComponent::LayoutMode::TwoDecks, false);
 }
 
+void MainComponent::startUiAnimIfNeeded()
+{
+    if (uiAnimTimer == nullptr)
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        uiAnimTimer = std::make_unique<AnimTimer>([safeThis]() {
+            if (safeThis == nullptr)
+                return;
+            if (!safeThis->fxHeightAnim.step())
+            {
+                if (!safeThis->isFxPanelVisible && safeThis->fxHeightAnim.value < 1.0f)
+                    safeThis->fxPanel.setVisible(false);
+                safeThis->uiAnimTimer->stopTimer();
+                safeThis->resized();
+                return;
+            }
+            safeThis->resized();
+        });
+    }
+    if (!uiAnimTimer->isTimerRunning())
+        uiAnimTimer->startTimerHz(60);
+}
+
+void MainComponent::applyUiScaleFromSettings()
+{
+    topBar.applyUiScale();
+    deck1.applyUiScale();
+    deck2.applyUiScale();
+    ddj200Console.applyUiScale();
+    library.applyUiScale();
+    if (settingsWindow != nullptr)
+        settingsWindow->repaint();
+    resized();
+    repaint();
+}
+
+void MainComponent::setSnapshotConsoleMode(TopBarComponent::LayoutMode mode, bool openCurvaMix)
+{
+    setLayoutMode(mode, false);
+    if (mode == TopBarComponent::LayoutMode::Ddj200)
+        ddj200Console.setAiMixMode(openCurvaMix);
+    else
+        mixer.setAiMixMode(openCurvaMix);
+    if (isFxPanelVisible)
+        fxHeightAnim.snap(static_cast<float>(fxPanel.getPreferredHeight()));
+    else
+        fxHeightAnim.snap(0.0f);
+    resized();
+    repaint();
+}
+
 void MainComponent::resized()
 {
     auto area = getLocalBounds();
+    const ResponsiveProfile profile = UiScale::resolveProfile(area.getWidth(), area.getHeight());
+    const bool profileChanged = (!hasInitializedProfile || profile != currentProfile);
+    if (profileChanged)
+    {
+        currentProfile = profile;
+        hasInitializedProfile = true;
 
-    // 1. Top Bar header (40px)
-    topBar.setBounds(area.removeFromTop(40));
+        if (profile == ResponsiveProfile::Compact)
+        {
+            // En netbook (1024x600 - 1280x720) colapsar barra FX por defecto para ganar aire vertical.
+            if (isFxPanelVisible)
+            {
+                isFxPanelVisible = false;
+                topBar.setFxActive(false);
+                fxPanel.setVisible(false);
+                fxHeightAnim.snap(0.0f);
+            }
+        }
+        library.setResponsiveProfile(profile);
+    }
 
-    float totalRemainingHeight = static_cast<float>(area.getHeight());
-    int libHeight = juce::jlimit(190, 480, static_cast<int>(totalRemainingHeight * (isFxPanelVisible ? 0.35f : 0.41f)));
+    if (!fxHeightAnim.animating)
+        fxHeightAnim.snap(isFxPanelVisible ? static_cast<float>(fxPanel.getPreferredHeight()) : 0.0f);
+
+    // 1. Top Bar header (escalado WCAG AA, compacto para respetar ~20% arriba)
+    const int topBarH = juce::jlimit(36, 46, UiScale::ipx(38));
+    topBar.setBounds(area.removeFromTop(topBarH));
+
+    const float totalRemainingHeight = static_cast<float>(area.getHeight());
+    const bool showFx = fxHeightAnim.value > 0.5f;
+    fxPanel.setVisible(showFx);
+    const int fxH = showFx ? juce::roundToInt(fxHeightAnim.value) : 0;
+
+    int libHeight = 260;
+    if (profile == ResponsiveProfile::Compact)
+        libHeight = juce::jlimit(180, 260, static_cast<int>(totalRemainingHeight * (showFx ? 0.35f : 0.42f)));
+    else if (profile == ResponsiveProfile::Standard)
+    {
+        const float stdRatio = (currentLayoutMode == TopBarComponent::LayoutMode::TwoDecks)
+                                   ? (showFx ? 0.44f : 0.49f)
+                                   : (showFx ? 0.49f : 0.54f);
+        libHeight = juce::jlimit(230, 420, static_cast<int>(totalRemainingHeight * stdRatio));
+    }
+    else
+        libHeight = juce::jlimit(210, 490, static_cast<int>(totalRemainingHeight * (showFx ? 0.36f : 0.42f)));
+
     if (currentLayoutMode == TopBarComponent::LayoutMode::Ddj200)
     {
-        const int bottomExtras = (isFxPanelVisible ? 54 : 0) + (isSamplerPanelVisible ? 76 : 0);
-        const int splitterH = 8;
+        const int bottomExtras = fxH + (isSamplerPanelVisible ? 76 : 0);
+        const int splitterH = 6;
         const int availSplit = juce::jmax(340, area.getHeight() - bottomExtras - splitterH);
-        const int minConsoleH = juce::jmin(250, availSplit - 160);
-        const int maxConsoleH = juce::jmax(minConsoleH, availSplit - 165);
+        const int minLibH = (profile == ResponsiveProfile::Compact)
+                                ? 185
+                                : juce::jlimit(250, 380, static_cast<int>(static_cast<float>(getHeight()) * 0.34f));
+        const int minConsoleH = juce::jmin(230, availSplit - minLibH);
+        const int maxConsoleH = juce::jmax(minConsoleH, availSplit - minLibH);
+        const float ratioBase = (ddj200SplitRatio < 0.48f) ? 0.59f : ddj200SplitRatio;
+        const float effectiveRatio = (profile == ResponsiveProfile::Standard)
+                                         ? juce::jlimit(0.54f, 0.60f, ratioBase)
+                                         : juce::jlimit(0.52f, 0.63f, ratioBase);
         const int consoleH = juce::jlimit(minConsoleH, maxConsoleH,
-                                          static_cast<int>(static_cast<float>(availSplit) * ddj200SplitRatio));
-        libHeight = juce::jmax(165, availSplit - consoleH);
+                                          static_cast<int>(static_cast<float>(availSplit) * effectiveRatio));
+        libHeight = juce::jmax(minLibH, availSplit - consoleH);
     }
     // P58: en modo ONDA la fila decks+mixer tiene altura fija (~300 px) y
     // todo lo demas va al browser (sin bajar de su minimo de 190 px).
     else if (isWavesViewVisible)
     {
-        const int bottomExtras = (isFxPanelVisible ? 54 : 0) + (isSamplerPanelVisible ? 76 : 0);
-        // F12: la fila vuelve a 300 px (P75 la habia bajado a 260 para darle
-        // 40 px al browser); con 260 el peor caso del deck (secciones + stems)
-        // no cabe y la fila KEY/BEAT GRID quedaba en ~4 px.
-        // ONDA: la franja de ondas se calcula UNA sola vez sobre el alto total
-        // (tras la top bar) y se reutiliza al colocar precisionWaves más abajo.
-        // Antes había dos cálculos (wavesH aquí y wavesHeight abajo sobre un
-        // area ya reducido) y la diferencia quedaba como hueco ocioso entre
-        // el sampler y las bandejas.
-        wavesHeight = juce::jlimit(105, 150, static_cast<int>(area.getHeight()) * 3 / 10);
+        const int bottomExtras = fxH + (isSamplerPanelVisible ? 76 : 0);
+        wavesHeight = juce::jlimit(100, 150, static_cast<int>(area.getHeight()) * 3 / 10);
         libHeight = juce::jmax(190, static_cast<int>(area.getHeight()) - wavesHeight - 6
-                                       - kWaveDeckRowHeight - bottomExtras - 8); // 8 = area.reduce(6,4)
+                                       - kWaveDeckRowHeight - bottomExtras - 8);
     }
     library.setBounds(area.removeFromBottom(libHeight));
 
-    // 3. Optional FX Strip (54px) directly below Decks/Mixer and above Library (djay Pro style)
-    if (isFxPanelVisible)
+    // 3. Optional FX Strip directly below Decks/Mixer and above Library (djay Pro style)
+    if (showFx)
     {
-        fxPanel.setBounds(area.removeFromBottom(54).reduced(6, 2));
+        const int cardMarginX = (profile == ResponsiveProfile::Expanded) ? 10 : 6;
+        fxPanel.setBounds(area.removeFromBottom(fxH).reduced(cardMarginX, 2));
     }
 
     // 3b. Optional Sampler Strip (76px) above Library
     if (isSamplerPanelVisible)
     {
-        samplerPanel.setBounds(area.removeFromBottom(76).reduced(6, 2));
+        const int cardMarginX = (profile == ResponsiveProfile::Expanded) ? 10 : 6;
+        samplerPanel.setBounds(area.removeFromBottom(76).reduced(cardMarginX, 2));
     }
 
     // 4. Center workspace: DDJ-200 console OR Deck 1 / Center Mixer / Deck 2
     if (currentLayoutMode == TopBarComponent::LayoutMode::Ddj200)
     {
-        ddj200Splitter.setBounds(area.removeFromBottom(8));
+        ddj200Splitter.setBounds(area.removeFromBottom(6));
         ddj200Console.setBounds(area);
     }
     else
     {
-        area.reduce(6, 4);
+        const int outerPadX = (profile == ResponsiveProfile::Expanded) ? 10 : 6;
+        const int outerPadY = (profile == ResponsiveProfile::Expanded) ? 6 : 4;
+        const int cardGap = (profile == ResponsiveProfile::Expanded) ? 10 : 6;
+        area.reduce(outerPadX, outerPadY);
 
-        // P48: franja de ondas full-width arriba del workspace; decks y mixer
-        // quedan debajo con el alto restante (proporciones sujetas a iteracion
-        // visual con el usuario).
         if (isWavesViewVisible)
         {
             precisionWaves.setBounds(area.removeFromTop(wavesHeight));
-            area.removeFromTop(6);
-            // F12: la fila decks+mixer usa kWaveDeckRowHeight (300 px), la misma
-            // base que libHeight; el browser se queda con el resto.
+            area.removeFromTop(cardGap);
             area = area.removeFromTop(juce::jmin(kWaveDeckRowHeight, area.getHeight()));
         }
 
-        // P60: en ONDA el centro se comprime (180 px) y las bandejas crecen.
-        int mixerWidth = isWavesViewVisible ? 372 : 508; // 96 + centro + 96
-        int deckWidth = (area.getWidth() - mixerWidth - 12) / 2;
+        int mixerWidth = isWavesViewVisible
+                             ? (profile == ResponsiveProfile::Compact ? 344 : 372)
+                             : (profile == ResponsiveProfile::Compact ? 410 : 512);
+        const int maxMixerW = juce::jmax(340, area.getWidth() / 2);
+        mixerWidth = juce::jmin(mixerWidth, maxMixerW);
+        int deckWidth = (area.getWidth() - mixerWidth - cardGap * 2) / 2;
 
         deck1.setBounds(area.removeFromLeft(deckWidth));
-        area.removeFromLeft(6);
+        area.removeFromLeft(cardGap);
 
         mixer.setBounds(area.removeFromLeft(mixerWidth));
-        area.removeFromLeft(6);
+        area.removeFromLeft(cardGap);
 
         deck2.setBounds(area);
     }
@@ -1880,9 +1990,13 @@ void MainComponent::startSmartAutomixFromBatch(const std::vector<TrackItem>& ana
 
 juce::String MainComponent::automixAiReadyMessage(size_t count) const
 {
-    return LanguageManager::trUtf8("AutoMix IA: ", "Smart AutoMix: ")
+    if (count == 0)
+        return LanguageManager::trUtf8("AutoMix activo · agrega pistas",
+                                       "AutoMix active · add tracks");
+    return LanguageManager::trUtf8("AutoMix activo · ", "AutoMix active · ")
          + juce::String((int) count)
-         + LanguageManager::trUtf8(" pistas listas", " tracks ready");
+         + LanguageManager::trUtf8(count == 1 ? " pista en cola" : " pistas en cola",
+                                   count == 1 ? " track in queue" : " tracks in queue");
 }
 
 AutomixQueueLogic::AutomixQueueDeckState MainComponent::buildAutomixQueueDeckState()
@@ -2130,8 +2244,8 @@ void MainComponent::handleAutomixQueueChanged(const std::vector<TrackItem>& newQ
         if (automixEngine != nullptr && !automixEngine->isTransitioning())
             automixEngine->setArmedStandby(automixActiveDeck);
         library.syncAutomixQueueSilently(automixPlaylist, -1, -1,
-                                         LanguageManager::trUtf8("AutoMix: en espera (agrega pistas)",
-                                                                 "AutoMix: armed (add tracks)"));
+                                         LanguageManager::trUtf8("AutoMix activo · agrega pistas",
+                                                                 "AutoMix active · add tracks"));
         return;
     }
 
@@ -2393,7 +2507,7 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
         }
 
         const juce::String statusMsg = (automixPreloadedIndex < 0 && automixPlaylist.size() <= 1)
-            ? LanguageManager::trUtf8("AutoMix IA: última pista en curso", "Smart AutoMix: final track playing")
+            ? LanguageManager::trUtf8("AutoMix activo · última pista en curso", "AutoMix active · final track playing")
             : automixAiReadyMessage(automixPlaylist.size());
         library.syncAutomixQueueSilently(automixPlaylist, automixCurrentIndex, automixPreloadedIndex, statusMsg);
         return;
@@ -2416,9 +2530,16 @@ void MainComponent::onAutomixTransitionDone(int newActiveDeckIdx)
         library.setAutomixNextIndex(-1);
         if (automixEngine != nullptr)
             automixEngine->setArmedStandby(automixActiveDeck);
-        library.setQueueMessage(LanguageManager::trUtf8(
-            "AutoMix: en espera (agrega pistas)",
-            "AutoMix: armed (add tracks)"));
+        if (automixPlaylist.empty())
+        {
+            library.setQueueMessage(LanguageManager::trUtf8(
+                "AutoMix activo · agrega pistas",
+                "AutoMix active · add tracks"));
+        }
+        else
+        {
+            library.setQueueMessage(automixAiReadyMessage(automixPlaylist.size()));
+        }
         return;
     }
 
@@ -2471,6 +2592,13 @@ void MainComponent::openSettings(int targetTab)
 
     modal->onLayoutModeSelected = [this](TopBarComponent::LayoutMode mode) {
         setLayoutMode(mode);
+    };
+    modal->onUiScaleChanged = [this](int) {
+        applyUiScaleFromSettings();
+    };
+    modal->onResponsiveProfileChanged = [this](ResponsiveProfile) {
+        hasInitializedProfile = false;
+        resized();
     };
 
     modal->onWaveformFpsChanged = [this](int fps) {
@@ -3016,7 +3144,9 @@ void MainComponent::runLivePerfDiagnostic(const juce::File& outReportFile, std::
     t->startTimer(150);
 }
 
-void MainComponent::runAutomixVisualSnapshotDiagnostic(const juce::File& outPngFile, std::function<void()> onDone)
+void MainComponent::runAutomixVisualSnapshotDiagnostic(const juce::File& outPngFile,
+                                                        std::function<void()> onDone,
+                                                        bool openCurvaMix)
 {
     auto diagDir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("discnativepro_automix_snap");
     diagDir.deleteRecursively();
@@ -3066,9 +3196,42 @@ void MainComponent::runAutomixVisualSnapshotDiagnostic(const juce::File& outPngF
     writeBeatTrack(wav2, 76.9, 96.0, false);
 
     const bool prevRgb1 = WaveformTheme::isRgbBlended(0);
+    const bool prevRgb2 = WaveformTheme::isRgbBlended(1);
     WaveformTheme::setRuntimePreviewRgbBlended(0, true);
-    setLayoutMode(TopBarComponent::LayoutMode::Ddj200, false);
+    WaveformTheme::setRuntimePreviewRgbBlended(1, true);
+    setSnapshotConsoleMode(TopBarComponent::LayoutMode::Ddj200, openCurvaMix);
     audioEngine.ensureAudioDeviceRunning();
+
+    // Poblar filas de biblioteca y cola AutoMix de demostración si está vacía
+    {
+        std::vector<TrackItem> demo;
+        struct Row { const char* title; const char* artist; const char* key; double bpm; double dur; };
+        const Row rows[] = {
+            { "Midnight Groove", "Solomun", "8A", 124.0, 228.0 },
+            { "Solar Pulse", "Black Coffee", "9A", 122.5, 245.0 },
+            { "Velvet Horizon", "Dixon", "8B", 125.2, 212.0 },
+            { "Neon Skyline", "RUFUS DU SOL", "7A", 121.0, 260.0 },
+            { "Deep Echoes", "Tale Of Us", "6A", 124.0, 236.0 },
+            { "Amber Dawn", "Kiasmos", "9B", 120.0, 250.0 },
+            { "Pulse Drive", "Jamie Jones", "10A", 126.0, 218.0 },
+            { "Club Mirage", "Stephan Bodzin", "8A", 123.5, 274.0 }
+        };
+        for (int i = 0; i < 8; ++i)
+        {
+            TrackItem item;
+            item.id = "snap_" + juce::String(i);
+            item.title = rows[i].title;
+            item.artist = rows[i].artist;
+            item.album = "Midnight Sessions";
+            item.key = rows[i].key;
+            item.bpm = rows[i].bpm;
+            item.duration = rows[i].dur;
+            item.rating = (i % 4) + 2;
+            item.file = diagDir.getChildFile("demo_" + juce::String(i) + ".wav");
+            demo.push_back(std::move(item));
+        }
+        library.setSnapshotDemoData(demo, 6);
+    }
 
     auto& d1 = audioEngine.getDeck(0);
     auto& d2 = audioEngine.getDeck(1);
@@ -3100,14 +3263,16 @@ void MainComponent::runAutomixVisualSnapshotDiagnostic(const juce::File& outPngF
         bool captured { false };
         juce::File dir;
         juce::File outPng;
-        bool prevRgb { false };
+        bool prevRgb1 { false };
+        bool prevRgb2 { false };
         std::function<void()> finishCb;
         std::unique_ptr<juce::Timer> driver;
     };
     auto state = std::make_shared<SnapState>();
     state->dir = diagDir;
     state->outPng = outPngFile;
-    state->prevRgb = prevRgb1;
+    state->prevRgb1 = prevRgb1;
+    state->prevRgb2 = prevRgb2;
     state->finishCb = std::move(onDone);
 
     auto safeThis = juce::Component::SafePointer<MainComponent>(this);
@@ -3156,7 +3321,8 @@ void MainComponent::runAutomixVisualSnapshotDiagnostic(const juce::File& outPngF
             d2.pause();
             d1.unloadFile();
             d2.unloadFile();
-            WaveformTheme::setRuntimePreviewRgbBlended(0, state->prevRgb);
+            WaveformTheme::setRuntimePreviewRgbBlended(0, state->prevRgb1);
+            WaveformTheme::setRuntimePreviewRgbBlended(1, state->prevRgb2);
             state->dir.deleteRecursively();
             if (state->finishCb)
                 state->finishCb();
