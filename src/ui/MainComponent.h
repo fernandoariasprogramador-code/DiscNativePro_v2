@@ -121,6 +121,7 @@ private:
     std::unique_ptr<AutomixTransitionEngine> automixEngine;
     std::vector<TrackItem> automixPlaylist;
     std::vector<AutomixTransitionRecipe> automixRecipes;
+    std::vector<AutomixQueueLogic::PlayedHistoryEntry> automixPlayedHistory;
     int automixCurrentIndex { -1 };
     int automixPreloadedIndex { -1 };
     bool automixActive { false };
@@ -164,6 +165,7 @@ private:
     void stopAutomix(bool clearQueue = false);
     void onAutomixTransitionDone(int newActiveDeckIdx);
     void startSmartAutomix();
+    void sortAutomixQueueManually();
     void startSmartAutomixFromBatch(const std::vector<TrackItem>& analyzedTracks, bool useAI);
     juce::String automixAiReadyMessage(size_t count) const;
     AutomixQueueLogic::AutomixQueueDeckState buildAutomixQueueDeckState();

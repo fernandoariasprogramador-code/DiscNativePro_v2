@@ -126,7 +126,9 @@ public:
     void syncAutomixQueueSilently(std::vector<TrackItem> syncedQueue,
                                   int playingIndex,
                                   int nextIndex,
-                                  const juce::String& statusMsg = {});
+                                  const juce::String& statusMsg = {},
+                                  bool scrollToTop = false);
+    void queueTracksForBackgroundAnalysis(const std::vector<juce::File>& files);
     void setAutomixRunning(bool running);
     void setAutomixPlayingIndex(int index);
     void setAutomixNextIndex(int index);
@@ -184,6 +186,7 @@ public:
     std::function<void(const std::vector<TrackItem>&)> onStartAutomix;
     std::function<void()> onStopAutomix;
     std::function<void()> onSmartAutomix;
+    std::function<void()> onSortAutomixQueue;
     std::function<void()> onRecommendedAutomix;
     std::function<void(const std::vector<TrackItem>& analyzedTracks, bool useAI)> onAutomixTracksReady;
     std::function<void(const std::vector<TrackItem>&, AutomixQueueChangeReason)> onAutomixQueueChanged;

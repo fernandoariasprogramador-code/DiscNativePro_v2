@@ -1,3 +1,25 @@
+## AutoMix: Historial Oculto (`playedHistory`) + Cola Activa Limpia + Ordenamiento `✦ Ordenar` Sin Zigzag
+
+### 1. Diagnóstico raíz encontrado en código
+1. **Pistas reproducidas y `#15` arriba sin `NEXT`:** en [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp), la retirada de la entrada saliente en `onAutomixTransitionDone()` / fin de última pista / `startAutomix()` dependía únicamente de `if (automixAiMode)`. En modo normal (`automixAiMode == false`, al pulsar `Iniciar`), la cola retenía todas las pistas ya reproducidas; además `AutomixQueueView::ListContentComponent::updateRows()` en [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) reordenaba visualmente `ON AIR` arriba pero pintaba `juce::String(rowIndex + 1)` del vector completo (mostrando `#15` arriba de `#1..#7`), y `loadNextValidAutomixTrack()` no envolvía el índice si quedaban pendientes anteriores al `ON AIR`.
+2. **Botón `✦ Ordenar` y zigzag de BPM:** `smartAutomixBtn.onClick` en [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp) hacía retorno temprano silencioso cuando `automixRunning == true` (y si estaba detenido lanzaba AutoMix automáticamente en lugar de solo ordenar), mientras que el encadenado delegaba en `AIService::scoreLocalCandidates` / `orderCandidatesChain` donde el peso de artista (`+60`/`+45`) y carpeta (`+35`) más escalones planos de BPM (`<=4%: +25`) permitían saltos bruscos de zigzag (`148 → 143 → 146.1 → 138.3 → 147.6 → 141`).
+
+### 2. Cambios aplicados (sin tocar Spleeter, StretchAdapter, ondas ni fase/BPM de transición)
+- **Historial oculto y cola limpia ([AutomixQueueLogic.h](file:///d:/Nacho%20DEV/DJ/src/services/AutomixQueueLogic.h), [MainComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.h), [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp), [AutomixRecommendedService.h](file:///d:/Nacho%20DEV/DJ/src/services/AutomixRecommendedService.h)):**
+  - Agregada `PlayedHistoryEntry`, `archivePlayedEntry()`, `purgePlayedBeforeOnAirToHistory()` y `automixPlayedHistory`.
+  - Al completarse `onAutomixTransitionDone()` (`D1 → D2` y `D2 → D1`), finalizar última pista o iniciar AutoMix, las pistas salientes/reproducidas pasan a `automixPlayedHistory` (oculta) y salen de la cola activa visible sin depender de `automixAiMode`, protegiendo siempre `Deck 1` / `Deck 2` (`entryId` exacto ante duplicados) y sin archivar en `Parar` manual.
+  - `loadNextValidAutomixTrack()` ahora busca con wrap-around sobre pendientes activas para no dejar sin badge `NEXT`; `AutomixQueueView` pinta ícono `Play` verde en `ON AIR` y numeración secuencial `1, 2, 3...` sobre `NEXT` y pendientes reales.
+  - `Recomendados` excluye rutas presentes en `playedHistory` salvo que no queden otras opciones compatibles.
+- **Motor central `sortPendingQueue` y conexión real de `✦ Ordenar` ([AutomixQueueLogic.h](file:///d:/Nacho%20DEV/DJ/src/services/AutomixQueueLogic.h), [LibraryComponent.h](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.h), [LibraryComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/LibraryComponent.cpp), [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp)):**
+  - Centralizado `AutomixQueueLogic::sortPendingQueue(anchorTrack, pendingTracks, pitchRangePct)` con costo cuadrático de BPM (`×1` primero, `×2/÷2` penalizado), afinidad Camelot subordinada a saltos grandes de BPM, penalización anti-zigzag por cambio de dirección, desempate por variedad de artista, arranque cercano al percentil ~27.5 % cuando no hay deck cargado, mejora local 2-opt (`N <= 100`) y pistas `BPM <= 0` siempre al final en su orden relativo (encoladas al scanner BPM/Key de fondo, nunca Spleeter).
+  - Conectado `✦ Ordenar` (`sortAutomixQueueManually()`) funcionando tanto con AutoMix detenido como activo, habilitado desde `>= 2` pendientes y preservando intactos los platos y `activePlan` de `ON AIR` y `NEXT`.
+
+### 3. Verificación final
+- **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: `0` errores y `0` warnings.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED`, incluyendo Sección `32`:
+  - `[SORT_BENCHMARK] before=[148.0 -> 143.0 -> 143.0 -> 146.1 -> 138.3 -> 147.6 -> 141.0] after=[148.0 -> 147.6 -> 146.1 -> 143.0 -> 143.0 -> 141.0 -> 138.3] maxStep=3.1 reversals=0`
+  - Pruebas de `playedHistory` (`D1 → D2` y `D2 → D1`, duplicados por `entryId`), exclusión en `Recomendados` y protección `ON AIR` / `NEXT` con pistas `BPM == 0` al final.
+
 ## Recomendados: Selector de Dirección de Ritmo (`↓ Bajar ritmo` / `= Mantener` / `↑ Subir ritmo`)
 
 ### 1. Cambios aplicados (limitados al motor puro de recomendaciones, diálogo y tests)

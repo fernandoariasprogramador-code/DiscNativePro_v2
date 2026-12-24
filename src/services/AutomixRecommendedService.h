@@ -542,14 +542,16 @@ inline int computeDirectionalStructureTiebreak(const CachedTrackMetadata& meta,
     return juce::jmin(4, delta);
 }
 
-inline RecommendationBatch recommendTopTracks(
+namespace detail
+{
+inline RecommendationBatch recommendTopTracksCore(
     const std::vector<CachedTrackCandidate>& candidates,
     const std::unordered_set<juce::String>& excludedPaths,
     const RecommendedSeedInfo& seed,
-    double pitchRangePct = 10.0,
-    int maxResults = 10,
-    const juce::File& excludedTempFolder = {},
-    RhythmDirection direction = RhythmDirection::Keep)
+    double pitchRangePct,
+    int maxResults,
+    const juce::File& excludedTempFolder,
+    RhythmDirection direction)
 {
     RecommendationBatch batch;
     batch.usedSeed = seed;
@@ -918,6 +920,40 @@ inline RecommendationBatch recommendTopTracks(
         batch.items.push_back(chosen.result);
     }
 
+    return batch;
+}
+} // namespace detail
+
+inline RecommendationBatch recommendTopTracks(
+    const std::vector<CachedTrackCandidate>& candidates,
+    const std::unordered_set<juce::String>& excludedPaths,
+    const RecommendedSeedInfo& seed,
+    double pitchRangePct = 10.0,
+    int maxResults = 10,
+    const juce::File& excludedTempFolder = {},
+    RhythmDirection direction = RhythmDirection::Keep,
+    const std::vector<AutomixQueueLogic::PlayedHistoryEntry>& playedHistory = {})
+{
+    if (playedHistory.empty())
+        return detail::recommendTopTracksCore(candidates, excludedPaths, seed,
+                                              pitchRangePct, maxResults, excludedTempFolder, direction);
+
+    auto withHistory = excludedPaths;
+    for (const auto& ph : playedHistory)
+    {
+        const auto k = ph.normalizedPathKey.isNotEmpty()
+            ? ph.normalizedPathKey
+            : AutomixQueueLogic::normalizePathKey(ph.file);
+        if (k.isNotEmpty())
+            withHistory.insert(k);
+    }
+
+    auto batch = detail::recommendTopTracksCore(candidates, withHistory, seed,
+                                                pitchRangePct, maxResults, excludedTempFolder, direction);
+    // Solo si no queda ninguna opción fuera del historial reproducido, permitir fallback sin repetir decks/cola
+    if (batch.items.empty())
+        batch = detail::recommendTopTracksCore(candidates, excludedPaths, seed,
+                                               pitchRangePct, maxResults, excludedTempFolder, direction);
     return batch;
 }
 } // namespace AutomixRecommended

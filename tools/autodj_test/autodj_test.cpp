@@ -3390,17 +3390,17 @@ int main(int argc, char** argv)
                   "AutomixIA Queue Batch: runs sorter once for entire batch using ON AIR seed and retains duplicates + unanalyzed tracks");
         }
 
-        // 29C: Modo Automix normal/manual (aiMode=false) NO borra pistas ya reproducidas
+        // 29C: AutoMix activo (aiMode=false o true) archiva la saliente en playedHistory y la quita de la cola visible
         {
-            std::vector<AutomixQueueLogic::AutomixQueueNode> manualQ = {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> activeQ = {
                 makeNode(200, fA, "TrackA", 128.0, "8A"),
                 makeNode(201, fB, "TrackB", 130.0, "8A")
             };
-            constexpr bool aiMode = false;
-            if (aiMode)
-                AutomixQueueLogic::removeOutgoingPlayedEntry(manualQ, 200, fA);
-            check(manualQ.size() == 2 && manualQ[0].queueEntryId == 200 && manualQ[1].queueEntryId == 201,
-                  "Automix Normal (non-AI mode): retains outgoing track in queue history after transition");
+            std::vector<AutomixQueueLogic::PlayedHistoryEntry> hist;
+            const bool archived = AutomixQueueLogic::archivePlayedEntry(activeQ, hist, 200, fA, 201, fB);
+            check(archived && activeQ.size() == 1 && activeQ[0].queueEntryId == 201
+                  && hist.size() == 1 && hist[0].entryId == 200,
+                  "Automix Active Queue: archives outgoing track to playedHistory and keeps active queue clean");
         }
 
         qEngine.shutdown();
@@ -4003,6 +4003,327 @@ int main(int argc, char** argv)
         d2.pause();
         pEngine.shutdown();
         pDir.deleteRecursively();
+    }
+
+    // -----------------------------------------------------------------
+    // Section 32: AutoMix Played History + Recommender Exclusion + Anti-Zigzag Sort
+    // -----------------------------------------------------------------
+    {
+        const auto s32Dir = tempRoot.getChildFile("sec32_history_sort");
+        s32Dir.deleteRecursively();
+        s32Dir.createDirectory();
+
+        const auto f1 = s32Dir.getChildFile("s1_128.wav");
+        const auto f2 = s32Dir.getChildFile("s2_129.wav");
+        const auto f3 = s32Dir.getChildFile("s3_130.wav");
+        const auto fExtra = s32Dir.getChildFile("s4_extra_129.wav");
+
+        auto writeBeatTrack32 = [](const juce::File& file, double bpm, double durSec) {
+            constexpr double sr = 48000.0;
+            const double beatSec = 60.0 / bpm;
+            juce::WavAudioFormat wf;
+            if (auto out = file.createOutputStream())
+            {
+                std::unique_ptr<juce::AudioFormatWriter> w(wf.createWriterFor(out.release(), sr, 2, 16, {}, 0));
+                if (w != nullptr)
+                {
+                    constexpr int chunk = 48000;
+                    juce::AudioBuffer<float> buf(2, chunk);
+                    const int total = static_cast<int>(durSec * sr);
+                    for (int off = 0; off < total; off += chunk)
+                    {
+                        const int n = juce::jmin(chunk, total - off);
+                        for (int i = 0; i < n; ++i)
+                        {
+                            const double t = static_cast<double>(off + i) / sr;
+                            const double bPos = std::fmod(t, beatSec);
+                            const float kick = (bPos < 0.08)
+                                ? static_cast<float>(0.65 * std::exp(-bPos * 35.0) * std::sin(juce::MathConstants<double>::twoPi * 60.0 * bPos))
+                                : 0.0f;
+                            const float pad = static_cast<float>(0.22 * std::sin(juce::MathConstants<double>::twoPi * 330.0 * t));
+                            buf.setSample(0, i, juce::jlimit(-0.95f, 0.95f, kick + pad));
+                            buf.setSample(1, i, juce::jlimit(-0.95f, 0.95f, kick + pad));
+                        }
+                        w->writeFromAudioSampleBuffer(buf, 0, n);
+                    }
+                }
+            }
+        };
+
+        writeBeatTrack32(f1, 128.0, 26.0);
+        writeBeatTrack32(f2, 129.0, 26.0);
+        writeBeatTrack32(f3, 130.0, 26.0);
+        writeBeatTrack32(fExtra, 129.2, 26.0);
+
+        struct HeadlessAudioIODevice32 final : public juce::AudioIODevice
+        {
+            explicit HeadlessAudioIODevice32(double sr, int bs)
+                : juce::AudioIODevice("Headless32", "Headless"), sampleRate(sr), blockSize(bs)
+            {
+                activeOut.setRange(0, 2, true);
+            }
+            juce::StringArray getOutputChannelNames() override { return { "Out L", "Out R" }; }
+            juce::StringArray getInputChannelNames() override { return {}; }
+            juce::Array<double> getAvailableSampleRates() override { return { sampleRate }; }
+            juce::Array<int> getAvailableBufferSizes() override { return { blockSize }; }
+            int getDefaultBufferSize() override { return blockSize; }
+            juce::String open(const juce::BigInteger&, const juce::BigInteger&, double sr, int bs) override
+            {
+                sampleRate = sr;
+                blockSize = bs;
+                return {};
+            }
+            void close() override {}
+            bool isOpen() override { return true; }
+            void start(juce::AudioIODeviceCallback*) override {}
+            void stop() override {}
+            bool isPlaying() override { return true; }
+            juce::String getLastError() override { return {}; }
+            int getCurrentBufferSizeSamples() override { return blockSize; }
+            double getCurrentSampleRate() override { return sampleRate; }
+            int getCurrentBitDepth() override { return 32; }
+            juce::BigInteger getActiveOutputChannels() const override { return activeOut; }
+            juce::BigInteger getActiveInputChannels() const override { return activeIn; }
+            int getOutputLatencyInSamples() override { return 0; }
+            int getInputLatencyInSamples() override { return 0; }
+            double sampleRate { 48000.0 };
+            int blockSize { 512 };
+            juce::BigInteger activeOut, activeIn;
+        };
+
+        AudioEngine q32Engine;
+        HeadlessAudioIODevice32 dev32(48000.0, 512);
+        q32Engine.initialiseForHeadlessTest(&dev32);
+        q32Engine.getMixer().setMasterVolume(1.0f);
+        q32Engine.getMixer().getChannel(0).volumeFader.store(1.0f);
+        q32Engine.getMixer().getChannel(1).volumeFader.store(1.0f);
+
+        auto mkNode = [](juce::uint64 id, const juce::File& file, const juce::String& title,
+                         const juce::String& artist, double bpm, const juce::String& key) {
+            AutomixQueueLogic::AutomixQueueNode n;
+            n.queueEntryId = id;
+            n.file = file;
+            n.title = title;
+            n.artist = artist;
+            n.bpm = bpm;
+            n.key = key;
+            return n;
+        };
+
+        // 32A: D1->D2 y D2->D1 archivan saliente en playedHistory, bajan contador, mantienen duplicado y avanzan ON AIR/NEXT
+        {
+            q32Engine.getDeck(0).loadFile(f1);
+            q32Engine.getDeck(0).setGridBpm(128.0);
+            q32Engine.getDeck(0).setFirstBeatOffset(0.0);
+            q32Engine.getDeck(0).setManualMixOutSeconds(10.0, false);
+            q32Engine.getDeck(0).setPosition(9.0, false);
+            q32Engine.getDeck(0).play();
+
+            q32Engine.getDeck(1).loadFile(f2);
+            q32Engine.getDeck(1).setGridBpm(129.0);
+            q32Engine.getDeck(1).setFirstBeatOffset(0.0);
+            q32Engine.setCrossfader(-1.0f, true);
+
+            std::vector<AutomixQueueLogic::AutomixQueueNode> q = {
+                mkNode(501, f1, "Track1", "DJ A", 128.0, "8A"),
+                mkNode(502, f2, "Track2", "DJ B", 129.0, "8A"),
+                mkNode(503, f3, "Track3", "DJ C", 130.0, "8A"),
+                mkNode(504, f1, "Track1 Dup", "DJ A", 128.0, "8A")
+            };
+            std::vector<AutomixQueueLogic::PlayedHistoryEntry> playedHistory;
+
+            AutomixTransitionEngine am(q32Engine);
+            AutomixTransitionRecipe rec;
+            rec.preferredBeats = 8;
+            juce::uint64 onAirId = 501;
+            juce::uint64 nextId = 502;
+            int activeDeck = 0;
+            bool done1 = false;
+
+            am.onTransitionComplete = [&](int newActiveIdx) {
+                const int prevOutIdx = (newActiveIdx == 0) ? 1 : 0;
+                const auto outFile = q32Engine.getDeck(prevOutIdx).getCurrentFile();
+                const auto inFile = q32Engine.getDeck(newActiveIdx).getCurrentFile();
+                AutomixQueueLogic::archivePlayedEntry(q, playedHistory, onAirId, outFile, nextId, inFile);
+                onAirId = nextId;
+                nextId = 0;
+                activeDeck = newActiveIdx;
+                done1 = true;
+            };
+            am.startMonitoring(0, 1, rec);
+
+            double simSec = 0.0;
+            juce::AudioBuffer<float> buf(2, 512);
+            auto pumpStep = [&]() {
+                float* outPtrs[2] = { buf.getWritePointer(0), buf.getWritePointer(1) };
+                buf.clear();
+                const juce::AudioIODeviceCallbackContext ctx{};
+                q32Engine.audioDeviceIOCallbackWithContext(nullptr, 0, outPtrs, 2, 512, ctx);
+                simSec += 512.0 / 48000.0;
+                am.updateAtMs(static_cast<juce::uint32>(std::llround(simSec * 1000.0)));
+            };
+            for (int step = 0; step < 1200 && !done1; ++step)
+                pumpStep();
+
+            const bool onAirAdvancedTo502 = (AutomixQueueLogic::findEntryIndex(q, onAirId, {}, -1, false) == 0 && onAirId == 502);
+            const bool dupRemains = (AutomixQueueLogic::findEntryIndex(q, 504, {}, -1, false) >= 0);
+            const bool outArchived = (playedHistory.size() == 1 && playedHistory[0].entryId == 501);
+            check(done1 && activeDeck == 1 && q.size() == 3 && onAirAdvancedTo502 && dupRemains && outArchived,
+                  "Sec32 PlayedHistory (D1->D2): outgoing id=501 archived, active count 4->3, ON AIR=502, duplicate id=504 kept");
+
+            // D2 -> D1
+            nextId = 503;
+            q32Engine.getDeck(0).loadFile(f3);
+            q32Engine.getDeck(0).setGridBpm(130.0);
+            q32Engine.getDeck(0).setFirstBeatOffset(0.0);
+            q32Engine.getDeck(1).setManualMixOutSeconds(10.0, false);
+            q32Engine.getDeck(1).setPosition(9.0, false);
+            q32Engine.setCrossfader(1.0f, true);
+            bool done2 = false;
+            am.onTransitionComplete = [&](int newActiveIdx) {
+                const int prevOutIdx = (newActiveIdx == 0) ? 1 : 0;
+                const auto outFile = q32Engine.getDeck(prevOutIdx).getCurrentFile();
+                const auto inFile = q32Engine.getDeck(newActiveIdx).getCurrentFile();
+                AutomixQueueLogic::archivePlayedEntry(q, playedHistory, onAirId, outFile, nextId, inFile);
+                onAirId = nextId;
+                nextId = 0;
+                activeDeck = newActiveIdx;
+                done2 = true;
+            };
+            am.startMonitoring(1, 0, rec);
+            for (int step = 0; step < 1200 && !done2; ++step)
+                pumpStep();
+
+            check(done2 && activeDeck == 0 && q.size() == 2 && playedHistory.size() == 2
+                  && playedHistory[1].entryId == 502 && onAirId == 503,
+                  "Sec32 PlayedHistory (D2->D1): outgoing id=502 archived, active count 3->2, ON AIR=503");
+
+            am.stop();
+            q32Engine.getDeck(0).pause();
+            q32Engine.getDeck(1).pause();
+
+            // 32B: Recomendados excluye rutas en playedHistory salvo que no queden otras opciones
+            AutomixRecommended::CachedTrackCandidate cPlayed;
+            cPlayed.file = f1;
+            cPlayed.meta.title = "Track1";
+            cPlayed.meta.artist = "DJ A";
+            cPlayed.meta.bpm = 128.0;
+            cPlayed.meta.key = "8A";
+            cPlayed.meta.duration = 200.0;
+            cPlayed.meta.fileSizeBytes = f1.getSize();
+
+            AutomixRecommended::CachedTrackCandidate cAlt;
+            cAlt.file = fExtra;
+            cAlt.meta.title = "Extra Match";
+            cAlt.meta.artist = "DJ D";
+            cAlt.meta.bpm = 129.2;
+            cAlt.meta.key = "8A";
+            cAlt.meta.duration = 210.0;
+            cAlt.meta.fileSizeBytes = fExtra.getSize();
+
+            AutomixRecommended::RecommendedSeedInfo seedRec;
+            seedRec.valid = true;
+            seedRec.file = f3;
+            seedRec.title = "Track3";
+            seedRec.artist = "DJ C";
+            seedRec.bpm = 130.0;
+            seedRec.key = "8A";
+
+            const auto excludedNow = AutomixRecommended::buildExcludedPathSet(
+                { true, f3, "Track3", "DJ C", 130.0, "8A", 0.5f }, {}, {}, seedRec);
+            const auto recWithAlt = AutomixRecommended::recommendTopTracks(
+                { cPlayed, cAlt }, excludedNow, seedRec, 10.0, 10, {}, AutomixRecommended::RhythmDirection::Keep, playedHistory);
+            check(recWithAlt.items.size() == 1 && recWithAlt.items[0].file == fExtra,
+                  "Sec32 Recommended: excludes tracks in playedHistory when unplayed alternatives exist");
+
+            const auto recOnlyHistoryLeft = AutomixRecommended::recommendTopTracks(
+                { cPlayed }, excludedNow, seedRec, 10.0, 10, {}, AutomixRecommended::RhythmDirection::Keep, playedHistory);
+            check(recOnlyHistoryLeft.items.size() == 1 && recOnlyHistoryLeft.items[0].file == f1,
+                  "Sec32 Recommended: falls back cleanly when only playedHistory options remain");
+        }
+
+        // 32C: Benchmark exacto zigzag [148.0, 143.0, 143.0, 146.1, 138.3, 147.6, 141.0] con seed=148 BPM
+        {
+            const std::vector<double> rawBpms = { 148.0, 143.0, 143.0, 146.1, 138.3, 147.6, 141.0 };
+            std::vector<AutomixQueueLogic::AutomixQueueNode> pending;
+            for (size_t i = 0; i < rawBpms.size(); ++i)
+            {
+                // Dar intencionalmente mismo artista y misma key a pares lejanos para probar que BPM cuadrático domina
+                const juce::String art = (i == 1 || i == 4) ? "RODRIGO" : ("Artist" + juce::String((int) i));
+                const juce::String key = (i == 1) ? "8A" : ((i == 5) ? "3B" : "8A");
+                pending.push_back(mkNode(600 + i, s32Dir.getChildFile("b_" + juce::String((int) i) + ".wav"),
+                                         "T" + juce::String((int) i), art, rawBpms[i], key));
+            }
+
+            AutomixQueueLogic::AutomixQueueSeed seed148;
+            seed148.bpm = 148.0;
+            seed148.key = "8A";
+            seed148.artist = "SeedArtist";
+
+            const auto sortedIdx = AutomixQueueLogic::sortPendingQueue(seed148, pending, 10.0);
+            std::vector<double> afterBpms;
+            for (size_t idx : sortedIdx)
+                afterBpms.push_back(pending[idx].bpm);
+
+            double maxStepBpm = 0.0;
+            int reversals = 0;
+            int prevDir = 0;
+            double prevVal = seed148.bpm;
+            juce::String beforeStr, afterStr;
+            for (size_t i = 0; i < rawBpms.size(); ++i)
+                beforeStr += (i ? " -> " : "") + juce::String(rawBpms[i], 1);
+            for (size_t i = 0; i < afterBpms.size(); ++i)
+            {
+                afterStr += (i ? " -> " : "") + juce::String(afterBpms[i], 1);
+                const double diff = afterBpms[i] - prevVal;
+                maxStepBpm = std::max(maxStepBpm, std::abs(diff));
+                int dir = 0;
+                if (diff > 0.1) dir = 1;
+                else if (diff < -0.1) dir = -1;
+                if (prevDir != 0 && dir != 0 && dir != prevDir)
+                    ++reversals;
+                if (dir != 0)
+                    prevDir = dir;
+                prevVal = afterBpms[i];
+            }
+            std::printf("[SORT_BENCHMARK] before=[%s] after=[%s] maxStep=%.1f reversals=%d\n",
+                        beforeStr.toRawUTF8(), afterStr.toRawUTF8(), maxStepBpm, reversals);
+
+            check(afterBpms.size() == rawBpms.size() && maxStepBpm <= 5.0 && reversals == 0 && afterBpms != rawBpms,
+                  "Sec32 Sort Benchmark (148..138.3): smooth monotonic order with maxStep <= 5 BPM and 0 zigzag reversals",
+                  juce::String::formatted("after=[%s] maxStep=%.1f rev=%d", afterStr.toRawUTF8(), maxStepBpm, reversals));
+        }
+
+        // 32D: Sort con AutoMix detenido/activo preserva ON AIR y NEXT y deja BPM==0 al final
+        {
+            std::vector<AutomixQueueLogic::AutomixQueueNode> qMix = {
+                mkNode(700, f1, "OnAir", "A1", 128.0, "8A"),
+                mkNode(701, f2, "Next", "A2", 148.0, "9A"),
+                mkNode(702, s32Dir.getChildFile("u0.wav"), "NoBpm1", "A3", 0.0, "--"),
+                mkNode(703, s32Dir.getChildFile("z1.wav"), "Slow", "A4", 138.3, "8A"),
+                mkNode(704, s32Dir.getChildFile("z2.wav"), "FastClose", "A5", 147.6, "9A"),
+                mkNode(705, s32Dir.getChildFile("u1.wav"), "NoBpm2", "A6", 0.0, "--")
+            };
+            AutomixQueueLogic::AutomixQueueDeckState st;
+            st.onAirEntryId = 700;
+            st.nextEntryId = 701;
+            st.onAirDeckFile = f1;
+            st.nextDeckFile = f2;
+            st.hasOnAirSeed = true;
+            st.onAirSeed = { "OnAir", "A1", 128.0, "8A", "" };
+            st.hasNextSeed = true;
+            st.nextSeed = { "Next", "A2", 148.0, "9A", "" };
+
+            const auto out = AutomixQueueLogic::reorderPendingInAutomixAiMode(qMix, st, {}, 10.0);
+            check(out.onAirIndex == 0 && out.nextIndex == 1
+                  && qMix[0].queueEntryId == 700 && qMix[1].queueEntryId == 701
+                  && qMix[2].queueEntryId == 704 && qMix[3].queueEntryId == 703
+                  && qMix[4].queueEntryId == 702 && qMix[5].queueEntryId == 705,
+                  "Sec32 Sort: anchors ON AIR + NEXT intact, ranks 147.6 before 138.3, and places BPM==0 tracks last in order");
+        }
+
+        q32Engine.shutdown();
+        s32Dir.deleteRecursively();
     }
 
     StemSeparationService::getInstance().shutdown();

@@ -406,9 +406,10 @@ public:
             return {};
         }
 
-        RowItem(LibraryComponent& parentLibrary, int index, const TrackItem& item, bool isPlaying, bool isNext)
-            : owner(parentLibrary), rowIndex(index), track(item), playing(isPlaying), next(isNext),
-              ytVideoId(extractTempYouTubeId(item))
+        RowItem(LibraryComponent& parentLibrary, int index, int visualOrder,
+                const TrackItem& item, bool isPlaying, bool isNext)
+            : owner(parentLibrary), rowIndex(index), displayOrder(visualOrder), track(item),
+              playing(isPlaying), next(isNext), ytVideoId(extractTempYouTubeId(item))
         {
             deleteBtn.onClick = [this]() {
                 owner.deleteTrackFromAutomixQueue(rowIndex);
@@ -522,12 +523,21 @@ public:
                 g.drawRoundedRectangle(itemRect.toFloat().reduced(0.5f), 4.0f, 1.3f);
             }
 
-            // Track number
-            g.setColour(playing ? UiPalette::liveGreenBright
-                                : (next ? UiPalette::hwActiveLed : UiPalette::textMuted));
-            g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+            // Posición visual coherente: icono Play en ON AIR y numeración secuencial 1, 2, 3... en pendientes
             auto numArea = itemRect;
-            g.drawText(juce::String(rowIndex + 1), numArea.removeFromLeft(20).reduced(2, 0), juce::Justification::centred, false);
+            auto numBox = numArea.removeFromLeft(20).reduced(2, 0);
+            if (playing)
+            {
+                LucideIcons::draw(g, LucideIcons::IconType::Play,
+                                  numBox.toFloat().withSizeKeepingCentre(9.5f, 9.5f),
+                                  UiPalette::liveGreenBright, 1.8f);
+            }
+            else
+            {
+                g.setColour(next ? UiPalette::hwActiveLed : UiPalette::textMuted);
+                g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+                g.drawText(juce::String(displayOrder), numBox, juce::Justification::centred, false);
+            }
 
             // Delete button (+ optional Save-to-disk button for cached YouTube) on the right
             numArea.removeFromRight(20);
@@ -594,6 +604,7 @@ public:
     private:
         LibraryComponent& owner;
         int rowIndex;
+        int displayOrder { 1 };
         TrackItem track;
         bool playing { false };
         bool next { false };
@@ -641,12 +652,14 @@ public:
                     orderedIndices.push_back(i);
             }
 
+            int nextPendingNumber = 1;
             for (int idx : orderedIndices)
             {
                 const auto& item = libOwner.automixQueue[static_cast<size_t>(idx)];
                 const bool isPlaying = (libOwner.automixRunning && idx == playIdx);
                 const bool isNext = (libOwner.automixRunning && !isPlaying && idx == nextIdx);
-                auto r = std::make_unique<RowItem>(libOwner, idx, item, isPlaying, isNext);
+                const int visualOrder = isPlaying ? -1 : nextPendingNumber++;
+                auto r = std::make_unique<RowItem>(libOwner, idx, visualOrder, item, isPlaying, isNext);
                 addAndMakeVisible(*r);
                 rows.push_back(std::move(r));
             }
@@ -705,7 +718,7 @@ public:
         addAndMakeVisible(viewport);
     }
 
-    void updateContent()
+    void updateContent(bool forceScrollTop = false)
     {
         bool hasItems = !owner.automixQueue.empty();
         viewport.setVisible(hasItems);
@@ -715,7 +728,7 @@ public:
             int totalH = contentComp.calculateTotalHeight();
             const int sbW = viewport.getScrollBarThickness();
             contentComp.setSize(std::max(10, viewport.getWidth() - sbW - 2), totalH);
-            if (owner.automixRunning)
+            if (owner.automixRunning || forceScrollTop)
                 viewport.setViewPosition(0, 0);
         }
         repaint();
@@ -2084,15 +2097,15 @@ LibraryComponent::LibraryComponent(juce::AudioFormatManager& fm)
                                      UiPalette::hwActiveLed,
                                      UiPalette::hwKeyBorder);
     smartAutomixBtn.onClick = [this]() {
-        if (smartBusy || automixGateBusy || automixRunning)
+        if (smartBusy || automixGateBusy)
             return;
-        if (!automixQueue.empty())
-            ensureTracksAnalyzedAndRun(automixQueue, true);
-        else
-            startAutomixFromActiveFolder(true);
+        if (onSortAutomixQueue)
+            onSortAutomixQueue();
+        else if (onSmartAutomix)
+            onSmartAutomix();
     };
     addAndMakeVisible(smartAutomixBtn);
-    smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordenar cola con IA", "AI-order the queue"));
+    smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordenar cola por ritmo y tonalidad", "Sort queue by tempo and key"));
 
     recommendedAutomixBtn.setIcon(LucideIcons::IconType::Sparkles, 11.0f);
     recommendedAutomixBtn.setFontSize(10.5f);
@@ -2614,7 +2627,6 @@ void LibraryComponent::refreshLanguage()
 
     smartAutomixBtn.setText(smartBusy ? LanguageManager::trUtf8("IA…", "AI…")
                                       : LanguageManager::trUtf8("Ordenar", "Order"));
-    smartAutomixBtn.setTooltip(LanguageManager::trUtf8("Ordenar cola con IA", "AI-order the queue"));
     recommendedAutomixBtn.setText(LanguageManager::trUtf8("Rec.", "Rec."));
     recommendedAutomixBtn.setTooltip(LanguageManager::trUtf8(
         "Ver pistas recomendadas compatibles cacheadas en tus discos",
@@ -4039,12 +4051,29 @@ void LibraryComponent::updateAutomixPanelWidgets()
 {
     const bool show = automixPanelVisible() && !automixPanelHidden;
     const bool busy = smartBusy || automixGateBusy;
+    int anchoredCount = 0;
+    if (automixRunning)
+    {
+        const int total = static_cast<int>(automixQueue.size());
+        if (automixPlayingIndex >= 0 && automixPlayingIndex < total)
+            ++anchoredCount;
+        if (automixNextIndex >= 0 && automixNextIndex < total && automixNextIndex != automixPlayingIndex)
+            ++anchoredCount;
+    }
+    const int pendingCount = std::max(0, static_cast<int>(automixQueue.size()) - anchoredCount);
+    const bool canSort = !busy && pendingCount >= 2;
+
     automixHeader.setVisible(show);
     startAutomixBtn.setVisible(show);
     smartAutomixBtn.setVisible(show);
     recommendedAutomixBtn.setVisible(show);
     startAutomixBtn.setEnabled(!busy);
-    smartAutomixBtn.setEnabled(!busy);
+    smartAutomixBtn.setEnabled(canSort);
+    smartAutomixBtn.setTooltip(canSort
+        ? LanguageManager::trUtf8("Ordenar cola por ritmo y tonalidad",
+                                  "Sort queue by tempo and key")
+        : LanguageManager::trUtf8("Agrega al menos 2 pistas pendientes para ordenar",
+                                  "Add at least 2 pending tracks to sort"));
     recommendedAutomixBtn.setEnabled(!busy);
     queueTitle.setVisible(show);
     const bool wantCancelBtn = show && automixGateBusy;
@@ -4879,7 +4908,8 @@ void LibraryComponent::setAutomixQueue(const std::vector<TrackItem>& tracks)
 void LibraryComponent::syncAutomixQueueSilently(std::vector<TrackItem> syncedQueue,
                                                int playingIndex,
                                                int nextIndex,
-                                               const juce::String& statusMsg)
+                                               const juce::String& statusMsg,
+                                               bool scrollToTop)
 {
     automixQueue = std::move(syncedQueue);
     for (auto& t : automixQueue)
@@ -4917,12 +4947,24 @@ void LibraryComponent::syncAutomixQueueSilently(std::vector<TrackItem> syncedQue
     }
 
     if (automixQueueView != nullptr)
-        automixQueueView->updateContent();
+        automixQueueView->updateContent(scrollToTop);
 
     table.updateContent();
     if (usbView != nullptr) usbView->repaint();
     if (youtubeView != nullptr) youtubeView->repaint();
     repaint();
+}
+
+void LibraryComponent::queueTracksForBackgroundAnalysis(const std::vector<juce::File>& files)
+{
+    if (bpmScanner == nullptr || files.empty())
+        return;
+
+    for (const auto& f : files)
+    {
+        if (f.existsAsFile() && !f.getFileExtension().equalsIgnoreCase(".part") && f.getSize() > 0)
+            bpmScanner->queueTrack(f);
+    }
 }
 
 void LibraryComponent::setAutomixPlayingIndex(int index)
@@ -5019,9 +5061,8 @@ void LibraryComponent::setQueueMessage(const juce::String& message)
 void LibraryComponent::setSmartBusy(bool busy)
 {
     smartBusy = busy;
-    startAutomixBtn.setEnabled(!(smartBusy || automixGateBusy));
-    smartAutomixBtn.setEnabled(!(smartBusy || automixGateBusy));
     refreshLanguage();
+    updateAutomixPanelWidgets();
     repaint();
 }
 
