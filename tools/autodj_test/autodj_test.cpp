@@ -3620,6 +3620,133 @@ int main(int argc, char** argv)
                   "PortableCacheManager::getLoadedCachedEntries returns in-memory volume entries without rescanning");
         }
 
+        // 30E: Selector de dirección de ritmo (Up / Down / fallback ±14% / selección entre modos en AutoMix IA)
+        {
+            AutomixRecommended::RecommendedSeedInfo dirSeed;
+            dirSeed.valid = true;
+            dirSeed.file = diskB.getChildFile("seed_847.mp3");
+            dirSeed.title = "Warmup Track";
+            dirSeed.artist = "Seed Artist";
+            dirSeed.bpm = 84.7;
+            dirSeed.key = "4A";
+            dirSeed.meanEnergy = 0.60f;
+
+            auto makeDirCand = [&](const juce::String& name, double bpm, const juce::String& key,
+                                   const juce::String& sig = {}, float energy = -1.0f) {
+                const auto f = diskB.getChildFile(name + ".mp3");
+                f.replaceWithText("mock_dir");
+                return makeCand(f, name, "Artist " + name, bpm, key, 220.0, energy, sig);
+            };
+
+            std::vector<AutomixRecommended::CachedTrackCandidate> dirPool = {
+                makeDirCand("SameSlow_84_0", 84.0, "4A"),     // < seed (-0.8%) -> descartar en Up y Down
+                makeDirCand("AlmostSame_85_0", 85.0, "4A"),   // +0.35% (< +1%) -> descartar en Up y Down
+                makeDirCand("MildUp_86_0", 86.0, "4A"),       // +1.53% (en Up, fuera de +3..+7)
+                makeDirCand("SweetUp1_88_5", 88.5, "4A"),     // +4.49% (pico +3..+7%)
+                makeDirCand("SweetUp2_90_0", 90.0, "4A"),     // +6.26% (pico +3..+7%)
+                makeDirCand("TopUp_92_5", 92.5, "4A"),        // +9.21% (en +1..+10%)
+                makeDirCand("DownMild_83_5", 83.5, "4A"),     // -1.42% (en Down)
+                makeDirCand("DownSweet1_80_5", 80.5, "4A"),   // -4.96% (pico -7..-3%)
+                makeDirCand("DownSweet2_79_0", 79.0, "4A"),   // -6.73% (pico -7..-3%)
+                makeDirCand("DownLow_76_8", 76.8, "4A")       // -9.33% (en -10..-1%)
+            };
+
+            const auto upBatch = AutomixRecommended::recommendTopTracks(
+                dirPool, {}, dirSeed, 10.0, 10, {}, AutomixRecommended::RhythmDirection::Up);
+            bool upValid = (upBatch.items.size() == 4);
+            for (const auto& it : upBatch.items)
+            {
+                if (it.bpm < 85.5 || it.bpm > 93.2 || it.exceedsAutomixRange
+                    || it.bpmMatch.signedDeltaPct < 0.01 - 1e-6)
+                    upValid = false;
+            }
+            const bool upTopSweet = (upBatch.items.size() >= 2
+                                     && (upBatch.items[0].title == "SweetUp1_88_5" || upBatch.items[0].title == "SweetUp2_90_0")
+                                     && (upBatch.items[1].title == "SweetUp1_88_5" || upBatch.items[1].title == "SweetUp2_90_0"));
+            check(upValid && upTopSweet,
+                  "Recommended RhythmDirection::Up (84.7 BPM 4A): strictly [+1%,+10%] and ranks +3%..+7% peak first");
+
+            const auto downBatch = AutomixRecommended::recommendTopTracks(
+                dirPool, {}, dirSeed, 10.0, 10, {}, AutomixRecommended::RhythmDirection::Down);
+            bool downValid = (downBatch.items.size() == 4);
+            for (const auto& it : downBatch.items)
+            {
+                if (it.bpm < 76.2 || it.bpm > 83.9 || it.exceedsAutomixRange
+                    || it.bpmMatch.signedDeltaPct > -0.01 + 1e-6)
+                    downValid = false;
+            }
+            const bool downTopSweet = (downBatch.items.size() >= 2
+                                       && (downBatch.items[0].title == "DownSweet1_80_5" || downBatch.items[0].title == "DownSweet2_79_0")
+                                       && (downBatch.items[1].title == "DownSweet1_80_5" || downBatch.items[1].title == "DownSweet2_79_0"));
+            check(downValid && downTopSweet,
+                  "Recommended RhythmDirection::Down (84.7 BPM 4A): strictly [-10%,-1%] and ranks -7%..-3% peak first");
+
+            // Fallback controlado hasta ±14% con exceedsAutomixRange = true y jamás dirección contraria
+            std::vector<AutomixRecommended::CachedTrackCandidate> sparseUpPool = {
+                makeDirCand("CloseUp_88_5", 88.5, "4A"),      // +4.49% -> <= 10%
+                makeDirCand("ExtUp_95_5", 95.5, "4A"),        // +12.75% -> fallback ±14%, exceedsAutomixRange=true
+                makeDirCand("TooFast_99_0", 99.0, "4A"),      // +16.88% -> fuera de ±14%
+                makeDirCand("OppositeDown_79_0", 79.0, "4A")  // dirección contraria -> nunca incluir
+            };
+            const auto fallbackUp = AutomixRecommended::recommendTopTracks(
+                sparseUpPool, {}, dirSeed, 10.0, 10, {}, AutomixRecommended::RhythmDirection::Up);
+            check(fallbackUp.items.size() == 2
+                  && fallbackUp.items[0].title == "CloseUp_88_5" && !fallbackUp.items[0].exceedsAutomixRange
+                  && fallbackUp.items[1].title == "ExtUp_95_5" && fallbackUp.items[1].exceedsAutomixRange,
+                  "Recommended RhythmDirection::Up fallback: widens <=+-14% when <10 and marks exceedsAutomixRange=true");
+
+            // Simular selección combinada entre Keep y Up reordenada 1 vez en AutoMix IA sin tocar platos
+            const auto keepBatch = AutomixRecommended::recommendTopTracks(
+                dirPool, {}, dirSeed, 10.0, 10, {}, AutomixRecommended::RhythmDirection::Keep);
+            check(!keepBatch.items.empty() && !upBatch.items.empty(),
+                  "Recommended Cross-Mode Keep+Up query returns valid candidates for combined batch");
+            if (!keepBatch.items.empty() && !upBatch.items.empty())
+            {
+                auto makeQueueNode = [] (int id, const juce::File& file, const juce::String& title,
+                                         const juce::String& artist, double bpm, const juce::String& key)
+                {
+                    AutomixQueueLogic::AutomixQueueNode node;
+                    node.queueEntryId = id;
+                    node.file = file;
+                    node.title = title;
+                    node.artist = artist;
+                    node.bpm = bpm;
+                    node.key = key;
+                    return node;
+                };
+
+                std::vector<AutomixQueueLogic::AutomixQueueNode> qNodes;
+                qNodes.push_back (makeQueueNode (1, fOnAir, "OnAir", "A", 124.0, "8A"));
+                qNodes.push_back (makeQueueNode (2, fNext, "Next", "B", 125.0, "8A"));
+
+                const auto& pickedKeep = keepBatch.items.front();
+                const auto& pickedUp = upBatch.items.front();
+                qNodes.push_back (makeQueueNode (3, pickedKeep.file, pickedKeep.title, pickedKeep.artist, pickedKeep.bpm, pickedKeep.key));
+                qNodes.push_back (makeQueueNode (4, pickedUp.file, pickedUp.title, pickedUp.artist, pickedUp.bpm, pickedUp.key));
+
+                AutomixQueueLogic::AutomixQueueDeckState ds;
+                ds.onAirEntryId = 1;
+                ds.nextEntryId = 2;
+                ds.onAirDeckFile = fOnAir;
+                ds.nextDeckFile = fNext;
+                ds.hasOnAirSeed = true;
+                ds.hasNextSeed = true;
+                ds.onAirSeed = { "OnAir", "A", 124.0, "8A", "" };
+                ds.nextSeed = { "Next", "B", 125.0, "8A", "" };
+                int calls = 0;
+                auto countSorter = [&](const AutomixQueueLogic::AutomixQueueSeed& s,
+                                       const std::vector<AutomixQueueLogic::AutomixQueueNode>& pend,
+                                       double pr) {
+                    ++calls;
+                    return AutomixQueueLogic::orderPendingWithBpmScorerChain(s, pend, pr);
+                };
+                const auto rout = AutomixQueueLogic::reorderPendingInAutomixAiMode(qNodes, ds, countSorter, 10.0);
+                check(calls == 1 && qNodes.size() == 4 && rout.onAirIndex == 0 && rout.nextIndex == 1
+                      && qNodes[0].file == fOnAir && qNodes[1].file == fNext,
+                      "Recommended Keep+Up combined batch reorders once in AutoMix IA without touching decks");
+            }
+        }
+
         recDir.deleteRecursively();
     }
 

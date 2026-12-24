@@ -2840,11 +2840,12 @@ void MainComponent::openRecommendedTracksDialog()
     auto sharedPool = std::make_shared<std::vector<AutomixRecommended::CachedTrackCandidate>>(std::move(cachedPool));
 
     auto queryFn = [sharedPool, d1Snap, d2Snap, queueEntries, seedSet, pitchRangePct, tempYtDir](
-                       AutomixRecommended::RecommendedSeedMode mode) -> AutomixRecommended::RecommendationBatch
+                       AutomixRecommended::RecommendedSeedMode mode,
+                       AutomixRecommended::RhythmDirection direction) -> AutomixRecommended::RecommendationBatch
     {
         const auto& seed = seedSet.activeSeed(mode);
         const auto excluded = AutomixRecommended::buildExcludedPathSet(d1Snap, d2Snap, queueEntries, seed);
-        return AutomixRecommended::recommendTopTracks(*sharedPool, excluded, seed, pitchRangePct, 10, tempYtDir);
+        return AutomixRecommended::recommendTopTracks(*sharedPool, excluded, seed, pitchRangePct, 10, tempYtDir, direction);
     };
 
     auto safeThis = juce::Component::SafePointer<MainComponent>(this);
@@ -2892,7 +2893,10 @@ void MainComponent::openRecommendedTracksDialog()
     opt.escapeKeyTriggersCloseButton = true;
     recommendedWindow = opt.launchAsync();
     if (recommendedWindow != nullptr)
-        recommendedWindow->setResizeLimits(540, 400, 980, 820);
+    {
+        recommendedWindow->setResizeLimits(660, 420, 980, 820);
+        recommendedWindow->repaint();
+    }
 }
 
 void MainComponent::showWelcomeDialog()
@@ -3382,12 +3386,13 @@ void MainComponent::runRecommendedDialogSnapshotDiagnostic(const juce::File& out
 
     RecommendedTracksDialog dlg(
         seeds,
-        [synthPool, seeds](AutomixRecommended::RecommendedSeedMode mode) {
-            return AutomixRecommended::recommendTopTracks(synthPool, {}, seeds.activeSeed(mode), 10.0, 10);
+        [synthPool, seeds](AutomixRecommended::RecommendedSeedMode mode,
+                           AutomixRecommended::RhythmDirection direction) {
+            return AutomixRecommended::recommendTopTracks(synthPool, {}, seeds.activeSeed(mode), 10.0, 10, {}, direction);
         },
         {},
         {});
-    dlg.setSize(680, 540);
+    dlg.setSize(740, 560);
     dlg.resized();
     auto img = dlg.createComponentSnapshot(dlg.getLocalBounds());
     outPngFile.deleteFile();

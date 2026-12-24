@@ -2,11 +2,46 @@
 #include "AppFonts.h"
 #include "UiPalette.h"
 #include "LucideIcons.h"
+#include "TimeFormat.h"
 #include "../audio/KeyDetector.h"
 #include <cmath>
+#if JUCE_WINDOWS
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+#endif
 
 namespace
 {
+#if JUCE_WINDOWS
+void applyRecommendedDarkTitleBar(juce::ComponentPeer* peer)
+{
+    if (peer == nullptr)
+        return;
+    HWND hwnd = static_cast<HWND>(peer->getNativeHandle());
+    if (hwnd == nullptr)
+        return;
+    if (HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll"))
+    {
+        using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(
+            reinterpret_cast<void*>(::GetProcAddress(dwm, "DwmSetWindowAttribute")));
+        if (fn != nullptr)
+        {
+            BOOL dark = TRUE;
+            constexpr DWORD kDwmwaDarkMode = 20;
+            constexpr DWORD kDwmwaDarkModeFallback = 19;
+            if (FAILED(fn(hwnd, kDwmwaDarkMode, &dark, sizeof(dark))))
+                fn(hwnd, kDwmwaDarkModeFallback, &dark, sizeof(dark));
+        }
+        ::FreeLibrary(dwm);
+    }
+}
+#endif
 juce::Font makeRecFont(juce::Typeface::Ptr typeface, float height, int styleFlags = juce::Font::plain)
 {
     if (typeface != nullptr)
@@ -91,8 +126,17 @@ public:
             ? item.reasonEs
             : item.reasonEn;
         juce::String tip = item.file.getFullPathName();
-        if (reason.isNotEmpty())
+        if (item.exceedsAutomixRange)
+        {
+            const juce::String warn = LanguageManager::trUtf8(
+                "Fuera de \xC2\xB1" "10%: Automix usar\xC3\xA1 corte",
+                "Outside \xC2\xB1" "10%: Automix will use cut");
+            tip = warn + (reason.isNotEmpty() ? (" \xC2\xB7 " + reason) : "") + "\n" + tip;
+        }
+        else if (reason.isNotEmpty())
+        {
             tip = reason + "\n" + tip;
+        }
         setTooltip(tip);
     }
 
@@ -113,31 +157,31 @@ public:
     {
         const auto bounds = getLocalBounds().toFloat().reduced(1.0f, 1.0f);
 
-        juce::Colour bg = juce::Colour::fromRGB(20, 23, 31);
+        juce::Colour bg = UiPalette::hwCardBg;
         if (checked)
-            bg = UiPalette::accent.withAlpha(0.16f).overlaidWith(juce::Colour::fromRGB(20, 23, 31));
+            bg = UiPalette::hwActiveBg;
         else if (hovered)
-            bg = juce::Colour::fromRGB(27, 31, 42);
+            bg = juce::Colour::fromRGB(24, 28, 38);
 
         g.setColour(bg);
         g.fillRoundedRectangle(bounds, 4.0f);
 
         const juce::Colour borderCol = checked
-            ? UiPalette::accent.withAlpha(0.75f)
-            : (hovered ? juce::Colour::fromRGB(58, 66, 86) : juce::Colour::fromRGB(33, 38, 50));
+            ? UiPalette::hwActiveBorder
+            : (hovered ? UiPalette::borderStrong : UiPalette::hwCardBorder);
         g.setColour(borderCol);
-        g.drawRoundedRectangle(bounds, 4.0f, checked ? 1.3f : 1.0f);
+        g.drawRoundedRectangle(bounds, 4.0f, checked ? 1.4f : 1.0f);
 
         auto content = bounds.reduced(10.0f, 7.0f);
 
         // Checkbox a la izquierda
         auto checkRect = content.removeFromLeft(18.0f).withSizeKeepingCentre(16.0f, 16.0f);
-        g.setColour(checked ? UiPalette::accent : juce::Colour::fromRGB(16, 18, 25));
+        g.setColour(checked ? UiPalette::hwActiveBorder : UiPalette::bgBase);
         g.fillRoundedRectangle(checkRect, 3.0f);
-        g.setColour(checked ? UiPalette::accentBright : juce::Colour::fromRGB(72, 80, 98));
+        g.setColour(checked ? UiPalette::hwActiveLed : UiPalette::borderStrong);
         g.drawRoundedRectangle(checkRect, 3.0f, 1.2f);
         if (checked)
-            LucideIcons::draw(g, LucideIcons::IconType::Check, checkRect.reduced(2.5f), juce::Colours::white, 2.0f);
+            LucideIcons::draw(g, LucideIcons::IconType::Check, checkRect.reduced(2.5f), UiPalette::textPrimary, 2.0f);
 
         content.removeFromLeft(10.0f);
 
@@ -150,11 +194,11 @@ public:
             const float desiredDiskW = std::ceil(measureRecTextWidth(badgeFont, item.diskOrFolder)) + 14.0f;
             const float diskW = juce::jlimit(46.0f, 175.0f, desiredDiskW);
             auto diskRect = topRow.removeFromRight(diskW).withSizeKeepingCentre(diskW, 16.0f);
-            g.setColour(juce::Colour::fromRGB(28, 33, 45));
+            g.setColour(UiPalette::hwKeyBg);
             g.fillRoundedRectangle(diskRect, 3.0f);
-            g.setColour(juce::Colour::fromRGB(48, 55, 74));
+            g.setColour(UiPalette::hwKeyBorder);
             g.drawRoundedRectangle(diskRect, 3.0f, 1.0f);
-            g.setColour(juce::Colour::fromRGB(160, 170, 190));
+            g.setColour(UiPalette::textSecondary);
             g.setFont(badgeFont);
             g.drawText(item.diskOrFolder, diskRect.reduced(5.0f, 0.0f), juce::Justification::centred, true);
             topRow.removeFromRight(8.0f);
@@ -162,22 +206,23 @@ public:
 
         const auto titleFont = makeRecFont(AppFonts::sansBold(), 12.5f, juce::Font::bold);
         const auto artistFont = makeRecFont(AppFonts::sansRegular(), 11.5f);
+        const auto sanitizedArtist = TimeFormat::sanitizeDisplayArtist(item.artist, item.title);
         const float titleTextW = std::ceil(measureRecTextWidth(titleFont, item.title));
-        const bool hasArtist = item.artist.isNotEmpty();
+        const bool hasArtist = sanitizedArtist.isNotEmpty();
         const float drawTitleW = hasArtist
             ? juce::jmin(titleTextW + 4.0f, topRow.getWidth() * 0.65f)
             : topRow.getWidth();
 
-        g.setColour(juce::Colours::white);
+        g.setColour(UiPalette::textPrimary);
         g.setFont(titleFont);
         auto titlePart = topRow.removeFromLeft(drawTitleW);
         g.drawText(item.title, titlePart, juce::Justification::centredLeft, true);
 
         if (hasArtist && topRow.getWidth() > 24.0f)
         {
-            g.setColour(juce::Colour::fromRGB(142, 149, 165));
+            g.setColour(UiPalette::textSecondary);
             g.setFont(artistFont);
-            g.drawText(juce::String::fromUTF8(" — ") + item.artist, topRow, juce::Justification::centredLeft, true);
+            g.drawText(juce::String::fromUTF8(" \xE2\x80\x94 ") + sanitizedArtist, topRow, juce::Justification::centredLeft, true);
         }
 
         content.removeFromTop(4.0f);
@@ -214,25 +259,23 @@ public:
 
         // BPM
         drawBadge(juce::String(item.bpm, 1) + " BPM",
-                  juce::Colour::fromRGB(27, 35, 49),
-                  juce::Colours::white,
-                  juce::Colour::fromRGB(48, 59, 80));
+                  UiPalette::hwKeyBg,
+                  UiPalette::textPrimary,
+                  UiPalette::hwKeyBorder);
 
-        // Diferencia BPM / x2
+        // Diferencia BPM: verde suave dentro de ±10 %, ámbar/naranja si excede ±10 % o x2
         const juce::String deltaLabel = AutomixRecommended::formatBpmDeltaBadge(item.bpmMatch, item.bpm);
-        juce::Colour deltaBg = juce::Colour::fromRGB(30, 41, 59);
-        juce::Colour deltaFg = juce::Colour::fromRGB(165, 180, 203);
-        if (item.bpmMatch.isHalfOrDouble)
+        juce::Colour deltaBg = juce::Colour::fromRGB(6, 78, 59).withAlpha(0.45f);
+        juce::Colour deltaFg = juce::Colour::fromRGB(52, 211, 153);
+        juce::Colour deltaStroke = juce::Colours::transparentBlack;
+        if (item.exceedsAutomixRange || item.bpmMatch.isHalfOrDouble)
         {
-            deltaBg = juce::Colour::fromRGB(120, 53, 15).withAlpha(0.45f);
+            deltaBg = juce::Colour::fromRGB(120, 53, 15).withAlpha(0.50f);
             deltaFg = juce::Colour::fromRGB(251, 191, 36);
+            if (item.exceedsAutomixRange)
+                deltaStroke = juce::Colour::fromRGB(217, 119, 6).withAlpha(0.75f);
         }
-        else if (item.bpmMatch.absDeltaPct <= 0.03)
-        {
-            deltaBg = juce::Colour::fromRGB(6, 78, 59).withAlpha(0.45f);
-            deltaFg = juce::Colour::fromRGB(52, 211, 153);
-        }
-        drawBadge(deltaLabel, deltaBg, deltaFg, juce::Colours::transparentBlack);
+        drawBadge(deltaLabel, deltaBg, deltaFg, deltaStroke);
 
         // Key Camelot coloreada + indicador de afinidad
         if (item.key.isNotEmpty() && item.key != "--")
@@ -254,8 +297,8 @@ public:
         if (item.duration > 0.0)
         {
             drawBadge(formatRecDuration(item.duration),
-                      juce::Colour::fromRGB(24, 28, 38),
-                      juce::Colour::fromRGB(148, 163, 184),
+                      UiPalette::hwKeyBg,
+                      UiPalette::textSecondary,
                       juce::Colours::transparentBlack);
         }
 
@@ -263,9 +306,9 @@ public:
         if (item.structureSignature.isNotEmpty())
         {
             drawBadge(item.structureSignature,
-                      UiPalette::accent.withAlpha(0.16f),
-                      UiPalette::accentBright,
-                      UiPalette::accentDim.withAlpha(0.6f),
+                      UiPalette::hwActiveBg,
+                      UiPalette::hwActiveLed,
+                      UiPalette::hwKeyBorder,
                       150.0f);
         }
     }
@@ -304,19 +347,19 @@ RecommendedTracksDialog::RecommendedTracksDialog(
       confirmFn(std::move(onAddSelected)),
       cancelFn(std::move(onCancel))
 {
-    setSize(680, 540);
+    setSize(740, 560);
     setWantsKeyboardFocus(true);
 
     titleLabel.setFont(makeRecFont(AppFonts::sansBold(), 15.5f, juce::Font::bold));
-    titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.setColour(juce::Label::textColourId, UiPalette::textPrimary);
     addAndMakeVisible(titleLabel);
 
     subtitleLabel.setFont(makeRecFont(AppFonts::sansRegular(), 12.0f));
-    subtitleLabel.setColour(juce::Label::textColourId, UiPalette::accentBright);
+    subtitleLabel.setColour(juce::Label::textColourId, UiPalette::hwActiveLed);
     addAndMakeVisible(subtitleLabel);
 
     continueQueueBtn.setFontSize(10.5f);
-    continueQueueBtn.setCornerRadius(3.0f);
+    continueQueueBtn.setCornerRadius(3.5f);
     continueQueueBtn.onClick = [this]() {
         if (activeMode != AutomixRecommended::RecommendedSeedMode::ContinueQueue)
         {
@@ -328,7 +371,7 @@ RecommendedTracksDialog::RecommendedTracksDialog(
     addChildComponent(continueQueueBtn);
 
     mixNowBtn.setFontSize(10.5f);
-    mixNowBtn.setCornerRadius(3.0f);
+    mixNowBtn.setCornerRadius(3.5f);
     mixNowBtn.onClick = [this]() {
         if (activeMode != AutomixRecommended::RecommendedSeedMode::MixNow)
         {
@@ -339,16 +382,33 @@ RecommendedTracksDialog::RecommendedTracksDialog(
     };
     addChildComponent(mixNowBtn);
 
+    auto wireDirBtn = [this](DjButton& btn, AutomixRecommended::RhythmDirection dir) {
+        btn.setFontSize(10.2f);
+        btn.setCornerRadius(3.5f);
+        btn.onClick = [this, dir]() {
+            if (activeDirection != dir)
+            {
+                activeDirection = dir;
+                updateDirectionButtons();
+                reloadResults();
+            }
+        };
+        addAndMakeVisible(btn);
+    };
+    wireDirBtn(dirDownBtn, AutomixRecommended::RhythmDirection::Down);
+    wireDirBtn(dirKeepBtn, AutomixRecommended::RhythmDirection::Keep);
+    wireDirBtn(dirUpBtn, AutomixRecommended::RhythmDirection::Up);
+
     sectionCountLabel.setFont(makeRecFont(AppFonts::sansBold(), 10.5f, juce::Font::bold));
-    sectionCountLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(130, 140, 160));
+    sectionCountLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
     addAndMakeVisible(sectionCountLabel);
 
     selectAllToggleBtn.setFontSize(10.5f);
-    selectAllToggleBtn.setCornerRadius(3.0f);
-    selectAllToggleBtn.setCustomColours(juce::Colour::fromRGB(24, 28, 38),
-                                        juce::Colour::fromRGB(185, 195, 215),
-                                        juce::Colour::fromRGB(185, 195, 215),
-                                        juce::Colour::fromRGB(46, 52, 68));
+    selectAllToggleBtn.setCornerRadius(3.5f);
+    selectAllToggleBtn.setCustomColours(UiPalette::hwKeyBg,
+                                        UiPalette::hwKeyText,
+                                        UiPalette::hwKeyText,
+                                        UiPalette::hwKeyBorder);
     selectAllToggleBtn.onClick = [this]() { toggleSelectAll(); };
     addAndMakeVisible(selectAllToggleBtn);
 
@@ -358,23 +418,38 @@ RecommendedTracksDialog::RecommendedTracksDialog(
     addAndMakeVisible(listViewport);
 
     emptyStateLabel.setFont(makeRecFont(AppFonts::sansRegular(), 13.0f));
-    emptyStateLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
+    emptyStateLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
     emptyStateLabel.setJustificationType(juce::Justification::centred);
     addChildComponent(emptyStateLabel);
 
     footerNoteLabel.setFont(makeRecFont(AppFonts::sansRegular(), 11.0f));
-    footerNoteLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(142, 149, 165));
+    footerNoteLabel.setColour(juce::Label::textColourId, UiPalette::textSecondary);
     addAndMakeVisible(footerNoteLabel);
 
     addSelectedBtn.setIcon(LucideIcons::IconType::Plus, 12.0f);
     addSelectedBtn.setFontSize(11.5f);
-    addSelectedBtn.setCornerRadius(3.0f);
+    addSelectedBtn.setCornerRadius(3.5f);
     addSelectedBtn.onClick = [this]() {
+        if (selectedByPath.empty())
+            return;
         std::vector<AutomixRecommended::RecommendedTrackResult> selected;
+        selected.reserve(selectedByPath.size());
+        std::unordered_set<juce::String> emittedKeys;
+        // Preservar orden visible primero y luego el resto seleccionado en otros modos
         for (size_t i = 0; i < currentBatch.items.size() && i < checkedStates.size(); ++i)
         {
             if (checkedStates[i])
+            {
+                const auto k = AutomixQueueLogic::normalizePathKey(currentBatch.items[i].file);
                 selected.push_back(currentBatch.items[i]);
+                if (k.isNotEmpty())
+                    emittedKeys.insert(k);
+            }
+        }
+        for (const auto& kv : selectedByPath)
+        {
+            if (emittedKeys.count(kv.first) == 0)
+                selected.push_back(kv.second);
         }
         if (selected.empty())
             return;
@@ -386,11 +461,11 @@ RecommendedTracksDialog::RecommendedTracksDialog(
     addAndMakeVisible(addSelectedBtn);
 
     cancelBtn.setFontSize(11.5f);
-    cancelBtn.setCornerRadius(3.0f);
-    cancelBtn.setCustomColours(juce::Colour::fromRGB(24, 27, 36),
-                               juce::Colour::fromRGB(180, 188, 204),
-                               juce::Colour::fromRGB(180, 188, 204),
-                               juce::Colour::fromRGB(48, 54, 70));
+    cancelBtn.setCornerRadius(3.5f);
+    cancelBtn.setCustomColours(UiPalette::hwKeyBg,
+                               UiPalette::hwKeyText,
+                               UiPalette::hwKeyText,
+                               UiPalette::hwKeyBorder);
     cancelBtn.onClick = [this]() {
         if (cancelFn)
             cancelFn();
@@ -402,6 +477,7 @@ RecommendedTracksDialog::RecommendedTracksDialog(
         ? AutomixRecommended::RecommendedSeedMode::ContinueQueue
         : AutomixRecommended::RecommendedSeedMode::MixNow;
     updateModeButtons();
+    updateDirectionButtons();
     reloadResults();
 }
 
@@ -424,6 +500,14 @@ void RecommendedTracksDialog::languageChanged()
     repaint();
 }
 
+void RecommendedTracksDialog::parentHierarchyChanged()
+{
+#if JUCE_WINDOWS
+    if (auto* top = getTopLevelComponent())
+        applyRecommendedDarkTitleBar(top->getPeer());
+#endif
+}
+
 void RecommendedTracksDialog::updateModeButtons()
 {
     continueQueueBtn.setVisible(seedSet.hasSeparateOptions);
@@ -431,26 +515,56 @@ void RecommendedTracksDialog::updateModeButtons()
 
     const bool contActive = (activeMode == AutomixRecommended::RecommendedSeedMode::ContinueQueue);
     continueQueueBtn.setCustomColours(
-        contActive ? UiPalette::accent.withAlpha(0.24f) : juce::Colour::fromRGB(20, 23, 31),
-        contActive ? UiPalette::accentBright : juce::Colour::fromRGB(142, 149, 165),
-        contActive ? UiPalette::accentBright : juce::Colour::fromRGB(142, 149, 165),
-        contActive ? UiPalette::accent.withAlpha(0.60f) : juce::Colour::fromRGB(38, 43, 56));
+        contActive ? UiPalette::hwActiveBg : UiPalette::hwKeyBg,
+        UiPalette::hwKeyText,
+        UiPalette::hwActiveLed,
+        contActive ? UiPalette::hwActiveBorder : UiPalette::hwKeyBorder);
+    continueQueueBtn.setBorderWidth(contActive ? 1.5f : 1.0f);
 
     mixNowBtn.setCustomColours(
-        !contActive ? UiPalette::accent.withAlpha(0.24f) : juce::Colour::fromRGB(20, 23, 31),
-        !contActive ? UiPalette::accentBright : juce::Colour::fromRGB(142, 149, 165),
-        !contActive ? UiPalette::accentBright : juce::Colour::fromRGB(142, 149, 165),
-        !contActive ? UiPalette::accent.withAlpha(0.60f) : juce::Colour::fromRGB(38, 43, 56));
+        !contActive ? UiPalette::hwActiveBg : UiPalette::hwKeyBg,
+        UiPalette::hwKeyText,
+        UiPalette::hwActiveLed,
+        !contActive ? UiPalette::hwActiveBorder : UiPalette::hwKeyBorder);
+    mixNowBtn.setBorderWidth(!contActive ? 1.5f : 1.0f);
+}
+
+void RecommendedTracksDialog::updateDirectionButtons()
+{
+    const bool hasSeed = seedSet.hasAnyValidSeed();
+    dirDownBtn.setVisible(hasSeed);
+    dirKeepBtn.setVisible(hasSeed);
+    dirUpBtn.setVisible(hasSeed);
+
+    auto styleDir = [this](DjButton& btn, AutomixRecommended::RhythmDirection d) {
+        const bool active = (activeDirection == d);
+        btn.setCustomColours(
+            active ? UiPalette::hwActiveBg : UiPalette::hwKeyBg,
+            UiPalette::hwKeyText,
+            UiPalette::hwActiveLed,
+            active ? UiPalette::hwActiveBorder : UiPalette::hwKeyBorder);
+        btn.setBorderWidth(active ? 1.5f : 1.0f);
+        btn.setIndicatorDot(active, UiPalette::hwActiveLed);
+    };
+    styleDir(dirDownBtn, AutomixRecommended::RhythmDirection::Down);
+    styleDir(dirKeepBtn, AutomixRecommended::RhythmDirection::Keep);
+    styleDir(dirUpBtn, AutomixRecommended::RhythmDirection::Up);
 }
 
 void RecommendedTracksDialog::reloadResults()
 {
     if (queryFn && seedSet.hasAnyValidSeed())
-        currentBatch = queryFn(activeMode);
+        currentBatch = queryFn(activeMode, activeDirection);
     else
         currentBatch = {};
 
-    checkedStates.assign(currentBatch.items.size(), false); // Desmarcado por defecto
+    checkedStates.assign(currentBatch.items.size(), false);
+    for (size_t i = 0; i < currentBatch.items.size(); ++i)
+    {
+        const auto k = AutomixQueueLogic::normalizePathKey(currentBatch.items[i].file);
+        if (k.isNotEmpty() && selectedByPath.count(k) > 0)
+            checkedStates[i] = true;
+    }
     rebuildRows();
     refreshTexts();
     resized();
@@ -470,6 +584,17 @@ void RecommendedTracksDialog::rebuildRows()
             [this, i](bool isChecked) {
                 if (i < checkedStates.size())
                     checkedStates[i] = isChecked;
+                if (i < currentBatch.items.size())
+                {
+                    const auto k = AutomixQueueLogic::normalizePathKey(currentBatch.items[i].file);
+                    if (k.isNotEmpty())
+                    {
+                        if (isChecked)
+                            selectedByPath[k] = currentBatch.items[i];
+                        else
+                            selectedByPath.erase(k);
+                    }
+                }
                 updateSelectionSummary();
             });
         if (listContent != nullptr)
@@ -485,7 +610,12 @@ void RecommendedTracksDialog::rebuildRows()
     }
 }
 
-int RecommendedTracksDialog::selectedCount() const
+int RecommendedTracksDialog::totalSelectedCount() const
+{
+    return static_cast<int>(selectedByPath.size());
+}
+
+int RecommendedTracksDialog::visibleSelectedCount() const
 {
     int count = 0;
     for (bool b : checkedStates)
@@ -497,43 +627,68 @@ void RecommendedTracksDialog::toggleSelectAll()
 {
     if (checkedStates.empty())
         return;
-    const bool selectAll = (selectedCount() < static_cast<int>(checkedStates.size()));
+    const bool selectAll = (visibleSelectedCount() < static_cast<int>(checkedStates.size()));
     std::fill(checkedStates.begin(), checkedStates.end(), selectAll);
-    for (size_t i = 0; i < rowCards.size(); ++i)
+    for (size_t i = 0; i < rowCards.size() && i < currentBatch.items.size(); ++i)
     {
         if (rowCards[i] != nullptr)
             rowCards[i]->setChecked(selectAll);
+        const auto k = AutomixQueueLogic::normalizePathKey(currentBatch.items[i].file);
+        if (k.isNotEmpty())
+        {
+            if (selectAll)
+                selectedByPath[k] = currentBatch.items[i];
+            else
+                selectedByPath.erase(k);
+        }
     }
     updateSelectionSummary();
 }
 
 void RecommendedTracksDialog::updateSelectionSummary()
 {
-    const int n = selectedCount();
+    const int visN = visibleSelectedCount();
+    const int totalN = totalSelectedCount();
+    const int hiddenN = juce::jmax(0, totalN - visN);
     const bool hasItems = !currentBatch.items.empty();
-    const bool allSelected = hasItems && (n == static_cast<int>(currentBatch.items.size()));
+    const bool allSelected = hasItems && (visN == static_cast<int>(currentBatch.items.size()));
 
     selectAllToggleBtn.setVisible(hasItems);
     selectAllToggleBtn.setText(allSelected
         ? LanguageManager::trUtf8("Ninguno", "None")
         : LanguageManager::trUtf8("Seleccionar todos", "Select all"));
 
-    addSelectedBtn.setEnabled(n > 0);
+    addSelectedBtn.setEnabled(totalN > 0);
     addSelectedBtn.setText(LanguageManager::trUtf8("Agregar seleccionados (", "Add selected (")
-                           + juce::String(n) + ")");
-    if (n > 0)
+                           + juce::String(totalN) + ")");
+    if (hiddenN > 0)
     {
-        addSelectedBtn.setCustomColours(UiPalette::accent.withAlpha(0.28f),
-                                        juce::Colours::white,
-                                        UiPalette::accentBright,
-                                        UiPalette::accentBright.withAlpha(0.7f));
+        addSelectedBtn.setTooltip(LanguageManager::trUtf8("Incluye ", "Includes ")
+                                  + juce::String(hiddenN)
+                                  + LanguageManager::trUtf8(hiddenN == 1 ? " pista marcada en otra vista" : " pistas marcadas en otras vistas",
+                                                            hiddenN == 1 ? " track checked in another view" : " tracks checked in other views"));
     }
     else
     {
-        addSelectedBtn.setCustomColours(juce::Colour::fromRGB(22, 25, 34),
-                                        juce::Colour::fromRGB(96, 104, 120),
-                                        juce::Colour::fromRGB(96, 104, 120),
-                                        juce::Colour::fromRGB(36, 41, 52));
+        addSelectedBtn.setTooltip(LanguageManager::trUtf8("Agrega las pistas marcadas a la cola de AutoMix",
+                                                          "Adds checked tracks to the AutoMix queue"));
+    }
+
+    if (totalN > 0)
+    {
+        addSelectedBtn.setCustomColours(UiPalette::hwActiveBg,
+                                        UiPalette::hwKeyText,
+                                        UiPalette::hwActiveLed,
+                                        UiPalette::hwActiveBorder);
+        addSelectedBtn.setBorderWidth(1.5f);
+    }
+    else
+    {
+        addSelectedBtn.setCustomColours(UiPalette::hwKeyBg,
+                                        UiPalette::textMuted,
+                                        UiPalette::textMuted,
+                                        UiPalette::hwCardBorder);
+        addSelectedBtn.setBorderWidth(1.0f);
     }
 }
 
@@ -546,6 +701,16 @@ void RecommendedTracksDialog::refreshTexts()
     continueQueueBtn.setText(LanguageManager::trUtf8("Continuar cola", "Continue queue"));
     mixNowBtn.setText(LanguageManager::trUtf8("Mezclar ahora (ON AIR / NEXT)", "Mix now (ON AIR / NEXT)"));
 
+    dirDownBtn.setText(LanguageManager::trUtf8("\xE2\x86\x93 Bajar ritmo", "\xE2\x86\x93 Slower"));
+    dirDownBtn.setTooltip(LanguageManager::trUtf8("Busca temas entre -1% y -10% m\xC3\xA1s lentos",
+                                                  "Find tracks between -1% and -10% slower"));
+    dirKeepBtn.setText(LanguageManager::trUtf8("= Mantener", "= Keep"));
+    dirKeepBtn.setTooltip(LanguageManager::trUtf8("Busca temas en el mismo ritmo",
+                                                  "Find tracks in the same tempo range"));
+    dirUpBtn.setText(LanguageManager::trUtf8("\xE2\x86\x91 Subir ritmo", "\xE2\x86\x91 Faster"));
+    dirUpBtn.setTooltip(LanguageManager::trUtf8("Busca temas entre +1% y +10% m\xC3\xA1s r\xC3\xA1pidos",
+                                                "Find tracks between +1% and +10% faster"));
+
     if (!seedSet.hasAnyValidSeed())
     {
         subtitleLabel.setText(LanguageManager::trUtf8(
@@ -553,7 +718,7 @@ void RecommendedTracksDialog::refreshTexts()
             "Load or select a track to see recommendations"), juce::dontSendNotification);
         sectionCountLabel.setText({}, juce::dontSendNotification);
         emptyStateLabel.setText(LanguageManager::trUtf8(
-            "Carga o selecciona una pista para ver recomendaciones.\nSolo se sugieren temas locales/USB ya analizados en caché.",
+            "Carga o selecciona una pista para ver recomendaciones.\nSolo se sugieren temas locales/USB ya analizados en cach\xC3\xA9.",
             "Load or select a track to see recommendations.\nOnly cached local/USB analyzed tracks are suggested."),
             juce::dontSendNotification);
         emptyStateLabel.setVisible(true);
@@ -572,39 +737,83 @@ void RecommendedTracksDialog::refreshTexts()
         seedSummary += " [" + seed.originTag + "]";
     seedSummary += ": " + seed.title;
     if (seed.bpm >= 20.0)
-        seedSummary += juce::String::fromUTF8(" · ") + juce::String(seed.bpm, 1) + " BPM";
+        seedSummary += juce::String::fromUTF8(" \xC2\xB7 ") + juce::String(seed.bpm, 1) + " BPM";
     if (seed.key.isNotEmpty() && seed.key != "--")
-        seedSummary += juce::String::fromUTF8(" · ") + seed.key;
+        seedSummary += juce::String::fromUTF8(" \xC2\xB7 ") + seed.key;
     subtitleLabel.setText(seedSummary, juce::dontSendNotification);
 
     const int nItems = static_cast<int>(currentBatch.items.size());
-    sectionCountLabel.setText(
-        LanguageManager::trUtf8("TOP ", "TOP ") + juce::String(nItems)
-        + LanguageManager::trUtf8(" DESDE CACHÉ DE DISCOS", " FROM DISK CACHE"),
-        juce::dontSendNotification);
+    juce::String sectionText = LanguageManager::trUtf8("TOP ", "TOP ") + juce::String(nItems)
+                             + LanguageManager::trUtf8(" DESDE CACH\xC3\x89 DE DISCOS", " FROM DISK CACHE");
+    if (seed.bpm >= 20.0)
+    {
+        double loBpm = seed.bpm * 0.90;
+        double hiBpm = seed.bpm * 1.10;
+        if (activeDirection == AutomixRecommended::RhythmDirection::Up)
+        {
+            loBpm = seed.bpm * 1.01;
+            hiBpm = seed.bpm * 1.10;
+        }
+        else if (activeDirection == AutomixRecommended::RhythmDirection::Down)
+        {
+            loBpm = seed.bpm * 0.90;
+            hiBpm = seed.bpm * 0.99;
+        }
+        sectionText += LanguageManager::trUtf8(" \xC2\xB7 Objetivo: ", " \xC2\xB7 Target: ")
+                    + juce::String(loBpm, 1) + "\xE2\x80\x93" + juce::String(hiBpm, 1) + " BPM";
+    }
+    sectionCountLabel.setText(sectionText, juce::dontSendNotification);
 
     if (nItems == 0)
     {
-        emptyStateLabel.setText(LanguageManager::trUtf8(
-            "No hay otras pistas compatibles cacheadas (BPM ±10 % / ×2) en tus discos.",
-            "No other compatible cached tracks (BPM ±10% / ×2) found on your disks."),
-            juce::dontSendNotification);
+        if (activeDirection == AutomixRecommended::RhythmDirection::Up && seed.bpm >= 20.0)
+        {
+            emptyStateLabel.setText(LanguageManager::trUtf8(
+                "No hay temas cacheados m\xC3\xA1s r\xC3\xA1pidos compatibles cerca de ",
+                "No compatible faster cached tracks found near ")
+                + juce::String(seed.bpm, 1) + " BPM.",
+                juce::dontSendNotification);
+        }
+        else if (activeDirection == AutomixRecommended::RhythmDirection::Down && seed.bpm >= 20.0)
+        {
+            emptyStateLabel.setText(LanguageManager::trUtf8(
+                "No hay temas cacheados m\xC3\xA1s lentos compatibles cerca de ",
+                "No compatible slower cached tracks found near ")
+                + juce::String(seed.bpm, 1) + " BPM.",
+                juce::dontSendNotification);
+        }
+        else
+        {
+            emptyStateLabel.setText(LanguageManager::trUtf8(
+                "No hay otras pistas compatibles cacheadas (BPM \xC2\xB1" "10 % / \xC3\x97" "2) en tus discos.",
+                "No other compatible cached tracks (BPM \xC2\xB1" "10% / \xC3\x97" "2) found on your disks."),
+                juce::dontSendNotification);
+        }
         emptyStateLabel.setVisible(true);
         listViewport.setVisible(false);
         footerNoteLabel.setText(LanguageManager::trUtf8(
-            "Analiza más carpetas para ampliar sugerencias.",
+            "Analiza m\xC3\xA1s carpetas para ampliar sugerencias.",
             "Analyze more folders to expand suggestions."), juce::dontSendNotification);
     }
     else
     {
         emptyStateLabel.setVisible(false);
         listViewport.setVisible(true);
-        if (nItems < 10)
+        const int hiddenN = juce::jmax(0, totalSelectedCount() - visibleSelectedCount());
+        if (hiddenN > 0)
+        {
+            footerNoteLabel.setText(
+                LanguageManager::trUtf8("Marcadas en otras vistas: ", "Checked in other views: ")
+                + juce::String(hiddenN)
+                + LanguageManager::trUtf8(" (se agregar\xC3\xA1n juntas)", " (will be added together)"),
+                juce::dontSendNotification);
+        }
+        else if (nItems < 10)
         {
             footerNoteLabel.setText(
                 LanguageManager::trUtf8("Mostrando ", "Showing ")
                 + juce::String(nItems)
-                + LanguageManager::trUtf8(" sugerencias compatibles disponibles en caché.",
+                + LanguageManager::trUtf8(" sugerencias compatibles disponibles en cach\xC3\xA9.",
                                           " compatible suggestions available in cache."),
                 juce::dontSendNotification);
         }
@@ -622,20 +831,20 @@ void RecommendedTracksDialog::refreshTexts()
 
 void RecommendedTracksDialog::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colour::fromRGB(12, 13, 18));
+    g.fillAll(UiPalette::bgBase);
 
     // Cabecera
-    g.setColour(juce::Colour::fromRGB(18, 20, 28));
-    const int headerH = seedSet.hasSeparateOptions ? 96 : 64;
+    g.setColour(UiPalette::hwCardBg);
+    const int headerH = seedSet.hasAnyValidSeed() ? 96 : 64;
     g.fillRect(0, 0, getWidth(), headerH);
-    g.setColour(juce::Colour::fromRGB(34, 39, 52));
+    g.setColour(UiPalette::hwCardBorder);
     g.drawHorizontalLine(headerH, 0.0f, static_cast<float>(getWidth()));
 
     // Pie
     const int footerH = 54;
-    g.setColour(juce::Colour::fromRGB(18, 20, 28));
+    g.setColour(UiPalette::hwCardBg);
     g.fillRect(0, getHeight() - footerH, getWidth(), footerH);
-    g.setColour(juce::Colour::fromRGB(34, 39, 52));
+    g.setColour(UiPalette::hwCardBorder);
     g.drawHorizontalLine(getHeight() - footerH, 0.0f, static_cast<float>(getWidth()));
 }
 
@@ -643,23 +852,37 @@ void RecommendedTracksDialog::resized()
 {
     auto area = getLocalBounds();
 
-    const int headerH = seedSet.hasSeparateOptions ? 96 : 64;
+    const int headerH = seedSet.hasAnyValidSeed() ? 96 : 64;
     auto headerArea = area.removeFromTop(headerH).reduced(16, 10);
     titleLabel.setBounds(headerArea.removeFromTop(22));
     headerArea.removeFromTop(2);
     subtitleLabel.setBounds(headerArea.removeFromTop(18));
 
-    if (seedSet.hasSeparateOptions)
+    if (seedSet.hasAnyValidSeed())
     {
         headerArea.removeFromTop(6);
         auto toggleRow = headerArea.removeFromTop(24);
-        continueQueueBtn.setBounds(toggleRow.removeFromLeft(134));
-        toggleRow.removeFromLeft(6);
-        mixNowBtn.setBounds(toggleRow.removeFromLeft(210));
+        if (seedSet.hasSeparateOptions)
+        {
+            continueQueueBtn.setBounds(toggleRow.removeFromLeft(112));
+            toggleRow.removeFromLeft(4);
+            mixNowBtn.setBounds(toggleRow.removeFromLeft(194));
+            toggleRow.removeFromLeft(10);
+        }
+
+        const int dirGroupW = juce::jmin(toggleRow.getWidth(), 324);
+        auto dirRow = toggleRow.removeFromRight(dirGroupW);
+        const int dirGap = 3;
+        const int bw = juce::jmax(60, (dirRow.getWidth() - dirGap * 2) / 3);
+        dirDownBtn.setBounds(dirRow.removeFromLeft(bw));
+        dirRow.removeFromLeft(dirGap);
+        dirKeepBtn.setBounds(dirRow.removeFromLeft(bw));
+        dirRow.removeFromLeft(dirGap);
+        dirUpBtn.setBounds(dirRow);
     }
 
     auto footerArea = area.removeFromBottom(54).reduced(16, 11);
-    addSelectedBtn.setBounds(footerArea.removeFromRight(192));
+    addSelectedBtn.setBounds(footerArea.removeFromRight(202));
     footerArea.removeFromRight(8);
     cancelBtn.setBounds(footerArea.removeFromRight(92));
     footerArea.removeFromRight(10);

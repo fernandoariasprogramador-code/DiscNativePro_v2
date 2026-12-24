@@ -1,3 +1,23 @@
+## Recomendados: Selector de Dirección de Ritmo (`↓ Bajar ritmo` / `= Mantener` / `↑ Subir ritmo`)
+
+### 1. Cambios aplicados (limitados al motor puro de recomendaciones, diálogo y tests)
+- **Motor direccional en caché ([AutomixRecommendedService.h](file:///d:/Nacho%20DEV/DJ/src/services/AutomixRecommendedService.h)):**
+  - Agregado `enum class RhythmDirection { Down, Keep, Up }` (default `Keep`), `bool exceedsAutomixRange` en `RecommendedTrackResult` y `RhythmDirection directionUsed` en `RecommendationBatch`.
+  - **`Keep` (`= Mantener`)**: rango centrado en `0%` (`[-3%, +3%]` óptimo, tope `±10%`).
+  - **`Up` (`↑ Subir ritmo`)**: primera pasada estricta en `[+1.0%, +10.0%]` con pico entre `+3.0%` y `+7.0%`; descarta temas más lentos o iguales.
+  - **`Down` (`↓ Bajar ritmo`)**: primera pasada estricta en `[-10.0%, -1.0%]` con pico entre `-7.0%` y `-3.0%`; descarta temas más rápidos o iguales.
+  - **Fallback controlado**: solo si `Up` o `Down` devuelven menos de `10` candidatas en `±10%`, segunda pasada hasta `±14%` (sin dirección contraria) marcando `exceedsAutomixRange = true`.
+  - Conservada prioridad `×1` sobre `×2`/`÷2`, compatibilidad Camelot y desempate sutil por estructura/energía (`G`/`D` vs `B`) y carpeta padre; omitidos placeholders `"Artista Local"` / `"Local Artist"`.
+- **UI en `Temas recomendados` ([RecommendedTracksDialog.h](file:///d:/Nacho%20DEV/DJ/src/ui/RecommendedTracksDialog.h), [RecommendedTracksDialog.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/RecommendedTracksDialog.cpp), [MainComponent.cpp](file:///d:/Nacho%20DEV/DJ/src/ui/MainComponent.cpp)):**
+  - Selector segmentado compacto (`↓ Bajar ritmo`, `= Mantener`, `↑ Subir ritmo`, bilingüe vía `LanguageManager::trUtf8()` + `.setTooltip(...)`) alineado en la fila de toggles junto a `Continuar cola` y `Mezclar ahora (ON AIR / NEXT)`.
+  - Re-búsqueda instantánea en memoria al cambiar dirección/semilla con actualización de objetivo BPM en el encabezado (`TOP N DESDE CACHÉ DE DISCOS · Objetivo: XX.X–YY.Y BPM`), badges BPM en verde (`±10%`) o ámbar (`exceedsAutomixRange`, tooltip `"Fuera de ±10%: Automix usará corte"`), persistencia de selección multi-vista (`selectedByPath`) con `+ Agregar seleccionados (N)` y `Seleccionar todos` sobre los visibles actuales, estado vacío direccional claro y barra de título oscura nativa en Windows (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+- **Tests ([autodj_test.cpp](file:///d:/Nacho%20DEV/DJ/tools/autodj_test/autodj_test.cpp)):** añadida sección `30E` con pruebas unitarias para `Up`, `Down`, fallback `±14%` (`exceedsAutomixRange`) y lote combinado `Keep + Up` en `AutoMix IA` sin tocar los platos.
+
+### 2. Verificación final tras el último edit
+- **Compilación Release (`cmake --build build --config Release --target DiscNativePro autodj_test`)**: `0` errores, `0` warnings en los archivos modificados.
+- **`autodj_test.exe`**: `ALL AUTODJ & PORTABLE CACHE TESTS PASSED` (incluyendo todas las pruebas de `Recommended RhythmDirection::Up/Down`, fallback `±14%` y lote combinado `Keep+Up`).
+- **Captura `--snapshot --snap-recommended` (`rec_rhythm_dir.png`)**: validado visualmente el selector `↓ Bajar ritmo | = Mantener | ↑ Subir ritmo` alineado en la misma fila sin recortes, estilo carbón con borde `1 px` y LED activo, y texto de rango BPM objetivo en la cabecera de sección.
+
 ## Unificación Hardware en AutoMix / CURVA MIX + Presupuesto Vertical 34 % + Relieve Platos (`1917×831` y `1366×768`)
 
 ### 1. Cambios aplicados (sin tocar Spleeter, StretchAdapter ni lógica/matemática de audio/Automix)

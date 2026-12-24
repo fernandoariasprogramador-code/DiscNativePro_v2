@@ -19,6 +19,13 @@ enum class RecommendedSeedMode
     MixNow
 };
 
+enum class RhythmDirection
+{
+    Down,
+    Keep,
+    Up
+};
+
 enum class HarmonicAffinity
 {
     Exact = 0,
@@ -113,6 +120,7 @@ struct RecommendedTrackResult
     float meanEnergy { -1.0f };
     int rating { 0 };
     AutomixBpmMatch bpmMatch;
+    bool exceedsAutomixRange { false };
     HarmonicAffinity harmonicAffinity { HarmonicAffinity::Unknown };
     int score { 0 };
     juce::String reasonEs;
@@ -124,6 +132,7 @@ struct RecommendationBatch
     std::vector<RecommendedTrackResult> items;
     int eligibleCount { 0 };
     RecommendedSeedInfo usedSeed;
+    RhythmDirection directionUsed { RhythmDirection::Keep };
 };
 
 inline float computeMeanEnergy(const std::vector<float>& profile)
@@ -407,16 +416,144 @@ inline std::unordered_set<juce::String> buildExcludedPathSet(
     return excluded;
 }
 
+inline bool classifyDirectionalBpmMatch(double candBpm,
+                                         double seedBpm,
+                                         RhythmDirection direction,
+                                         double maxPctLimit,
+                                         AutomixBpmMatch& outMatch)
+{
+    outMatch = {};
+    if (!std::isfinite(candBpm) || !std::isfinite(seedBpm) || candBpm < 20.0 || seedBpm < 20.0)
+        return false;
+
+    if (isAutomixQuadrupleMultiple(candBpm, seedBpm))
+        return false;
+
+    constexpr double kMinDirectionalPct = 0.01 - 1e-9;
+    const double upperLimit = maxPctLimit + 1e-9;
+
+    auto inDirectionRange = [direction, kMinDirectionalPct, upperLimit](double signedPct) noexcept -> bool {
+        if (direction == RhythmDirection::Up)
+            return signedPct >= kMinDirectionalPct && signedPct <= upperLimit;
+        if (direction == RhythmDirection::Down)
+            return signedPct <= -kMinDirectionalPct && signedPct >= -upperLimit;
+        return std::abs(signedPct) <= upperLimit;
+    };
+
+    // Preferencia 1: múltiplo x1 directo dentro del rango direccional
+    const double directSigned = (candBpm - seedBpm) / seedBpm;
+    if (inDirectionRange(directSigned))
+    {
+        outMatch.matchedBpm = candBpm;
+        outMatch.signedDeltaPct = directSigned;
+        outMatch.absDeltaPct = std::abs(directSigned);
+        outMatch.isHalfOrDouble = false;
+        outMatch.tier = (outMatch.absDeltaPct <= 0.10 + 1e-9)
+            ? AutomixBpmTier::DirectX1Preferred
+            : AutomixBpmTier::DirectX1Wide;
+        return true;
+    }
+
+    // Preferencia 2: x2 / /2 normalizado al rango direccional (nunca dirección contraria)
+    double bestScaled = candBpm;
+    double bestSigned = 0.0;
+    double bestAbs = 1e9;
+    bool foundHalfDouble = false;
+    for (double factor : { 2.0, 0.5 })
+    {
+        const double scaled = candBpm * factor;
+        if (scaled < 30.0 || scaled > 300.0)
+            continue;
+        const double s = (scaled - seedBpm) / seedBpm;
+        if (inDirectionRange(s))
+        {
+            const double a = std::abs(s);
+            const double distSweet = (a < 0.03) ? (0.03 - a) : (a > 0.07 ? (a - 0.07) : 0.0);
+            if (!foundHalfDouble || distSweet < bestAbs)
+            {
+                foundHalfDouble = true;
+                bestAbs = distSweet;
+                bestSigned = s;
+                bestScaled = scaled;
+            }
+        }
+    }
+
+    if (foundHalfDouble)
+    {
+        outMatch.matchedBpm = bestScaled;
+        outMatch.signedDeltaPct = bestSigned;
+        outMatch.absDeltaPct = std::abs(bestSigned);
+        outMatch.isHalfOrDouble = true;
+        outMatch.tier = AutomixBpmTier::HalfDoubleX2;
+        return true;
+    }
+
+    return false;
+}
+
+inline int computeDirectionalStructureTiebreak(const CachedTrackMetadata& meta,
+                                               float candEnergy,
+                                               float seedEnergy,
+                                               RhythmDirection direction)
+{
+    if (direction == RhythmDirection::Keep)
+        return 0;
+
+    int delta = 0;
+    if (meta.structureSignature.isNotEmpty())
+    {
+        int gdCount = 0;
+        int biCount = 0;
+        juce::StringArray tokens;
+        tokens.addTokens(meta.structureSignature.toUpperCase(), "-", "");
+        for (const auto& tok : tokens)
+        {
+            if (tok.startsWithChar('G') || tok.startsWithChar('D'))
+                ++gdCount;
+            else if (tok.startsWithChar('B') || tok.startsWithChar('I'))
+                ++biCount;
+        }
+        if (direction == RhythmDirection::Up)
+        {
+            if (gdCount > biCount) delta += 2;
+            else if (gdCount > 0)  delta += 1;
+        }
+        else if (direction == RhythmDirection::Down)
+        {
+            if (biCount >= gdCount && biCount > 0) delta += 2;
+        }
+    }
+
+    if (candEnergy >= 0.0f)
+    {
+        if (direction == RhythmDirection::Up)
+        {
+            if ((seedEnergy >= 0.0f && candEnergy >= seedEnergy) || candEnergy >= 0.68f)
+                delta += 2;
+        }
+        else if (direction == RhythmDirection::Down)
+        {
+            if ((seedEnergy >= 0.0f && candEnergy <= seedEnergy) || candEnergy <= 0.56f)
+                delta += 2;
+        }
+    }
+
+    return juce::jmin(4, delta);
+}
+
 inline RecommendationBatch recommendTopTracks(
     const std::vector<CachedTrackCandidate>& candidates,
     const std::unordered_set<juce::String>& excludedPaths,
     const RecommendedSeedInfo& seed,
     double pitchRangePct = 10.0,
     int maxResults = 10,
-    const juce::File& excludedTempFolder = {})
+    const juce::File& excludedTempFolder = {},
+    RhythmDirection direction = RhythmDirection::Keep)
 {
     RecommendationBatch batch;
     batch.usedSeed = seed;
+    batch.directionUsed = direction;
     if (!seed.valid || maxResults <= 0)
         return batch;
 
@@ -431,6 +568,10 @@ inline RecommendationBatch recommendTopTracks(
         seenSignatures.insert(dedupSignatureKey(seed.title, seed.artist, 0.0, seed.file));
     }
 
+    const juce::String seedParentFolderNorm = seed.file != juce::File()
+        ? normalizeMetaToken(seed.file.getParentDirectory().getFileName())
+        : juce::String();
+
     struct ScoredEntry
     {
         RecommendedTrackResult result;
@@ -443,188 +584,269 @@ inline RecommendationBatch recommendTopTracks(
     std::vector<ScoredEntry> pool;
     pool.reserve(candidates.size());
 
-    for (size_t i = 0; i < candidates.size(); ++i)
+    auto evaluateAndCollect = [&](double maxLimitPct, bool isExpandedFallbackPass)
     {
-        const auto& cand = candidates[i];
-        const auto& f = cand.file;
-        const auto& meta = cand.meta;
-
-        if (!f.existsAsFile() || f.getSize() <= 0)
-            continue;
-
-        if (excludedTempFolder.isDirectory() && f.isAChildOf(excludedTempFolder))
-            continue;
-
-        const juce::String pathKey = AutomixQueueLogic::normalizePathKey(f);
-        if (pathKey.isEmpty() || excludedPaths.count(pathKey) > 0)
-            continue;
-
-        if (!std::isfinite(meta.bpm) || meta.bpm < 20.0)
-            continue;
-
-        const juce::String title = meta.title.isNotEmpty()
-            ? meta.title
-            : f.getFileNameWithoutExtension().replaceCharacter('_', ' ');
-        const juce::String artist = meta.artist;
-        const juce::String sigKey = dedupSignatureKey(title, artist, meta.duration, f);
-
-        if (seenPaths.count(pathKey) > 0)
-            continue;
-        if (sigKey.isNotEmpty() && seenSignatures.count(sigKey) > 0)
-            continue;
-
-        AutomixBpmMatch bpmMatch;
-        if (seed.bpm >= 20.0)
+        for (size_t i = 0; i < candidates.size(); ++i)
         {
-            bpmMatch = classifyAutomixBpmMatch(meta.bpm, seed.bpm, pitchRangePct);
-            if (bpmMatch.isQuadrupleMultiple || bpmMatch.tier == AutomixBpmTier::FallbackIncompatible)
+            const auto& cand = candidates[i];
+            const auto& f = cand.file;
+            const auto& meta = cand.meta;
+
+            if (!f.existsAsFile() || f.getSize() <= 0)
                 continue;
-        }
-        else
-        {
-            bpmMatch.tier = AutomixBpmTier::DirectX1Preferred;
-            bpmMatch.matchedBpm = meta.bpm;
-            bpmMatch.absDeltaPct = 0.0;
-        }
 
-        seenPaths.insert(pathKey);
-        if (sigKey.isNotEmpty())
-            seenSignatures.insert(sigKey);
+            if (excludedTempFolder.isDirectory() && f.isAChildOf(excludedTempFolder))
+                continue;
 
-        int score = 0;
-        int tierWeight = 200;
-        if (seed.bpm >= 20.0)
-        {
-            switch (bpmMatch.tier)
+            const juce::String pathKey = AutomixQueueLogic::normalizePathKey(f);
+            if (pathKey.isEmpty() || excludedPaths.count(pathKey) > 0 || seenPaths.count(pathKey) > 0)
+                continue;
+
+            if (!std::isfinite(meta.bpm) || meta.bpm < 20.0)
+                continue;
+
+            const juce::String title = meta.title.isNotEmpty()
+                ? meta.title
+                : f.getFileNameWithoutExtension().replaceCharacter('_', ' ');
+            const juce::String rawArtist = meta.artist.trim();
+            const juce::String displayArtist = isGenericArtistName(normalizeMetaToken(rawArtist))
+                ? juce::String()
+                : rawArtist;
+            const juce::String sigKey = dedupSignatureKey(title, rawArtist, meta.duration, f);
+            if (sigKey.isNotEmpty() && seenSignatures.count(sigKey) > 0)
+                continue;
+
+            AutomixBpmMatch bpmMatch;
+            bool exceedsRange = false;
+            if (seed.bpm >= 20.0)
             {
-                case AutomixBpmTier::DirectX1Preferred:
-                    tierWeight = 220;
-                    score += juce::jmax(14, 42 - static_cast<int>(std::round(bpmMatch.absDeltaPct * 260.0)));
-                    break;
-                case AutomixBpmTier::DirectX1Wide:
-                    tierWeight = 150;
-                    score += juce::jmax(6, 20 - static_cast<int>(std::round(bpmMatch.absDeltaPct * 110.0)));
-                    break;
-                case AutomixBpmTier::HalfDoubleX2:
-                    tierWeight = 110;
-                    score += juce::jmax(4, 16 - static_cast<int>(std::round(bpmMatch.absDeltaPct * 110.0)));
-                    break;
-                case AutomixBpmTier::FallbackIncompatible:
-                default:
-                    continue;
-            }
-        }
-
-        int kNum = 0;
-        juce::String kLet;
-        const bool candHasValidKey = parseCamelotCode(meta.key, kNum, kLet);
-        if (candHasValidKey)
-            score += 6;
-
-        const HarmonicAffinity harm = evaluateHarmonicAffinity(seed.key, meta.key);
-        score += harmonicScoreBonus(harm);
-
-        const bool hasStructure = (!meta.sections.empty()
-                                   || meta.structureSignature.isNotEmpty()
-                                   || meta.analysisVersion > 0);
-        if (hasStructure)
-            score += 4;
-
-        const float candEnergy = computeMeanEnergy(meta.energyProfile);
-        if (candEnergy >= 0.0f)
-        {
-            score += 4;
-            if (seed.meanEnergy >= 0.0f)
-            {
-                const float diffE = std::abs(candEnergy - seed.meanEnergy);
-                score += std::max(0, 10 - static_cast<int>(std::round(diffE * 20.0f)));
-            }
-        }
-
-        score += juce::jlimit(0, 5, meta.rating) * 2;
-
-        // Motivos legibles para tooltip ES / EN
-        juce::StringArray reasonsEs, reasonsEn;
-        if (seed.bpm >= 20.0)
-        {
-            const juce::String deltaStr = formatBpmDeltaBadge(bpmMatch, meta.bpm);
-            if (bpmMatch.isHalfOrDouble)
-            {
-                reasonsEs.add("BPM compatible (" + deltaStr + ")");
-                reasonsEn.add("Compatible BPM (" + deltaStr + ")");
-            }
-            else if (bpmMatch.absDeltaPct <= 0.025)
-            {
-                reasonsEs.add("BPM muy cercano (" + deltaStr + ")");
-                reasonsEn.add("Close BPM (" + deltaStr + ")");
+                if (direction == RhythmDirection::Keep)
+                {
+                    bpmMatch = classifyAutomixBpmMatch(meta.bpm, seed.bpm, pitchRangePct);
+                    if (bpmMatch.isQuadrupleMultiple || bpmMatch.tier == AutomixBpmTier::FallbackIncompatible)
+                        continue;
+                    exceedsRange = (bpmMatch.absDeltaPct > 0.10 + 1e-6);
+                }
+                else
+                {
+                    if (!classifyDirectionalBpmMatch(meta.bpm, seed.bpm, direction, maxLimitPct, bpmMatch))
+                        continue;
+                    if (isExpandedFallbackPass && bpmMatch.absDeltaPct <= 0.10 + 1e-6)
+                        continue;
+                    exceedsRange = (bpmMatch.absDeltaPct > 0.10 + 1e-6);
+                }
             }
             else
             {
-                reasonsEs.add("BPM en rango (" + deltaStr + ")");
-                reasonsEn.add("BPM in range (" + deltaStr + ")");
+                bpmMatch.tier = AutomixBpmTier::DirectX1Preferred;
+                bpmMatch.matchedBpm = meta.bpm;
+                bpmMatch.absDeltaPct = 0.0;
             }
-        }
 
-        auto cleanCode = [](const juce::String& k) {
-            return k.upToFirstOccurrenceOf("/", false, false).trim().toUpperCase();
-        };
-        const juce::String seedCode = cleanCode(seed.key);
-        const juce::String candCode = cleanCode(meta.key);
+            seenPaths.insert(pathKey);
+            if (sigKey.isNotEmpty())
+                seenSignatures.insert(sigKey);
 
-        if (harm == HarmonicAffinity::Exact && seedCode.isNotEmpty() && candCode.isNotEmpty())
-        {
-            reasonsEs.add("Misma key (" + candCode + ")");
-            reasonsEn.add("Same key (" + candCode + ")");
-        }
-        else if (harm == HarmonicAffinity::Relative && seedCode.isNotEmpty() && candCode.isNotEmpty())
-        {
-            reasonsEs.add("Relativa mayor/menor (" + seedCode + " -> " + candCode + ")");
-            reasonsEn.add("Relative key (" + seedCode + " -> " + candCode + ")");
-        }
-        else if (harm == HarmonicAffinity::Adjacent && seedCode.isNotEmpty() && candCode.isNotEmpty())
-        {
-            reasonsEs.add("Key compatible (" + seedCode + " -> " + candCode + ")");
-            reasonsEn.add("Compatible key (" + seedCode + " -> " + candCode + ")");
-        }
-        else if (harm == HarmonicAffinity::Compatible && seedCode.isNotEmpty() && candCode.isNotEmpty())
-        {
-            reasonsEs.add(juce::String::fromUTF8("Transición armónica (") + seedCode + " -> " + candCode + ")");
-            reasonsEn.add("Harmonic transition (" + seedCode + " -> " + candCode + ")");
-        }
+            int score = 0;
+            int tierWeight = 200;
+            if (seed.bpm >= 20.0)
+            {
+                if (direction == RhythmDirection::Keep)
+                {
+                    switch (bpmMatch.tier)
+                    {
+                        case AutomixBpmTier::DirectX1Preferred:
+                            tierWeight = 220;
+                            score += juce::jmax(14, 42 - static_cast<int>(std::round(bpmMatch.absDeltaPct * 260.0)));
+                            break;
+                        case AutomixBpmTier::DirectX1Wide:
+                            tierWeight = 150;
+                            score += juce::jmax(6, 20 - static_cast<int>(std::round(bpmMatch.absDeltaPct * 110.0)));
+                            break;
+                        case AutomixBpmTier::HalfDoubleX2:
+                            tierWeight = 110;
+                            score += juce::jmax(4, 16 - static_cast<int>(std::round(bpmMatch.absDeltaPct * 110.0)));
+                            break;
+                        case AutomixBpmTier::FallbackIncompatible:
+                        default:
+                            continue;
+                    }
+                }
+                else
+                {
+                    // Pico máximo en +3%..+7% (Subir) o -7%..-3% (Bajar)
+                    const double absDelta = bpmMatch.absDeltaPct;
+                    double distToSweetSpot = 0.0;
+                    if (absDelta < 0.03)
+                        distToSweetSpot = 0.03 - absDelta;
+                    else if (absDelta > 0.07)
+                        distToSweetSpot = absDelta - 0.07;
 
-        if (candEnergy >= 0.0f && seed.meanEnergy >= 0.0f && std::abs(candEnergy - seed.meanEnergy) <= 0.15f)
-        {
-            reasonsEs.add(juce::String::fromUTF8("Energía similar"));
-            reasonsEn.add("Similar energy");
+                    if (exceedsRange)
+                    {
+                        tierWeight = bpmMatch.isHalfOrDouble ? 70 : 90;
+                        score += juce::jmax(2, 16 - static_cast<int>(std::round((absDelta - 0.10) * 260.0)));
+                    }
+                    else if (bpmMatch.isHalfOrDouble)
+                    {
+                        tierWeight = 110;
+                        score += juce::jmax(6, 24 - static_cast<int>(std::round(distToSweetSpot * 300.0)));
+                    }
+                    else
+                    {
+                        tierWeight = 220;
+                        score += juce::jmax(14, 42 - static_cast<int>(std::round(distToSweetSpot * 420.0)));
+                    }
+                }
+            }
+
+            int kNum = 0;
+            juce::String kLet;
+            if (parseCamelotCode(meta.key, kNum, kLet))
+                score += 6;
+
+            const HarmonicAffinity harm = evaluateHarmonicAffinity(seed.key, meta.key);
+            score += harmonicScoreBonus(harm);
+
+            const bool hasStructure = (!meta.sections.empty()
+                                       || meta.structureSignature.isNotEmpty()
+                                       || meta.analysisVersion > 0);
+            if (hasStructure)
+                score += 4;
+
+            const float candEnergy = computeMeanEnergy(meta.energyProfile);
+            if (candEnergy >= 0.0f)
+            {
+                score += 4;
+                if (direction == RhythmDirection::Keep && seed.meanEnergy >= 0.0f)
+                {
+                    const float diffE = std::abs(candEnergy - seed.meanEnergy);
+                    score += std::max(0, 10 - static_cast<int>(std::round(diffE * 20.0f)));
+                }
+            }
+
+            // Desempate leve por energía/estructura direccional
+            score += computeDirectionalStructureTiebreak(meta, candEnergy, seed.meanEnergy, direction);
+
+            // Desempate sutil por misma carpeta/género
+            const juce::String candParentNorm = normalizeMetaToken(f.getParentDirectory().getFileName());
+            if (seedParentFolderNorm.isNotEmpty() && candParentNorm == seedParentFolderNorm)
+                score += 2;
+
+            score += juce::jlimit(0, 5, meta.rating) * 2;
+
+            // Motivos legibles para tooltip ES / EN
+            juce::StringArray reasonsEs, reasonsEn;
+            if (seed.bpm >= 20.0)
+            {
+                const juce::String deltaStr = formatBpmDeltaBadge(bpmMatch, meta.bpm);
+                if (exceedsRange)
+                {
+                    reasonsEs.add("Fuera de +-10%: Automix usara corte (" + deltaStr + ")");
+                    reasonsEn.add("Outside +-10%: Automix will use cut (" + deltaStr + ")");
+                }
+                else if (bpmMatch.isHalfOrDouble)
+                {
+                    reasonsEs.add("BPM compatible (" + deltaStr + ")");
+                    reasonsEn.add("Compatible BPM (" + deltaStr + ")");
+                }
+                else if (direction == RhythmDirection::Up)
+                {
+                    reasonsEs.add("Sube ritmo (" + deltaStr + ")");
+                    reasonsEn.add("Steps tempo up (" + deltaStr + ")");
+                }
+                else if (direction == RhythmDirection::Down)
+                {
+                    reasonsEs.add("Baja ritmo (" + deltaStr + ")");
+                    reasonsEn.add("Steps tempo down (" + deltaStr + ")");
+                }
+                else if (bpmMatch.absDeltaPct <= 0.025)
+                {
+                    reasonsEs.add("BPM muy cercano (" + deltaStr + ")");
+                    reasonsEn.add("Close BPM (" + deltaStr + ")");
+                }
+                else
+                {
+                    reasonsEs.add("BPM en rango (" + deltaStr + ")");
+                    reasonsEn.add("BPM in range (" + deltaStr + ")");
+                }
+            }
+
+            auto cleanCode = [](const juce::String& k) {
+                return k.upToFirstOccurrenceOf("/", false, false).trim().toUpperCase();
+            };
+            const juce::String seedCode = cleanCode(seed.key);
+            const juce::String candCode = cleanCode(meta.key);
+
+            if (harm == HarmonicAffinity::Exact && seedCode.isNotEmpty() && candCode.isNotEmpty())
+            {
+                reasonsEs.add("Misma key (" + candCode + ")");
+                reasonsEn.add("Same key (" + candCode + ")");
+            }
+            else if (harm == HarmonicAffinity::Relative && seedCode.isNotEmpty() && candCode.isNotEmpty())
+            {
+                reasonsEs.add("Relativa mayor/menor (" + seedCode + " -> " + candCode + ")");
+                reasonsEn.add("Relative key (" + seedCode + " -> " + candCode + ")");
+            }
+            else if (harm == HarmonicAffinity::Adjacent && seedCode.isNotEmpty() && candCode.isNotEmpty())
+            {
+                reasonsEs.add("Key compatible (" + seedCode + " -> " + candCode + ")");
+                reasonsEn.add("Compatible key (" + seedCode + " -> " + candCode + ")");
+            }
+            else if (harm == HarmonicAffinity::Compatible && seedCode.isNotEmpty() && candCode.isNotEmpty())
+            {
+                reasonsEs.add(juce::String::fromUTF8("Transición armónica (") + seedCode + " -> " + candCode + ")");
+                reasonsEn.add("Harmonic transition (" + seedCode + " -> " + candCode + ")");
+            }
+
+            if (candEnergy >= 0.0f && seed.meanEnergy >= 0.0f && std::abs(candEnergy - seed.meanEnergy) <= 0.15f)
+            {
+                reasonsEs.add(juce::String::fromUTF8("Energía similar"));
+                reasonsEn.add("Similar energy");
+            }
+
+            RecommendedTrackResult r;
+            r.file = f;
+            r.title = title;
+            r.artist = displayArtist;
+            r.diskOrFolder = cand.sourceDiskOrFolder.isNotEmpty()
+                ? cand.sourceDiskOrFolder
+                : extractShortDiskOrFolder(f, {});
+            r.bpm = meta.bpm;
+            r.duration = meta.duration;
+            r.key = meta.key;
+            r.structureSignature = meta.structureSignature;
+            r.meanEnergy = candEnergy;
+            r.rating = meta.rating;
+            r.bpmMatch = bpmMatch;
+            r.exceedsAutomixRange = exceedsRange;
+            r.harmonicAffinity = harm;
+            r.score = score;
+            r.reasonEs = reasonsEs.joinIntoString(juce::String::fromUTF8(" · "));
+            r.reasonEn = reasonsEn.joinIntoString(juce::String::fromUTF8(" · "));
+
+            ScoredEntry entry;
+            entry.result = std::move(r);
+            const auto normArt = normalizeMetaToken(rawArtist);
+            entry.normArtist = isGenericArtistName(normArt) ? juce::String() : normArt;
+            entry.normFolderKey = AutomixQueueLogic::normalizePathKey(f.getParentDirectory());
+            entry.originalOrder = i;
+            entry.tierWeight = tierWeight;
+            pool.push_back(std::move(entry));
         }
+    };
 
-        RecommendedTrackResult r;
-        r.file = f;
-        r.title = title;
-        r.artist = artist.isNotEmpty() ? artist : "Artista Local";
-        r.diskOrFolder = cand.sourceDiskOrFolder.isNotEmpty()
-            ? cand.sourceDiskOrFolder
-            : extractShortDiskOrFolder(f, {});
-        r.bpm = meta.bpm;
-        r.duration = meta.duration;
-        r.key = meta.key;
-        r.structureSignature = meta.structureSignature;
-        r.meanEnergy = candEnergy;
-        r.rating = meta.rating;
-        r.bpmMatch = bpmMatch;
-        r.harmonicAffinity = harm;
-        r.score = score;
-        r.reasonEs = reasonsEs.joinIntoString(juce::String::fromUTF8(" · "));
-        r.reasonEn = reasonsEn.joinIntoString(juce::String::fromUTF8(" · "));
-
-        ScoredEntry entry;
-        entry.result = std::move(r);
-        const auto normArt = normalizeMetaToken(artist);
-        entry.normArtist = isGenericArtistName(normArt) ? juce::String() : normArt;
-        entry.normFolderKey = AutomixQueueLogic::normalizePathKey(f.getParentDirectory());
-        entry.originalOrder = i;
-        entry.tierWeight = tierWeight;
-        pool.push_back(std::move(entry));
+    if (direction == RhythmDirection::Keep)
+    {
+        evaluateAndCollect(std::clamp(pitchRangePct, 8.0, 12.0) / 100.0, false);
+    }
+    else
+    {
+        const double tightLimit = juce::jlimit(0.08, 0.10, pitchRangePct / 100.0);
+        evaluateAndCollect(tightLimit, false);
+        // Fallback controlado hasta ±14% únicamente si faltan para llegar al Top 10
+        if (static_cast<int>(pool.size()) < maxResults && seed.bpm >= 20.0)
+            evaluateAndCollect(0.14, true);
     }
 
     batch.eligibleCount = static_cast<int>(pool.size());
